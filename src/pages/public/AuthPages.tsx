@@ -1,0 +1,322 @@
+import React, { useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useAuth } from '../../context/AuthContext.tsx';
+import { apiFetch } from '../../lib/api.ts';
+import { BrandMark } from '../../components/BrandMark.tsx';
+import { FieldInput, PrimaryButton, Surface } from '../../components/ui/Primitives.tsx';
+
+export function LoginPage() {
+  const { login } = useAuth();
+  const navigate = useNavigate();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [needsMfa, setNeedsMfa] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      const res = await login(email, password, needsMfa ? mfaCode : undefined);
+      if (res.requiresMfa) {
+        setNeedsMfa(true);
+        setBusy(false);
+        return;
+      }
+      navigate('/app', { replace: true });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to sign in.');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
+      <Surface className="w-full max-w-md p-6 sm:p-8">
+        <BrandMark />
+        <h1 className="mt-5 text-2xl font-bold">Sign in to QUANTIS</h1>
+        <p className="mt-1 text-sm text-[#6B7280] dark:text-[#9CA3AF]">
+          Access your trading workspace, automated bots, and risk controls.
+        </p>
+
+        {error && (
+          <div className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+          <div>
+            <label className="block text-xs font-medium mb-1.5">Email Address</label>
+            <FieldInput
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="trader@example.com"
+              required
+              autoComplete="email"
+            />
+          </div>
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="text-xs font-medium">Password</label>
+              <Link to="/forgot-password" className="text-xs text-[#00B894] hover:underline">
+                Forgot password?
+              </Link>
+            </div>
+            <FieldInput
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              autoComplete="current-password"
+            />
+          </div>
+
+          {needsMfa && (
+            <div>
+              <label className="block text-xs font-medium mb-1.5">Authenticator 6-Digit Code</label>
+              <FieldInput
+                type="text"
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value)}
+                placeholder="123456"
+                required
+              />
+            </div>
+          )}
+
+          <PrimaryButton type="submit" disabled={busy} className="w-full py-2.5">
+            {busy ? 'Authenticating...' : needsMfa ? 'Verify & Sign In' : 'Sign In'}
+          </PrimaryButton>
+        </form>
+
+        <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+          New to QUANTIS?{' '}
+          <Link to="/register" className="font-semibold text-[#00B894] hover:underline">
+            Create an account
+          </Link>
+        </p>
+      </Surface>
+    </div>
+  );
+}
+
+export function RegisterPage() {
+  const { register } = useAuth();
+  const navigate = useNavigate();
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
+  const [country, setCountry] = useState('KE');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      await register({ fullName, email, password, country });
+      // Redirect directly into our QUANTIS workspace immediately upon sign up
+      navigate('/app', { replace: true });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Registration failed.');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
+      <Surface className="w-full max-w-md p-6 sm:p-8">
+        <BrandMark />
+        <h1 className="mt-5 text-2xl font-bold">Create your QUANTIS account</h1>
+        <p className="mt-1 text-sm text-[#6B7280] dark:text-[#9CA3AF]">
+          Start immediately in your quantitative workspace and connect Deriv when ready.
+        </p>
+
+        {error && (
+          <div className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+          <div>
+            <label className="block text-xs font-medium mb-1.5">Full Name</label>
+            <FieldInput
+              type="text"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder="Alex Mercer"
+              required
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium mb-1.5">Email Address</label>
+            <FieldInput
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="trader@example.com"
+              required
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium mb-1.5">Country</label>
+            <select
+              value={country}
+              onChange={(e) => setCountry(e.target.value)}
+              className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-white dark:bg-[#0B0E11] px-3 py-2 text-sm"
+            >
+              <option value="KE">Kenya (KE)</option>
+              <option value="ZA">South Africa (ZA)</option>
+              <option value="NG">Nigeria (NG)</option>
+              <option value="GB">United Kingdom (GB)</option>
+              <option value="EU">European Union (EU)</option>
+              <option value="AE">United Arab Emirates (AE)</option>
+              <option value="GLOBAL">Other / Global</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium mb-1.5">Password (8+ chars, letters & numbers)</label>
+            <FieldInput
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              minLength={8}
+            />
+          </div>
+
+          <PrimaryButton type="submit" disabled={busy} className="w-full py-2.5">
+            {busy ? 'Creating Account...' : 'Create Account'}
+          </PrimaryButton>
+        </form>
+
+        <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+          Already registered?{' '}
+          <Link to="/login" className="font-semibold text-[#00B894] hover:underline">
+            Sign in
+          </Link>
+        </p>
+      </Surface>
+    </div>
+  );
+}
+
+export function ForgotPasswordPage() {
+  const [email, setEmail] = useState('');
+  const [message, setMessage] = useState('');
+  const [resetToken, setResetToken] = useState('');
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await apiFetch<{ message: string; resetToken?: string }>('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+    setMessage(res.message);
+    if (res.resetToken) setResetToken(res.resetToken);
+  };
+
+  return (
+    <div className="min-h-[75vh] flex items-center justify-center px-4 py-12">
+      <Surface className="w-full max-w-md p-6 sm:p-8">
+        <h1 className="text-xl font-bold">Reset your password</h1>
+        <form onSubmit={submit} className="mt-5 space-y-4">
+          <FieldInput
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="Registered email"
+            required
+          />
+          <PrimaryButton type="submit" className="w-full">Send Reset Instructions</PrimaryButton>
+        </form>
+        {message && <p className="mt-4 text-xs text-[#00B894]">{message}</p>}
+        {resetToken && (
+          <Link
+            to={`/reset-password?token=${encodeURIComponent(resetToken)}`}
+            className="mt-2 inline-block text-xs underline text-[#00B894]"
+          >
+            Continue to password reset
+          </Link>
+        )}
+      </Surface>
+    </div>
+  );
+}
+
+export function ResetPasswordPage() {
+  const [params] = useSearchParams();
+  const navigate = useNavigate();
+  const [token, setToken] = useState(params.get('token') || '');
+  const [newPassword, setNewPassword] = useState('');
+  const [status, setStatus] = useState('');
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify({ token, newPassword }),
+      });
+      navigate('/login');
+    } catch (err: unknown) {
+      setStatus(err instanceof Error ? err.message : 'Unable to reset password.');
+    }
+  };
+
+  return (
+    <div className="min-h-[75vh] flex items-center justify-center px-4 py-12">
+      <Surface className="w-full max-w-md p-6 sm:p-8">
+        <h1 className="text-xl font-bold">Set New Password</h1>
+        <form onSubmit={submit} className="mt-5 space-y-4">
+          <FieldInput value={token} onChange={(e) => setToken(e.target.value)} placeholder="Reset token" required />
+          <FieldInput
+            type="password"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            placeholder="New password"
+            required
+          />
+          {status && <p className="text-xs text-[#EF4444]">{status}</p>}
+          <PrimaryButton type="submit" className="w-full">Update Password</PrimaryButton>
+        </form>
+      </Surface>
+    </div>
+  );
+}
+
+export function VerifyEmailPage() {
+  const [params] = useSearchParams();
+  const [token, setToken] = useState(params.get('token') || '');
+  const [msg, setMsg] = useState('');
+
+  const verify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/auth/verify-email', { method: 'POST', body: JSON.stringify({ token }) });
+      setMsg('Email verified successfully.');
+    } catch (err: unknown) {
+      setMsg(err instanceof Error ? err.message : 'Verification failed.');
+    }
+  };
+
+  return (
+    <div className="min-h-[75vh] flex items-center justify-center px-4 py-12">
+      <Surface className="w-full max-w-md p-6 sm:p-8">
+        <h1 className="text-xl font-bold">Verify Email Address</h1>
+        <form onSubmit={verify} className="mt-4 space-y-3">
+          <FieldInput value={token} onChange={(e) => setToken(e.target.value)} placeholder="Verification token" required />
+          <PrimaryButton type="submit" className="w-full">Verify Email</PrimaryButton>
+        </form>
+        {msg && <p className="mt-3 text-xs text-[#00B894]">{msg}</p>}
+      </Surface>
+    </div>
+  );
+}

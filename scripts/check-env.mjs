@@ -1,6 +1,6 @@
 /**
- * AppexQuant Markets Global - Environment Build Guard
- * Exits 1 if any configured VITE_DERIV_*_URL contains query string, hash, token, otp, verif, or session.
+ * QUANTIS - Environment Build Guard
+ * Exits 1 if any configured VITE_DERIV_*_URL contains query strings, hashes, or token-like segments.
  * Never prints variable values.
  */
 
@@ -23,7 +23,7 @@ for (const varName of varsToCheck) {
         trimmed.includes('#') ||
         /token|otp|verif|session/i.test(trimmed)
       ) {
-        console.error(`[BuildGuard] Error: Environment variable ${varName} contains forbidden query strings, hashes, or sensitive substrings.`);
+        console.error(`[QUANTIS BuildGuard] ${varName} contains disallowed query parameters or sensitive segments.`);
         hasError = true;
       }
     }
@@ -31,8 +31,7 @@ for (const varName of varsToCheck) {
 }
 
 if (hasError) {
-  console.error('[BuildGuard] Build aborted due to environment security policy violation.');
   process.exit(1);
 } else {
-  console.log('[BuildGuard] Environment cashier URLs validated successfully.');
+  console.log('[QUANTIS BuildGuard] Environment URLs validated.');
 }

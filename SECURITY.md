@@ -16,7 +16,7 @@ AppExQuant Markets Global takes security very seriously. As an institutional qua
 
 If you discover a security vulnerability within AppExQuant, please report it responsibly. **Do not disclose security vulnerabilities publicly until they have been addressed by the maintainers.**
 
-- **Email**: security@appexquant.internal
+- **Email**: security@quantis_fx.internal
 - **Encrypted Reporting**: Use our PGP key available upon request.
 
 Please include:

@@ -1,242 +1,303 @@
-/**
- * AppexQuant Markets Global - Main Application Entry Point
- * Implements route protection and view management.
- */
-
 import React from 'react';
-import { GlobalStateProvider, useGlobalState } from './state/GlobalStateContext.tsx';
-import { MarketDataProvider } from './state/MarketDataContext.tsx';
-import { ErrorBoundary } from './components/common/ErrorBoundary.tsx';
-import { AppShell } from './components/layout/AppShell.tsx';
-import { AuthGate } from './components/auth/AuthGate.tsx';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { ThemeProvider } from './context/ThemeContext.tsx';
+import { AuthProvider, useAuth } from './context/AuthContext.tsx';
+import { MarketProvider } from './context/MarketContext.tsx';
+import { PublicLayout } from './components/layout/PublicLayout.tsx';
+import { AppLayout } from './components/layout/AppLayout.tsx';
+import { AdminLayout } from './components/layout/AdminLayout.tsx';
 
-import { DashboardView } from './views/DashboardView.tsx';
-import { MarketsView } from './views/MarketsView.tsx';
-import { SignalsView } from './views/SignalsView.tsx';
-import { StrategiesView } from './views/StrategiesView.tsx';
-import { BacktestView } from './views/BacktestView.tsx';
-import { TradingWorkspaceView } from './views/TradingWorkspaceView.tsx';
-import { StrategyLabView } from './views/StrategyLabView.tsx';
-import { EAsView } from './views/EAsView.tsx';
-import { AnalyticsView } from './views/AnalyticsView.tsx';
-import { CalendarView } from './views/CalendarView.tsx';
-import { NewsView } from './views/NewsView.tsx';
-import { CommunityView } from './views/CommunityView.tsx';
-import { LeaderboardView } from './views/LeaderboardView.tsx';
-import { AccountView } from './views/AccountView.tsx';
-import { LegalView } from './views/LegalView.tsx';
-import { AdminBoundaryView } from './views/AdminBoundaryView.tsx';
-import { SystemHealthView } from './views/SystemHealthView.tsx';
-import { AutomationControlCenterView } from './views/AutomationControlCenterView.tsx';
-import { EducationView } from './views/EducationView.tsx';
-import { P2PView } from './views/P2PView.tsx';
-import { MarketAnalysisView } from './views/MarketAnalysisView.tsx';
-import { DashboardErrorView } from './views/DashboardErrorView.tsx';
-import { AuditTrailViewer } from './components/audit/AuditTrailViewer.tsx';
-import { RiskMirroringCalculator } from './components/calculator/RiskMirroringCalculator.tsx';
-import { CreatorRevenueDashboard } from './components/creator/CreatorRevenueDashboard.tsx';
-import { DeveloperPortalView } from './components/developer/DeveloperPortalView.tsx';
-import { BotBuilderView } from './views/BotBuilderView.tsx';
-import { QuantisAcademyView } from './views/QuantisAcademyView.tsx';
-import { QuantisMarketplaceView } from './views/QuantisMarketplaceView.tsx';
-import { QuantisProvider } from './state/QuantisContext.tsx';
-import { QuantisModalsContainer } from './components/quantis/modals/QuantisModalsContainer.tsx';
-import { Lock, ShieldAlert } from 'lucide-react';
-import { Button } from './components/ui/Button.tsx';
+import { HomePage } from './pages/public/HomePage.tsx';
+import {
+  ContactPage,
+  FeaturesPage,
+  MarketsPage,
+  PricingPage,
+  PublicStrategiesPage,
+  StaticContentPage,
+} from './pages/public/PublicPages.tsx';
+import {
+  ForgotPasswordPage,
+  LoginPage,
+  RegisterPage,
+  ResetPasswordPage,
+  VerifyEmailPage,
+} from './pages/public/AuthPages.tsx';
 
-function AccessDeniedView() {
-  const { dispatch } = useGlobalState();
-  return (
-    <div className="flex flex-col items-center justify-center min-h-[60vh] p-6 text-center max-w-md mx-auto space-y-4">
-      <div className="p-4 rounded-2xl bg-rose-500/10 text-rose-400 border border-rose-500/20">
-        <Lock className="w-10 h-10" />
-      </div>
-      <h2 className="text-lg font-bold text-text-primary">Administrative Access Required</h2>
-      <p className="text-xs text-text-secondary leading-relaxed">
-        This portal section is reserved for system administrators, risk managers, and operators. Switch role in Admin Portal or return to Dashboard.
-      </p>
-      <Button
-        onClick={() => dispatch({ type: 'SET_ROUTE', payload: 'dashboard' })}
-        variant="primary"
-        size="sm"
-      >
-        Return to Dashboard
-      </Button>
-    </div>
-  );
-}
+import { OverviewPage } from './pages/app/OverviewPage.tsx';
+import { TradeTerminalPage } from './pages/app/TradeTerminalPage.tsx';
+import { AppMarketsPage, SignalsPage, WatchlistPage } from './pages/app/MarketsAndWatchlistPages.tsx';
+import { BotsPage, StrategiesPage } from './pages/app/BotsAndStrategiesPages.tsx';
+import { StrategyLabPage } from './pages/app/StrategyLabPage.tsx';
+import {
+  AnalyticsPage,
+  JournalPage,
+  PortfolioPage,
+  RiskControlsPage,
+  TradeHistoryPage,
+} from './pages/app/PortfolioAndRiskPages.tsx';
+import {
+  StatementsPage,
+  TransactionsPage,
+  WalletOperationPage,
+  WalletOverviewPage,
+} from './pages/app/WalletAndLedgerPages.tsx';
+import {
+  BillingPage,
+  ConnectionsPage,
+  NotificationsPage,
+  SettingsPage,
+  SupportPage,
+} from './pages/app/WorkspaceSettingsPages.tsx';
 
-function ActiveViewRenderer() {
-  const { state } = useGlobalState();
-  const userRole = state.user?.role || 'USER';
-  const isAdminOrOwner = userRole === 'ADMIN' || userRole === 'SUPER_ADMIN' || userRole === 'RISK_MANAGER';
+import {
+  AdminAuditPage,
+  AdminBotsPage,
+  AdminConnectionsPage,
+  AdminFinancialMonitoringPage,
+  AdminOverviewPage,
+  AdminSubscriptionsPage,
+  AdminSupportPage,
+  AdminSystemPage,
+  AdminTransactionsPage,
+  AdminUsersPage,
+} from './pages/admin/AdminPages.tsx';
 
-  switch (state.currentRoute) {
-    case 'dashboard':
-    case 'landing':
-      return <DashboardView />;
-    case 'bot-builder':
-      return <BotBuilderView />;
-    case 'academy':
-      return <QuantisAcademyView />;
-    case 'marketplace':
-      return <QuantisMarketplaceView />;
-    case 'dashboard/error':
-    case 'error':
-      return <DashboardErrorView />;
-    case 'markets':
-      return <MarketsView />;
-    case 'signals':
-      return <SignalsView />;
-    case 'strategies':
-      return <StrategiesView />;
-    case 'backtest':
-      return <BacktestView />;
-    case 'strategy-lab':
-      return <StrategyLabView />;
-    case 'trade':
-      return <TradingWorkspaceView />;
-    case 'eas':
-      return <EAsView />;
-    case 'automation':
-      return isAdminOrOwner ? <AutomationControlCenterView /> : <AccessDeniedView />;
-    case 'education':
-      return <EducationView />;
-    case 'p2p':
-      return <P2PView />;
-    case 'ai-analysis':
-      return <MarketAnalysisView />;
-    case 'analytics':
-      return <AnalyticsView />;
-    case 'calendar':
-      return <CalendarView />;
-    case 'news':
-      return <NewsView />;
-    case 'community':
-      return <CommunityView />;
-    case 'leaderboard':
-      return <LeaderboardView />;
-    case 'account':
-      return <AccountView />;
-    case 'audit':
-      return <AuditTrailViewer />;
-    case 'risk-calculator':
-      return <RiskMirroringCalculator />;
-    case 'creator-portal':
-      return <CreatorRevenueDashboard />;
-    case 'developer':
-      return <DeveloperPortalView />;
-    case 'legal':
-      return <LegalView />;
-    case 'admin':
-      return isAdminOrOwner ? <AdminBoundaryView /> : <AccessDeniedView />;
-    case 'health':
-      return isAdminOrOwner ? <SystemHealthView /> : <AccessDeniedView />;
-    default:
-      return <DashboardView />;
-  }
-}
-
-function AuthUrlErrorConsumer() {
-  const { dispatch } = useGlobalState();
-  const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
-  const [successMessage, setSuccessMessage] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const authError = params.get('auth_error');
-    const msg = params.get('message');
-    const action = params.get('action');
-
-    if (action === 'cashier_completed') {
-      const type = params.get('type') || 'transaction';
-      setSuccessMessage(`Cashier ${type} processed successfully! Your account wallet balance has been updated.`);
-      
-      // Perform immediate balance sync
-      fetch('/api/auth/deriv/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' } })
-        .then((res) => res.ok ? res.json() : null)
-        .then((data) => {
-          if (data?.data?.balance !== undefined) {
-            dispatch({
-              type: 'UPDATE_ACCOUNT_BALANCE',
-              payload: {
-                balance: data.data.balance,
-                currency: data.data.currency || 'USD',
-                loginid: data.data.derivAccountId,
-              },
-            });
-          }
-        })
-        .catch(() => {});
-
-      dispatch({
-        type: 'ADD_NOTIFICATION',
-        payload: {
-          title: 'Cashier Transaction Completed',
-          message: `Cashier ${type} finalized. Returning to live trading desk.`,
-          type: 'success',
-        },
-      });
-      window.history.replaceState({}, '', window.location.pathname);
-    } else if (authError || msg) {
-      const bannerText = msg || `Authentication notice: ${authError}`;
-      setErrorMessage(bannerText);
-      window.history.replaceState({}, '', window.location.pathname);
-    }
-  }, [dispatch]);
-
-  if (!errorMessage && !successMessage) return null;
-
-  if (successMessage) {
+function RequireAuth({ children }: { children: React.ReactElement }) {
+  const { user, loading } = useAuth();
+  if (loading) {
     return (
-      <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 px-4 py-3 rounded-lg flex items-center justify-between m-4 text-xs font-medium">
-        <div className="flex items-center space-x-2">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-          <span>{successMessage}</span>
-        </div>
-        <button
-          onClick={() => setSuccessMessage(null)}
-          className="text-text-muted hover:text-text-primary ml-4 cursor-pointer"
-        >
-          ✕
-        </button>
+      <div className="min-h-screen flex items-center justify-center bg-[#FFFFFF] dark:bg-[#0B0E11] text-sm text-[#6B7280]">
+        Loading QUANTIS workspace...
       </div>
     );
   }
+  if (!user) return <Navigate to="/login" replace />;
+  return children;
+}
 
-  return (
-    <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 px-4 py-3 rounded-lg flex items-center justify-between m-4 text-xs font-medium">
-      <div className="flex items-center space-x-2">
-        <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
-        <span>{errorMessage}</span>
+function RequireAdmin({ children }: { children: React.ReactElement }) {
+  const { user, loading } = useAuth();
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#FFFFFF] dark:bg-[#0B0E11] text-sm text-[#6B7280]">
+        Verifying permissions...
       </div>
-      <button
-        onClick={() => setErrorMessage(null)}
-        className="text-text-muted hover:text-text-primary ml-4 cursor-pointer"
-      >
-        ✕
-      </button>
-    </div>
+    );
+  }
+  if (!user) return <Navigate to="/login" replace />;
+  if (!['SUPPORT', 'MODERATOR', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
+    return <Navigate to="/app" replace />;
+  }
+  return children;
+}
+
+export function App() {
+  return (
+    <ThemeProvider>
+      <AuthProvider>
+        <MarketProvider>
+          <BrowserRouter>
+            <Routes>
+              {/* Public Routes (16+ routes) */}
+              <Route element={<PublicLayout />}>
+                <Route path="/" element={<HomePage />} />
+                <Route path="/features" element={<FeaturesPage />} />
+                <Route path="/pricing" element={<PricingPage />} />
+                <Route path="/markets" element={<MarketsPage />} />
+                <Route path="/strategies" element={<PublicStrategiesPage />} />
+                <Route
+                  path="/about"
+                  element={
+                    <StaticContentPage
+                      title="About QUANTIS"
+                      subtitle="Precision. Intelligence. Control."
+                      sections={[
+                        {
+                          heading: 'Our Engineering Standard',
+                          body: 'QUANTIS is a multi-user quantitative trading, automation, and financial governance platform built for traders who require transparent risk rules, verified broker connectivity, and causal historical testing.',
+                        },
+                        {
+                          heading: 'Separation of Concerns',
+                          body: 'Market streaming, strategy evaluation, independent risk validation, and financial ledger tracking operate as isolated layers so no automated strategy can bypass safety limits.',
+                        },
+                      ]}
+                    />
+                  }
+                />
+                <Route
+                  path="/documentation"
+                  element={
+                    <StaticContentPage
+                      title="Documentation"
+                      subtitle="Platform reference for Deriv connectivity, Strategy DSL, and Risk Controls."
+                      sections={[
+                        {
+                          heading: 'Deriv OAuth 2.0 Integration',
+                          body: 'Connect Demo and Real accounts cleanly using OAuth 2.0 with PKCE. Execution sockets mint single-use OTP URLs server-side without ever exposing access tokens in browser storage.',
+                        },
+                        {
+                          heading: 'Causal Backtesting',
+                          body: 'Every Strategy Lab evaluation inspects only past closed candles (`0..i`) before computing signals and splits datasets into In-Sample, Out-of-Sample, and 3-fold Walk-Forward windows.',
+                        },
+                      ]}
+                    />
+                  }
+                />
+                <Route
+                  path="/security"
+                  element={
+                    <StaticContentPage
+                      title="Security Architecture"
+                      subtitle="Defense-in-depth protections for trader accounts, tokens, and operational governance."
+                      sections={[
+                        {
+                          heading: 'Credential Encryption & Session Isolation',
+                          body: 'Deriv tokens are encrypted at rest using AES-256-GCM. Passwords use salted scrypt hashing, and accounts support RFC 6238 TOTP Two-Factor Authentication.',
+                        },
+                        {
+                          heading: 'Role-Based Access & Audit Logging',
+                          body: 'Strict server-side ownership checks and role authorization isolate every user workspace and log sensitive actions with actor attribution.',
+                        },
+                      ]}
+                    />
+                  }
+                />
+                <Route
+                  path="/help"
+                  element={
+                    <StaticContentPage
+                      title="Help Center"
+                      subtitle="Common operational guides for QUANTIS traders."
+                      sections={[
+                        {
+                          heading: 'Switching Between Real & Demo Accounts',
+                          body: 'Once connected in Deriv Connections, use the account selector in the workspace header bar to switch cleanly between your linked Real and Demo accounts.',
+                        },
+                        {
+                          heading: 'Unlocking Real-Account Automation',
+                          body: 'Automated bots default to blocked on Real accounts until you explicitly verify your risk parameters and enable Real Automation inside Risk Controls.',
+                        },
+                      ]}
+                    />
+                  }
+                />
+                <Route path="/contact" element={<ContactPage />} />
+                <Route
+                  path="/legal/terms"
+                  element={
+                    <StaticContentPage
+                      title="Terms of Service"
+                      subtitle="Operational terms governing use of the QUANTIS platform."
+                      sections={[
+                        {
+                          heading: 'Platform Scope',
+                          body: 'QUANTIS provides software tools for quantitative analysis, automated execution orchestration via third-party broker APIs, and financial record tracking. QUANTIS does not act as a custodian or provide individualized investment advice.',
+                        },
+                      ]}
+                    />
+                  }
+                />
+                <Route
+                  path="/legal/privacy"
+                  element={
+                    <StaticContentPage
+                      title="Privacy Policy"
+                      subtitle="How QUANTIS stores and protects user data."
+                      sections={[
+                        {
+                          heading: 'Data Handling & Deletion',
+                          body: 'We store only the operational data required for authentication, broker connectivity, strategy management, and audit compliance. Users may permanently delete their account and associated records inside Account Settings.',
+                        },
+                      ]}
+                    />
+                  }
+                />
+                <Route
+                  path="/legal/risk"
+                  element={
+                    <StaticContentPage
+                      title="Risk Disclosure"
+                      subtitle="Important financial risk notice for derivative trading and automation."
+                      sections={[
+                        {
+                          heading: 'Capital Risk & Simulation Disclaimer',
+                          body: 'Trading derivatives and synthetic indices carries high risk of capital loss. Automated strategies can experience rapid consecutive losses during volatile regimes. Historical and backtest results are strictly simulated and never guarantee future performance.',
+                        },
+                      ]}
+                    />
+                  }
+                />
+                <Route path="/login" element={<LoginPage />} />
+                <Route path="/register" element={<RegisterPage />} />
+                <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+                <Route path="/reset-password" element={<ResetPasswordPage />} />
+                <Route path="/verify-email" element={<VerifyEmailPage />} />
+              </Route>
+
+              {/* Authenticated Application Routes (24 routes) */}
+              <Route
+                path="/app"
+                element={
+                  <RequireAuth>
+                    <AppLayout />
+                  </RequireAuth>
+                }
+              >
+                <Route index element={<OverviewPage />} />
+                <Route path="trade" element={<TradeTerminalPage />} />
+                <Route path="markets" element={<AppMarketsPage />} />
+                <Route path="watchlist" element={<WatchlistPage />} />
+                <Route path="bots" element={<BotsPage />} />
+                <Route path="strategies" element={<StrategiesPage />} />
+                <Route path="lab" element={<StrategyLabPage />} />
+                <Route path="signals" element={<SignalsPage />} />
+                <Route path="portfolio" element={<PortfolioPage />} />
+                <Route path="history" element={<TradeHistoryPage />} />
+                <Route path="analytics" element={<AnalyticsPage />} />
+                <Route path="risk" element={<RiskControlsPage />} />
+                <Route path="notifications" element={<NotificationsPage />} />
+                <Route path="journal" element={<JournalPage />} />
+                <Route path="wallet" element={<WalletOverviewPage />} />
+                <Route path="wallet/deposit" element={<WalletOperationPage mode="DEPOSIT" />} />
+                <Route path="wallet/withdraw" element={<WalletOperationPage mode="WITHDRAWAL" />} />
+                <Route path="wallet/transfer" element={<WalletOperationPage mode="TRANSFER" />} />
+                <Route path="transactions" element={<TransactionsPage />} />
+                <Route path="statements" element={<StatementsPage />} />
+                <Route path="connections" element={<ConnectionsPage />} />
+                <Route path="settings" element={<SettingsPage />} />
+                <Route path="billing" element={<BillingPage />} />
+                <Route path="support" element={<SupportPage />} />
+              </Route>
+
+              {/* Admin Console Routes (10 routes) */}
+              <Route
+                path="/admin"
+                element={
+                  <RequireAdmin>
+                    <AdminLayout />
+                  </RequireAdmin>
+                }
+              >
+                <Route index element={<AdminOverviewPage />} />
+                <Route path="users" element={<AdminUsersPage />} />
+                <Route path="connections" element={<AdminConnectionsPage />} />
+                <Route path="bots" element={<AdminBotsPage />} />
+                <Route path="subscriptions" element={<AdminSubscriptionsPage />} />
+                <Route path="transactions" element={<AdminTransactionsPage />} />
+                <Route path="financial-monitoring" element={<AdminFinancialMonitoringPage />} />
+                <Route path="audit" element={<AdminAuditPage />} />
+                <Route path="support" element={<AdminSupportPage />} />
+                <Route path="system" element={<AdminSystemPage />} />
+              </Route>
+
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </BrowserRouter>
+        </MarketProvider>
+      </AuthProvider>
+    </ThemeProvider>
   );
 }
 
-export default function App() {
-  return (
-    <ErrorBoundary>
-      <GlobalStateProvider>
-        <MarketDataProvider>
-          <QuantisProvider>
-            <AuthGate>
-              <AppShell>
-                <AuthUrlErrorConsumer />
-                <ActiveViewRenderer />
-              </AppShell>
-            </AuthGate>
-            <QuantisModalsContainer />
-          </QuantisProvider>
-        </MarketDataProvider>
-      </GlobalStateProvider>
-    </ErrorBoundary>
-  );
-}
+export default App;

@@ -1,25 +1,14 @@
 /**
- * AppexQuant Markets Global - Deriv WebSocket Stream Handler
- * Dedicated Vercel Node Serverless Endpoint for /api/deriv/stream
- *
- * Implements:
- * - Direct HTTP 101 Switching Protocols WebSocket Upgrade Handshake
- * - Server-Sent Events (SSE) Fallback Stream
- * - HTTP 200 Gateway Health & Diagnostic Status
+ * QUANTIS — Deriv WebSocket Stream Handler (Vercel Serverless / HTTP Upgrade + SSE)
  */
-
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { IncomingMessage } from 'http';
-import { derivGateway } from '../../src/services/deriv/DerivGateway.js';
-import { logger } from '../../src/observability/logger.js';
+import { derivGateway } from '../../src/server/deriv/gateway.ts';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
-    // Ensure resilient upstream connection to Deriv
     if (derivGateway.getConnectionState() === 'DISCONNECTED') {
-      derivGateway.connect().catch((err) => {
-        logger.warn('[DerivStreamHandler] Upstream connection notice:', { error: err?.message || String(err) });
-      });
+      derivGateway.connect().catch(() => {});
     }
 
     const upgradeHeader = req.headers['upgrade'];
@@ -28,20 +17,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       (typeof upgradeHeader === 'string' && upgradeHeader.toLowerCase() === 'websocket') ||
       (typeof connectionHeader === 'string' && connectionHeader.toLowerCase().includes('upgrade'));
 
-    // 1. True WebSocket Handshake (Sends HTTP 101 Switching Protocols)
     if (isWsUpgrade) {
-      const socket = req.socket || (res as any)?.socket;
+      const socket = req.socket || (res as unknown as { socket?: IncomingMessage['socket'] })?.socket;
       if (!socket) {
         res.status(400).json({ error: 'Socket unavailable for WebSocket upgrade' });
         return;
       }
-
-      const head = (req as any).rawBody || Buffer.alloc(0);
+      const head = (req as unknown as { rawBody?: Buffer }).rawBody || Buffer.alloc(0);
       derivGateway.handleUpgrade(req as unknown as IncomingMessage, socket, head);
       return;
     }
 
-    // 2. Server-Sent Events (SSE) Fallback Stream
     const acceptHeader = req.headers['accept'] || '';
     const isSSE =
       (typeof acceptHeader === 'string' && acceptHeader.includes('text/event-stream')) ||
@@ -52,52 +38,40 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
-      if (typeof (res as any).flushHeaders === 'function') {
-        (res as any).flushHeaders();
+      if (typeof (res as unknown as { flushHeaders?: () => void }).flushHeaders === 'function') {
+        (res as unknown as { flushHeaders: () => void }).flushHeaders();
       }
 
       res.write(`data: ${JSON.stringify({ type: 'status', data: derivGateway.getStatus() })}\n\n`);
 
-      const symbol = (req.query?.symbol as string) || '';
-      let unsubTick: (() => void) | null = null;
-
-      if (symbol) {
-        unsubTick = derivGateway.subscribeTick(symbol, (tick) => {
-          try {
-            res.write(`data: ${JSON.stringify({ type: 'tick', data: tick })}\n\n`);
-          } catch {}
-        });
-      }
-
-      const unsubBalance = derivGateway.onBalanceChange((bal) => {
+      const symbol = (req.query?.symbol as string) || 'R_100';
+      const unsubTick = derivGateway.subscribeTick(symbol, (tick) => {
         try {
-          res.write(`data: ${JSON.stringify({ type: 'balance', data: bal })}\n\n`);
-        } catch {}
-      });
-
-      const unsubProfile = derivGateway.onProfileChange((prof) => {
-        try {
-          res.write(`data: ${JSON.stringify({ type: 'profile', data: prof })}\n\n`);
-        } catch {}
+          res.write(`data: ${JSON.stringify({ type: 'tick', data: tick })}\n\n`);
+        } catch {
+          // ignore
+        }
       });
 
       const unsubStatus = derivGateway.onStatusChange((status) => {
         try {
           res.write(`data: ${JSON.stringify({ type: 'status', data: status })}\n\n`);
-        } catch {}
+        } catch {
+          // ignore
+        }
       });
 
       const ssePing = setInterval(() => {
         try {
           res.write(`: ping ${Date.now()}\n\n`);
-        } catch {}
-      }, 15000);
+        } catch {
+          // ignore
+        }
+      }, 15_000);
 
       req.on('close', () => {
         clearInterval(ssePing);
-        if (unsubTick) unsubTick();
-        unsubBalance();
-        unsubProfile();
+        unsubTick();
         unsubStatus();
         res.end();
       });
@@ -105,31 +79,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return;
     }
 
-    // 3. HTTP 200 Gateway Diagnostic Status Info
-    const status = derivGateway.getStatus();
     res.status(200).json({
-      status: 'success',
-      data: {
-        endpoint: '/api/deriv/stream',
-        gateway: 'AppexQuant-Deriv-Gateway',
-        protocols: ['WebSocket (RFC 6455)', 'Server-Sent Events (SSE)'],
-        connectionState: status.state,
-        isAuthorized: status.isAuthorized,
-        activeSymbolsCount: status.activeSymbolsCount,
-        subscribedSymbolsCount: status.subscribedSymbolsCount,
-        connectedClientsCount: status.connectedClientsCount,
-        latencyMs: status.latencyMs,
-        uptimeSeconds: status.uptimeSeconds,
-        timestamp: new Date().toISOString(),
-      },
+      status: 'ok',
+      endpoint: '/api/deriv/stream',
+      gateway: 'QUANTIS-Deriv-Gateway',
+      protocols: ['WebSocket (RFC 6455)', 'Server-Sent Events (SSE)'],
+      ...derivGateway.getStatus(),
+      timestamp: new Date().toISOString(),
     });
-  } catch (err: any) {
-    logger.error('[DerivStreamHandler] Error handling stream request:', { error: err?.message || String(err) });
+  } catch (err: unknown) {
     if (!res.headersSent) {
       res.status(500).json({
         status: 'error',
-        message: 'Internal Gateway Error',
-        code: 'GATEWAY_ERROR',
+        message: err instanceof Error ? err.message : 'Internal Gateway Error',
       });
     }
   }

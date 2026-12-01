@@ -1,0 +1,343 @@
+export type UserRole = 'USER' | 'SUPPORT' | 'MODERATOR' | 'ADMIN' | 'SUPER_ADMIN';
+export type UserStatus = 'ACTIVE' | 'SUSPENDED' | 'PENDING_VERIFICATION' | 'DELETED';
+export type ThemeMode = 'light' | 'dark' | 'system';
+
+export type PlanId = 'free' | 'starter' | 'pro' | 'quant' | 'enterprise';
+
+export interface PlanEntitlements {
+  planId: PlanId;
+  name: string;
+  targetAudience: string;
+  maxActiveBots: number;
+  strategyLabAccess: boolean;
+  historicalBacktestBars: number;
+  aiDailyQuota: number;
+  advancedAnalytics: boolean;
+  maxDerivConnections: number;
+  csvExportLimitPerDay: number;
+  priceMonthlyUsd: number | null; // null if external payment integration pending / custom
+}
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  fullName: string;
+  role: UserRole;
+  status: UserStatus;
+  emailVerified: boolean;
+  mfaEnabled: boolean;
+  country: string;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+export interface UserPreferences {
+  userId: string;
+  theme: ThemeMode;
+  defaultSymbol: string;
+  defaultTimeframe: string;
+  notifyTrades: boolean;
+  notifyBots: boolean;
+  notifyRisk: boolean;
+  notifyFinancial: boolean;
+  notifySecurity: boolean;
+  emailNotifications: boolean;
+  telegramChatId?: string;
+}
+
+export interface DerivAccountInfo {
+  loginId: string;
+  accountType: 'demo' | 'real';
+  currency: string;
+  balance: number;
+  landingCompany: string;
+  status: 'ACTIVE' | 'DISABLED';
+  isActive: boolean;
+  lastSyncedAt: string;
+}
+
+export interface SafeDerivConnection {
+  connected: boolean;
+  status: 'CONNECTED' | 'DISCONNECTED' | 'EXPIRED' | 'RECONNECT_REQUIRED';
+  primaryLoginId?: string;
+  activeLoginId?: string;
+  accountType?: 'demo' | 'real';
+  currency?: string;
+  balance?: number;
+  scopes: string[];
+  accounts: DerivAccountInfo[];
+  lastSyncedAt?: string;
+  expiresAt?: string | null;
+}
+
+export interface MarketSymbol {
+  symbol: string;
+  displayName: string;
+  market: string;
+  submarket: string;
+  pip: number;
+  marketDisplayName: string;
+  exchangeIsOpen: boolean;
+}
+
+export interface LiveTick {
+  symbol: string;
+  quote: number;
+  bid?: number;
+  ask?: number;
+  epoch: number;
+  changePct: number;
+  prevQuote?: number;
+  receivedAt: number;
+}
+
+export interface CandleBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export type BotLifecycleState =
+  | 'DRAFT'
+  | 'VALIDATING'
+  | 'READY'
+  | 'RUNNING'
+  | 'PAUSED'
+  | 'STOPPING'
+  | 'STOPPED'
+  | 'FAILED'
+  | 'REQUIRES_REAUTHORIZATION'
+  | 'RISK_LOCKED'
+  | 'MARKET_UNAVAILABLE';
+
+export type StrategyTemplateKey =
+  | 'MA_CROSSOVER'
+  | 'RSI_REVERSAL'
+  | 'MACD_MOMENTUM'
+  | 'BOLLINGER_BANDS'
+  | 'TREND_FOLLOWING'
+  | 'BREAKOUT'
+  | 'VOLATILITY_BASED'
+  | 'MULTI_INDICATOR'
+  | 'CUSTOM_RULE';
+
+export type IndicatorName = 'SMA' | 'EMA' | 'RSI' | 'MACD' | 'BOLLINGER' | 'ATR' | 'STOCHASTIC' | 'VWAP' | 'PRICE';
+export type RuleOperator = 'GT' | 'LT' | 'GTE' | 'LTE' | 'CROSSES_ABOVE' | 'CROSSES_BELOW';
+
+export interface StrategyCondition {
+  id: string;
+  leftIndicator: IndicatorName;
+  leftPeriod: number;
+  operator: RuleOperator;
+  rightType: 'VALUE' | 'INDICATOR';
+  rightValue?: number;
+  rightIndicator?: IndicatorName;
+  rightPeriod?: number;
+}
+
+export interface StrategyDSL {
+  combinator: 'AND' | 'OR';
+  timeframe: '60' | '300' | '900' | '3600';
+  entryConditions: StrategyCondition[];
+  exitConditions: StrategyCondition[];
+  contractDirection: 'CALL' | 'PUT' | 'AUTO';
+  duration: number;
+  durationUnit: 't' | 's' | 'm';
+  maxHoldBars?: number;
+}
+
+export interface StrategyRecord {
+  id: string;
+  userId: string;
+  name: string;
+  templateKey: StrategyTemplateKey;
+  description: string;
+  dsl: StrategyDSL;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BotConfig {
+  name: string;
+  description: string;
+  symbol: string;
+  accountLoginId: string;
+  accountMode: 'demo' | 'real';
+  contractType: 'CALL' | 'PUT';
+  strategyId?: string;
+  templateKey: StrategyTemplateKey;
+  dsl: StrategyDSL;
+  stake: number;
+  maxTradesPerSession: number;
+  maxDailyLoss: number;
+  maxDrawdownPct: number;
+  maxConsecutiveLosses: number;
+  cooldownSeconds: number;
+  scheduleStartUtc: number; // 0-23
+  scheduleEndUtc: number;   // 0-23
+  notifyOnTrade: boolean;
+}
+
+export interface BotRecord {
+  id: string;
+  userId: string;
+  config: BotConfig;
+  state: BotLifecycleState;
+  haltReason?: string;
+  tradesCount: number;
+  winsCount: number;
+  lossesCount: number;
+  consecutiveLosses: number;
+  realizedPnl: number;
+  lastExecutionAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RiskLimitConfig {
+  userId: string;
+  maxStakePerTrade: number;
+  maxDailyLoss: number;
+  maxDrawdownPct: number;
+  maxOpenExposure: number;
+  maxConcurrentTrades: number;
+  maxConsecutiveLosses: number;
+  cooldownSeconds: number;
+  scheduleStartUtc: number;
+  scheduleEndUtc: number;
+  realAutomationEnabled: boolean;
+  emergencyStopActive: boolean;
+  updatedAt: string;
+}
+
+export interface RiskEventRecord {
+  id: string;
+  userId: string;
+  botId?: string;
+  decision: 'ALLOWED' | 'BLOCKED';
+  ruleCode: string;
+  reason: string;
+  symbol?: string;
+  stake?: number;
+  createdAt: string;
+}
+
+export interface TradeRecord {
+  id: string;
+  userId: string;
+  botId?: string;
+  accountLoginId: string;
+  accountMode: 'demo' | 'real';
+  symbol: string;
+  contractType: string;
+  contractId?: string;
+  transactionRef?: string;
+  stake: number;
+  payout: number;
+  profit: number;
+  entrySpot?: number;
+  exitSpot?: number;
+  status: 'OPEN' | 'WON' | 'LOST' | 'SOLD' | 'UNCERTAIN' | 'FAILED';
+  executionSource: 'MANUAL' | 'AUTOMATED';
+  openedAt: string;
+  settledAt?: string;
+}
+
+export type FinancialTxType = 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' | 'TRADE_BUY' | 'TRADE_SETTLE' | 'FEE' | 'ADJUSTMENT';
+export type FinancialTxStatus = 'INITIATED' | 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'REJECTED' | 'CANCELLED' | 'FAILED';
+
+export interface FinancialTransactionRecord {
+  id: string;
+  userId: string;
+  accountLoginId: string;
+  idempotencyKey: string;
+  txType: FinancialTxType;
+  method: string;
+  currency: string;
+  amount: number;
+  fee: number;
+  status: FinancialTxStatus;
+  providerReference: string;
+  cashierUrl?: string;
+  note?: string;
+  createdAt: string;
+  finalizedAt?: string;
+}
+
+export interface WalletAccountSummary {
+  accountLoginId: string;
+  accountType: 'demo' | 'real';
+  currency: string;
+  availableBalance: number;
+  reservedBalance: number;
+  pendingDeposit: number;
+  pendingWithdrawal: number;
+  tradingAccountBalance: number;
+}
+
+export interface NotificationRecord {
+  id: string;
+  userId: string;
+  category:
+    | 'TRADE_EXECUTION'
+    | 'TRADE_SETTLEMENT'
+    | 'BOT_STATUS'
+    | 'RISK_ALERT'
+    | 'DEPOSIT_UPDATE'
+    | 'WITHDRAWAL_UPDATE'
+    | 'TRANSFER_UPDATE'
+    | 'ACCOUNT_DISCONNECTION'
+    | 'TOKEN_EXPIRY'
+    | 'SECURITY_ALERT'
+    | 'SUBSCRIPTION_UPDATE';
+  title: string;
+  message: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface JournalEntryRecord {
+  id: string;
+  userId: string;
+  tradeId?: string;
+  title: string;
+  notes: string;
+  strategyTag: string;
+  marketObservation: string;
+  reflection: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SupportTicketRecord {
+  id: string;
+  userId: string;
+  subject: string;
+  category: string;
+  priority: 'LOW' | 'NORMAL' | 'HIGH';
+  status: 'OPEN' | 'IN_PROGRESS' | 'RESOLVED' | 'CLOSED';
+  messages: Array<{
+    id: string;
+    senderRole: string;
+    senderEmail: string;
+    body: string;
+    createdAt: string;
+  }>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  userId?: string;
+  actorId: string;
+  action: string;
+  resourceType: string;
+  resourceId?: string;
+  metadata?: Record<string, unknown>;
+  ipAddress?: string;
+  createdAt: string;
+}

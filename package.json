@@ -1,10 +1,12 @@
 {
-  "name": "appexquant-markets-global",
+  "name": "quantis",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "description": "QUANTIS — Precision. Intelligence. Control. Quantitative trading, automation, and financial management platform.",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "worker": "tsx src/server/workers/runWorker.ts",
     "build": "VITE_DERIV_DEPOSIT_URL=https://home.deriv.com node scripts/check-env.mjs && prisma generate --schema=./src/lib/db/schema.prisma && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --tree-shaking=true --minify-syntax --define:process.env.NODE_ENV='\"production\"' --outfile=dist/server.cjs",
     "postinstall": "prisma generate --schema=./src/lib/db/schema.prisma",
     "start": "node dist/server.cjs",
@@ -15,20 +17,23 @@
     "db:push": "prisma db push --schema=./src/lib/db/schema.prisma"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
+    "@google/genai": "^3.6.1",
     "@prisma/client": "^6.4.1",
     "@supabase/supabase-js": "^2.112.3",
     "@vercel/node": "^5.9.9",
     "d3": "^7.9.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "lightweight-charts": "^5.3.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "pg": "^8.23.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "react-router-dom": "^7.18.7",
     "recharts": "^3.10.1",
-    "ws": "^8.21.3"
+    "ws": "^8.21.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.14",

@@ -1,34 +1,43 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#0F172A" />
-    <meta name="description" content="Quantis FX - Quantitative trading, bot automation, and educational platform integrated with the Deriv WebSocket API." />
-    <meta property="og:title" content="Quantis FX | Quantitative Bot Suite & Academy" />
-    <meta property="og:description" content="Quantis FX - Quantitative trading, bot automation, and educational platform integrated with the Deriv WebSocket API." />
+    <meta name="theme-color" content="#0B0E11" />
+    <meta name="description" content="QUANTIS — Quantitative Trading & Intelligence. Precision. Intelligence. Control." />
+    <meta property="og:title" content="QUANTIS | Quantitative Trading & Intelligence" />
+    <meta property="og:description" content="Precision. Intelligence. Control. Quantitative trading terminal, automated strategy workers, and unified financial operations." />
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="Quantis FX" />
-    <link rel="apple-touch-icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%230F172A'/><path d='M20 70 L40 40 L60 55 L80 25' stroke='%2306B6D4' stroke-width='8' fill='none' stroke-linecap='round'/></svg>" />
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <title>Quantis FX | Quantitative Bot Suite & Academy</title>
+    <meta name="apple-mobile-web-app-title" content="QUANTIS" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='12' fill='%230B0E11'/><rect x='14' y='14' width='14' height='14' rx='2' fill='%23FFFFFF'/><rect x='36' y='14' width='14' height='14' rx='2' fill='%230066FF'/><rect x='14' y='36' width='14' height='14' rx='2' fill='%23FFFFFF'/><rect x='36' y='36' width='14' height='14' rx='2' fill='%2300C076'/></svg>" />
+    <link rel="apple-touch-icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='12' fill='%230B0E11'/><rect x='14' y='14' width='14' height='14' rx='2' fill='%23FFFFFF'/><rect x='36' y='14' width='14' height='14' rx='2' fill='%230066FF'/><rect x='14' y='36' width='14' height='14' rx='2' fill='%23FFFFFF'/><rect x='36' y='36' width='14' height='14' rx='2' fill='%2300C076'/></svg>" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <title>QUANTIS | Quantitative Trading & Intelligence</title>
     <script>
-      (function() {
+      (function () {
         try {
-          var saved = localStorage.getItem('appex_theme_mode_v1');
-          var dark = true;
-          if (saved === 'light') {
-            dark = false;
+          var mode = localStorage.getItem('quantis_theme_mode_v1') || 'system';
+          var isDark = true;
+          if (mode === 'light') {
+            isDark = false;
+          } else if (mode === 'dark') {
+            isDark = true;
+          } else {
+            isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
           }
           var html = document.documentElement;
           html.classList.remove('dark', 'light');
-          html.classList.add(dark ? 'dark' : 'light');
-          html.setAttribute('data-theme', dark ? 'dark' : 'light');
+          html.classList.add(isDark ? 'dark' : 'light');
+          html.setAttribute('data-theme', isDark ? 'dark' : 'light');
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', isDark ? '#0B0E11' : '#FFFFFF');
+          }
         } catch (e) {}
       })();
     </script>
@@ -38,13 +47,10 @@
     <script type="module" src="/src/main.tsx"></script>
     <script>
       if ('serviceWorker' in navigator && window.location.protocol === 'https:') {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js').catch(err => {
-            console.log('ServiceWorker registration failed: ', err);
-          });
+        window.addEventListener('load', function () {
+          navigator.serviceWorker.register('/sw.js').catch(function () {});
         });
       }
     </script>
   </body>
 </html>
-

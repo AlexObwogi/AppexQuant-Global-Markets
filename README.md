@@ -1,4 +1,4 @@
-# AppexQuant Markets Global
+# Quantis FX
 
 > **Institutional Quantitative Trading, Risk-Mirroring, Cryptographic Audit Ledger & Developer API Gateway.**
 
@@ -13,7 +13,7 @@
 
 ## 🏛️ Executive Overview
 
-**AppexQuant Markets Global** is an institutional-grade algorithmic execution, risk orchestration, and quantitative trading platform. Designed for professional trading desks, prop firm competitors, and algorithmic quants, AppexQuant unifies real-time market data streaming (Deriv WebSocket, Binance Feed, MT5/cTrader bridge), cryptographic trade verification, automated anti-tilt risk circuit breakers, prop firm risk-mirroring engines, creator revenue split ledgers, social automation dispatchers, and an enterprise public developer API gateway.
+**Quantis FX** is an institutional-grade algorithmic execution, risk orchestration, and quantitative trading platform. Designed for professional trading desks, prop firm competitors, and algorithmic quants, Quantis FX unifies real-time market data streaming (Deriv WebSocket, Binance Feed, MT5/cTrader bridge), cryptographic trade verification, automated anti-tilt risk circuit breakers, prop firm risk-mirroring engines, creator revenue split ledgers, social automation dispatchers, and an enterprise public developer API gateway.
 
 ---
 
@@ -52,7 +52,7 @@ flowchart TD
 
 ## 🌐 Public Developer API & Documentation Guide
 
-AppexQuant provides an institutional REST & WebSocket API secured with **SHA-256 hashed API Keys** and **HMAC-SHA256 request signing**.
+Quantis FX provides an institutional REST & WebSocket API secured with **SHA-256 hashed API Keys** and **HMAC-SHA256 request signing**.
 
 ### Interactive API Explorers
 - 📖 **Interactive Swagger UI**: [`http://localhost:3000/docs`](http://localhost:3000/docs)
@@ -70,7 +70,7 @@ AppexQuant provides an institutional REST & WebSocket API secured with **SHA-256
 - **Response**:
 ```json
 {
-  "system": "AppexQuant Core Engine",
+  "system": "Quantis FX Core Engine",
   "timestamp": "2026-09-13T12:00:00Z",
   "websocket_gateway": "Connected (Deriv WS & Binance Feed)",
   "active_symbols": ["XAU/USD", "EUR/USD", "BTC/USD", "Volatility 75 Index"],
@@ -134,7 +134,7 @@ AppexQuant provides an institutional REST & WebSocket API secured with **SHA-256
 {
   "channels": ["telegram", "discord", "tiktok"],
   "message_payload": "⚡ [AI Signal Alert] Gold XAU/USD Momentum Breakout at $2,514.80. Target 1:3.2 RR.",
-  "media_url": "https://cdn.appexquant.markets/charts/xauusd_4h_breakout.png"
+  "media_url": "https://cdn.quantis_fx.markets/charts/xauusd_4h_breakout.png"
 }
 ```
 - **Response**:
@@ -222,7 +222,7 @@ verifyAuditProof('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8
 
 ## 🔒 Security & Rate Limiting
 
-AppexQuant enforces strict rate-limiting per API key with standard response headers:
+Quantis FX enforces strict rate-limiting per API key with standard response headers:
 - `X-RateLimit-Limit`: Maximum requests allowed per 60-second window.
 - `X-RateLimit-Remaining`: Remaining request quota in the current window.
 - `X-RateLimit-Reset`: Time in seconds until the quota window resets.
@@ -253,7 +253,7 @@ DERIV_OAUTH_SCOPE=read,trade,admin,payments # or space-separated: "read trade ad
 DERIV_WS_URL=wss://ws.derivws.com/websockets/v3
 
 # Database & Storage
-POSTGRES_CONNECTION_STRING=postgresql://postgres:password@localhost:5432/appexquant_prod
+POSTGRES_CONNECTION_STRING=postgresql://postgres:password@localhost:5432/quantis_fx_prod
 
 # Security & Tokens
 SESSION_SECRET=your_32_byte_hex_session_secret_key_here
@@ -313,4 +313,4 @@ Open http://localhost:3000/redoc for ReDoc
 
 ## 📜 License
 
-Proprietary Institutional License &copy; 2026 AppexQuant Markets Global. All rights reserved.
+Proprietary Institutional License &copy; 2026 Quantis FX. All rights reserved.

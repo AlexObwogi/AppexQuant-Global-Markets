@@ -1,6 +1,5 @@
-// AppexQuant Markets Global - Production Prisma Schema
-// Optimized for High-Concurrency Connection Pooling (PgBouncer / Prisma Accelerate)
-// Includes strict indexes for sub-millisecond query execution on high-frequency tables.
+// QUANTIS — Production Prisma Schema
+// Multi-user quantitative trading, automation, risk, and financial management platform.
 
 generator client {
   provider = "prisma-client-js"
@@ -14,11 +13,8 @@ datasource db {
 
 enum Role {
   USER
-  SUPPORT_AGENT
-  CONTENT_MANAGER
-  TRADING_OPERATOR
-  RISK_MANAGER
-  AI_OPERATOR
+  SUPPORT
+  MODERATOR
   ADMIN
   SUPER_ADMIN
 }
@@ -27,283 +23,247 @@ enum UserStatus {
   ACTIVE
   SUSPENDED
   PENDING_VERIFICATION
+  DELETED
 }
 
-enum AccountEnvironment {
-  DEMO
-  PAPER
-  LIVE
+enum BotLifecycleState {
+  DRAFT
+  VALIDATING
+  READY
+  RUNNING
+  PAUSED
+  STOPPING
+  STOPPED
+  FAILED
+  REQUIRES_REAUTHORIZATION
+  RISK_LOCKED
+  MARKET_UNAVAILABLE
 }
 
-model User {
-  id              String         @id @default(uuid()) @db.VarChar(64)
-  email           String         @unique @db.VarChar(255)
-  username        String?        @unique @db.VarChar(100)
-  displayName     String?        @map("display_name") @db.VarChar(150)
-  avatar          String?        @db.VarChar(512)
-  role            Role           @default(USER)
-  status          UserStatus     @default(ACTIVE)
-  derivAccountId  String?        @map("deriv_account_id") @db.VarChar(64)
-  accountType     String?        @default("demo") @map("account_type") @db.VarChar(20)
-  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
-  lastLoginAt     DateTime?      @map("last_login_at") @db.Timestamptz(6)
+model Profile {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  email               String   @unique @db.VarChar(255)
+  fullName            String?  @map("full_name") @db.VarChar(150)
+  role                Role     @default(USER)
+  status              UserStatus @default(PENDING_VERIFICATION)
+  emailVerified       Boolean  @default(false) @map("email_verified")
+  mfaEnabled          Boolean  @default(false) @map("mfa_enabled")
+  country             String?  @db.VarChar(4)
+  passwordHash        String?  @map("password_hash") @db.Text
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  lastLoginAt         DateTime? @map("last_login_at") @db.Timestamptz(6)
 
-  // Relations
-  profile         UserProfile?
-  preferences     UserPreferences?
-  sessions        Session[]
-  derivAccounts   DerivAccount[]
-  orders          Order[]
-  positions       Position[]
-  posts           CommunityPost[]
-  legalRecords    LegalAcceptance[]
-  auditLogs       AuditLog[]
+  preferences         UserPreference?
+  derivConnections    DerivConnection[]
+  derivAccounts       DerivAccount[]
+  subscriptions       Subscription[]
+  strategies          Strategy[]
+  bots                Bot[]
+  riskLimit           RiskLimit?
+  wallets             Wallet[]
+  notifications       Notification[]
+  auditLogs           AuditLog[]
+  supportTickets      SupportTicket[]
 
   @@index([email])
   @@index([role, status])
-  @@index([derivAccountId])
-  @@index([createdAt])
-  @@map("users")
+  @@map("profiles")
 }
 
-model UserProfile {
-  userId               String   @id @map("user_id") @db.VarChar(64)
-  bio                  String?  @db.Text
-  experienceLevel      String?  @default("BEGINNER") @map("experience_level") @db.VarChar(30)
-  preferredEnvironment String?  @default("DEMO") @map("preferred_environment") @db.VarChar(20)
-  country              String?  @db.VarChar(3)
-  phone                String?  @db.VarChar(30)
-  kycStatus            String?  @default("UNVERIFIED") @map("kyc_status") @db.VarChar(30)
-  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+model UserPreference {
+  userId              String   @id @map("user_id") @db.VarChar(64)
+  theme               String   @default("system") @db.VarChar(16)
+  defaultSymbol       String   @default("R_100") @map("default_symbol") @db.VarChar(40)
+  defaultTimeframe    String   @default("60") @map("default_timeframe") @db.VarChar(16)
+  notifyTrades        Boolean  @default(true) @map("notify_trades")
+  notifyBots          Boolean  @default(true) @map("notify_bots")
+  notifyRisk          Boolean  @default(true) @map("notify_risk")
+  notifyFinancial     Boolean  @default(true) @map("notify_financial")
+  notifySecurity      Boolean  @default(true) @map("notify_security")
+  emailNotifications  Boolean  @default(true) @map("email_notifications")
+  telegramChatId      String?  @map("telegram_chat_id") @db.VarChar(64)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([country])
-  @@index([kycStatus])
-  @@map("user_profiles")
-}
-
-model UserPreferences {
-  userId                String   @id @map("user_id") @db.VarChar(64)
-  theme                 String   @default("dark") @db.VarChar(20)
-  notificationsEnabled  Boolean  @default(true) @map("notifications_enabled")
-  timezone              String   @default("UTC") @db.VarChar(50)
-  language              String   @default("en") @db.VarChar(10)
-  defaultMarket         String   @default("EURUSD") @map("default_market") @db.VarChar(50)
-  defaultTimeframe      String   @default("15m") @map("default_timeframe") @db.VarChar(10)
-  balanceVisibleDefault Boolean  @default(false) @map("balance_visible_default")
-  updatedAt             DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
-
-  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_preferences")
 }
 
-model Session {
-  id          String    @id @default(uuid()) @db.VarChar(64)
-  userId      String    @map("user_id") @db.VarChar(64)
-  token       String    @unique @db.VarChar(512)
-  csrfToken   String    @map("csrf_token") @db.VarChar(128)
-  ipAddress   String?   @map("ip_address") @db.VarChar(64)
-  userAgent   String?   @map("user_agent") @db.VarChar(512)
-  isElevated  Boolean   @default(false) @map("is_elevated")
-  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(6)
-  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  lastActive  DateTime  @default(now()) @map("last_active") @db.Timestamptz(6)
+model DerivConnection {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  primaryLoginId      String   @map("primary_login_id") @db.VarChar(64)
+  encryptedToken      String   @map("encrypted_token") @db.Text
+  encryptedRefresh    String?  @map("encrypted_refresh") @db.Text
+  scopes              String[] @default([])
+  status              String   @default("CONNECTED") @db.VarChar(32)
+  expiresAt           DateTime? @map("expires_at") @db.Timestamptz(6)
+  lastSyncedAt        DateTime? @map("last_synced_at") @db.Timestamptz(6)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId, expiresAt])
-  @@index([token])
-  @@map("auth_sessions")
+  @@unique([userId, primaryLoginId])
+  @@index([userId, status])
+  @@map("deriv_connections")
 }
 
 model DerivAccount {
-  id            String                 @id @db.VarChar(64) // External Deriv loginid e.g. CR123456 / VRTC123456
-  userId        String                 @map("user_id") @db.VarChar(64)
-  accountType   String                 @default("demo") @map("account_type") @db.VarChar(20)
-  currency      String                 @default("USD") @db.VarChar(10)
-  balance       Decimal                @default(0) @db.Decimal(18, 4)
-  equity        Decimal?               @default(0) @db.Decimal(18, 4)
-  isVirtual     Boolean                @default(false) @map("is_virtual")
-  isDisabled    Boolean                @default(false) @map("is_disabled")
-  status        String                 @default("ACTIVE") @db.VarChar(20)
-  lastSyncedAt  DateTime?              @map("last_synced_at") @db.Timestamptz(6)
-  createdAt     DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt     DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  loginId             String   @map("login_id") @db.VarChar(64)
+  accountType         String   @map("account_type") @db.VarChar(16)
+  currency            String   @default("USD") @db.VarChar(16)
+  balance             Decimal  @default(0) @db.Decimal(18, 6)
+  isActive            Boolean  @default(false) @map("is_active")
+  status              String   @default("ACTIVE") @db.VarChar(24)
+  landingCompany      String?  @map("landing_company") @db.VarChar(64)
+  lastSyncedAt        DateTime? @map("last_synced_at") @db.Timestamptz(6)
 
-  user          User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
-  snapshots     DerivAccountSnapshot[]
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId, accountType])
-  @@index([userId, updatedAt])
+  @@unique([userId, loginId])
+  @@index([userId, isActive])
   @@map("deriv_accounts")
 }
 
-model DerivAccountSnapshot {
-  id             String       @id @default(uuid()) @db.VarChar(64)
-  derivAccountId String       @map("deriv_account_id") @db.VarChar(64)
-  userId         String       @map("user_id") @db.VarChar(64)
-  balance        Decimal      @db.Decimal(18, 4)
-  equity         Decimal?     @db.Decimal(18, 4)
-  currency       String       @default("USD") @db.VarChar(10)
-  snapshotKey    String       @map("snapshot_key") @db.VarChar(64) // Idempotent key: e.g. `${derivAccountId}_${timestampHour}`
-  timestamp      DateTime     @default(now()) @db.Timestamptz(6)
+model Subscription {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  planId              String   @default("free") @map("plan_id") @db.VarChar(32)
+  status              String   @default("ACTIVE") @db.VarChar(24)
+  providerRef         String?  @map("provider_ref") @db.VarChar(128)
+  currentPeriodStart  DateTime @default(now()) @map("current_period_start") @db.Timestamptz(6)
+  currentPeriodEnd    DateTime? @map("current_period_end") @db.Timestamptz(6)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  account        DerivAccount @relation(fields: [derivAccountId], references: [id], onDelete: Cascade)
-
-  @@unique([derivAccountId, snapshotKey])
-  @@index([derivAccountId, timestamp])
-  @@index([userId, timestamp])
-  @@map("deriv_account_snapshots")
-}
-
-model Order {
-  id             String             @id @default(uuid()) @db.VarChar(64)
-  userId         String             @map("user_id") @db.VarChar(64)
-  environment    AccountEnvironment @default(DEMO)
-  symbol         String             @db.VarChar(50)
-  orderType      String             @map("order_type") @db.VarChar(30)
-  side           String             @db.VarChar(10)
-  volume         Decimal            @db.Decimal(12, 4)
-  requestedPrice Decimal?           @map("requested_price") @db.Decimal(18, 6)
-  executionPrice Decimal?           @map("execution_price") @db.Decimal(18, 6)
-  status         String             @default("PENDING") @db.VarChar(30)
-  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
-  executedAt     DateTime?          @map("executed_at") @db.Timestamptz(6)
-
-  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([userId, createdAt])
-  @@index([symbol, status])
-  @@index([environment, status])
-  @@map("orders")
-}
-
-model Position {
-  id             String             @id @default(uuid()) @db.VarChar(64)
-  userId         String             @map("user_id") @db.VarChar(64)
-  environment    AccountEnvironment @default(DEMO)
-  symbol         String             @db.VarChar(50)
-  side           String             @db.VarChar(10)
-  volume         Decimal            @db.Decimal(12, 4)
-  entryPrice     Decimal            @map("entry_price") @db.Decimal(18, 6)
-  currentPrice   Decimal            @map("current_price") @db.Decimal(18, 6)
-  unrealizedPnl  Decimal            @default(0) @map("unrealized_pnl") @db.Decimal(18, 4)
-  status         String             @default("OPEN") @db.VarChar(20)
-  openedAt       DateTime           @default(now()) @map("opened_at") @db.Timestamptz(6)
-  closedAt       DateTime?          @map("closed_at") @db.Timestamptz(6)
-
-  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, status])
-  @@index([symbol, status])
-  @@map("positions")
+  @@map("subscriptions")
 }
 
-model LeaderboardEntry {
-  id                     String   @id @default(uuid()) @db.VarChar(64)
-  userId                 String   @map("user_id") @db.VarChar(64)
-  username               String   @db.VarChar(100)
-  displayName            String   @map("display_name") @db.VarChar(150)
-  avatar                 String   @db.VarChar(10)
-  country                String   @db.VarChar(100)
-  window                 String   @db.VarChar(20) // WEEKLY, MONTHLY, YEARLY, ALL_TIME
-  rank                   Int
-  winRate                Decimal  @map("win_rate") @db.Decimal(5, 2)
-  profitFactor           Decimal  @map("profit_factor") @db.Decimal(6, 2)
-  totalProfitUsd         Decimal  @map("total_profit_usd") @db.Decimal(18, 2)
-  roiPercentage          Decimal  @map("roi_percentage") @db.Decimal(8, 2)
-  maxDrawdownPercentage  Decimal  @map("max_drawdown_percentage") @db.Decimal(5, 2)
-  totalTrades            Int      @map("total_trades")
-  firstPlaceFinishes     Int      @default(0) @map("first_place_finishes")
-  isAllTimeLeader        Boolean  @default(false) @map("is_all_time_leader")
-  isVerified             Boolean  @default(true) @map("is_verified")
-  updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+model Strategy {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  name                String   @db.VarChar(140)
+  templateKey         String   @map("template_key") @db.VarChar(64)
+  description         String   @db.Text
+  dslDefinition       Json     @map("dsl_definition")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  @@unique([userId, window])
-  @@index([window, rank])
-  @@index([window, totalProfitUsd])
-  @@index([isAllTimeLeader])
-  @@map("leaderboard_entries")
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("strategies")
 }
 
-model CommunityPost {
-  id             String        @id @default(uuid()) @db.VarChar(64)
-  authorId       String        @map("author_id") @db.VarChar(64)
-  title          String        @db.VarChar(200)
-  content        String        @db.Text
-  category       String        @default("GENERAL") @db.VarChar(50)
-  likesCount     Int           @default(0) @map("likes_count")
-  commentsCount  Int           @default(0) @map("comments_count")
-  isPinned       Boolean       @default(false) @map("is_pinned")
-  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt      DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+model Bot {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  name                String   @db.VarChar(140)
+  strategyId          String?  @map("strategy_id") @db.VarChar(64)
+  symbol              String   @db.VarChar(48)
+  accountLoginId      String   @map("account_login_id") @db.VarChar(64)
+  accountMode         String   @default("demo") @map("account_mode") @db.VarChar(16)
+  contractType        String   @default("CALL") @map("contract_type") @db.VarChar(32)
+  stake               Decimal  @db.Decimal(18, 6)
+  state               BotLifecycleState @default(DRAFT)
+  config              Json
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  author         User          @relation(fields: [authorId], references: [id], onDelete: Cascade)
-  comments       PostComment[]
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([category, createdAt])
-  @@index([authorId, createdAt])
-  @@index([likesCount])
-  @@map("community_posts")
+  @@index([userId, state])
+  @@map("bots")
 }
 
-model PostComment {
-  id         String        @id @default(uuid()) @db.VarChar(64)
-  postId     String        @map("post_id") @db.VarChar(64)
-  authorId   String        @map("author_id") @db.VarChar(64)
-  content    String        @db.Text
-  createdAt  DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+model RiskLimit {
+  userId              String   @id @map("user_id") @db.VarChar(64)
+  maxStakePerTrade    Decimal  @default(25) @map("max_stake_per_trade") @db.Decimal(18, 6)
+  maxDailyLoss        Decimal  @default(100) @map("max_daily_loss") @db.Decimal(18, 6)
+  maxDrawdownPct      Decimal  @default(10) @map("max_drawdown_pct") @db.Decimal(6, 2)
+  maxOpenExposure     Decimal  @default(150) @map("max_open_exposure") @db.Decimal(18, 6)
+  maxConcurrentTrades Int      @default(3) @map("max_concurrent_trades")
+  maxConsecutiveLoss  Int      @default(4) @map("max_consecutive_loss")
+  cooldownSeconds     Int      @default(60) @map("cooldown_seconds")
+  realAutomationEnabled Boolean @default(false) @map("real_automation_enabled")
+  emergencyStopActive Boolean  @default(false) @map("emergency_stop_active")
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  post       CommunityPost @relation(fields: [postId], references: [id], onDelete: Cascade)
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([postId, createdAt])
-  @@map("post_comments")
+  @@map("risk_limits")
 }
 
-model LegalAcceptance {
-  id           String   @id @default(uuid()) @db.VarChar(64)
-  userId       String   @map("user_id") @db.VarChar(64)
-  documentId   String   @map("document_id") @db.VarChar(100)
-  version      String   @db.VarChar(20)
-  acceptedAt   DateTime @default(now()) @map("accepted_at") @db.Timestamptz(6)
-  ipAddress    String?  @map("ip_address") @db.VarChar(64)
-  userAgent    String?  @map("user_agent") @db.VarChar(512)
+model Wallet {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  accountLoginId      String   @map("account_login_id") @db.VarChar(64)
+  currency            String   @default("USD") @db.VarChar(16)
+  availableBalance    Decimal  @default(0) @map("available_balance") @db.Decimal(18, 6)
+  reservedBalance     Decimal  @default(0) @map("reserved_balance") @db.Decimal(18, 6)
+  pendingDeposit      Decimal  @default(0) @map("pending_deposit") @db.Decimal(18, 6)
+  pendingWithdrawal   Decimal  @default(0) @map("pending_withdrawal") @db.Decimal(18, 6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@unique([userId, documentId, version])
-  @@index([userId])
-  @@map("legal_acceptances")
+  @@unique([userId, accountLoginId])
+  @@map("wallets")
+}
+
+model Notification {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  category            String   @db.VarChar(32)
+  title               String   @db.VarChar(160)
+  message             String   @db.Text
+  read                Boolean  @default(false)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read, createdAt])
+  @@map("notifications")
 }
 
 model AuditLog {
-  id          Int      @id @default(autoincrement())
-  actorId     String   @map("actor_id") @db.VarChar(64)
-  actionType  String   @map("action_type") @db.VarChar(100)
-  target      String?  @db.VarChar(150)
-  metadata    Json?
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String?  @map("user_id") @db.VarChar(64)
+  actorId             String   @map("actor_id") @db.VarChar(64)
+  action              String   @db.VarChar(80)
+  resourceType        String   @map("resource_type") @db.VarChar(64)
+  resourceId          String?  @map("resource_id") @db.VarChar(128)
+  metadata            Json?
+  ipAddress           String?  @map("ip_address") @db.VarChar(64)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  user        User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  profile             Profile? @relation(fields: [userId], references: [id], onDelete: SetNull)
 
-  @@index([actorId, createdAt])
-  @@index([actionType, createdAt])
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
   @@map("audit_logs")
 }
 
-model SecurityEvent {
-  id          Int      @id @default(autoincrement())
-  userId      String?  @map("user_id") @db.VarChar(64)
-  eventType   String   @map("event_type") @db.VarChar(100)
-  severity    String   @default("WARNING") @db.VarChar(20)
-  ipAddress   String?  @map("ip_address") @db.VarChar(64)
-  metadata    Json?
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+model SupportTicket {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  subject             String   @db.VarChar(180)
+  category            String   @db.VarChar(40)
+  priority            String   @default("NORMAL") @db.VarChar(24)
+  status              String   @default("OPEN") @db.VarChar(24)
+  messages            Json     @default("[]")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  @@index([userId, eventType])
-  @@index([severity, createdAt])
-  @@map("security_events")
+  profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@map("support_tickets")
 }

@@ -42,8 +42,16 @@ export interface UserPreferences {
   notifyRisk: boolean;
   notifyFinancial: boolean;
   notifySecurity: boolean;
+  notifySignals?: boolean;
   emailNotifications: boolean;
   telegramChatId?: string;
+  quietHoursEnabled?: boolean;
+  quietStartUtc?: number;
+  quietEndUtc?: number;
+  digestFrequency?: 'IMMEDIATE' | 'HOURLY' | 'DAILY';
+  dashboardWidgets?: string[];
+  onboardingCompletedSteps?: string[];
+  onboardingDismissed?: boolean;
 }
 
 export interface DerivAccountInfo {
@@ -57,9 +65,22 @@ export interface DerivAccountInfo {
   lastSyncedAt: string;
 }
 
+export type DerivConnectionStatus =
+  | 'CONNECTED'
+  | 'DISCONNECTED'
+  | 'CONNECTING'
+  | 'AUTHORIZING'
+  | 'EXCHANGING_CODE'
+  | 'RETRIEVING_ACCOUNTS'
+  | 'RECONNECTING'
+  | 'EXPIRED'
+  | 'RECONNECT_REQUIRED'
+  | 'REQUIRES_REAUTHORIZATION'
+  | 'FAILED';
+
 export interface SafeDerivConnection {
   connected: boolean;
-  status: 'CONNECTED' | 'DISCONNECTED' | 'EXPIRED' | 'RECONNECT_REQUIRED';
+  status: DerivConnectionStatus;
   primaryLoginId?: string;
   activeLoginId?: string;
   accountType?: 'demo' | 'real';
@@ -69,6 +90,119 @@ export interface SafeDerivConnection {
   accounts: DerivAccountInfo[];
   lastSyncedAt?: string;
   expiresAt?: string | null;
+  lastError?: string | null;
+  lastCorrelationId?: string | null;
+  redirectUri?: string;
+  registeredCallbacks?: string[];
+  subsystems?: {
+    oauth: 'HEALTHY' | 'DEGRADED' | 'DISCONNECTED' | 'ACTION_REQUIRED';
+    accountDiscovery: 'HEALTHY' | 'DEGRADED' | 'DISCONNECTED';
+    executionSocket: 'HEALTHY' | 'DEGRADED' | 'DISCONNECTED';
+    marketFeed: 'HEALTHY' | 'DEGRADED' | 'DISCONNECTED';
+  };
+}
+
+export interface AttributionParams {
+  affiliate_token?: string;
+  t?: string;
+  sidi?: string;
+  ca?: string;
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
+  landingPath?: string;
+  capturedAt?: string;
+}
+
+export interface UserAttributionRecord {
+  userId: string;
+  firstTouch: AttributionParams;
+  referralCode: string;
+  referredByCode?: string;
+  derivPartnerReferral?: {
+    initiatedAt: string;
+    completedAt?: string;
+    loginId?: string;
+    status: 'INITIATED' | 'CONNECTED' | 'NOT_APPLICABLE';
+    affiliateTokenPresent: boolean;
+    utmCampaign?: string;
+  };
+}
+
+export interface OAuthAttemptLog {
+  correlationId: string;
+  userId?: string;
+  action: 'connect' | 'signup';
+  stage: 'INITIATED' | 'CALLBACK' | 'TOKEN_EXCHANGE' | 'ACCOUNT_DISCOVERY' | 'COMPLETED' | 'FAILED';
+  success: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  redirectUri: string;
+  createdAt: string;
+}
+
+export interface WatchlistGroup {
+  id: string;
+  name: string;
+  symbols: string[];
+  updatedAt: string;
+}
+
+export interface MarketAlertRule {
+  id: string;
+  userId: string;
+  symbol: string;
+  conditionType: 'PRICE_ABOVE' | 'PRICE_BELOW' | 'RSI_ABOVE' | 'RSI_BELOW' | 'VOLATILITY_SPIKE';
+  threshold: number;
+  active: boolean;
+  lastTriggeredAt?: string;
+  createdAt: string;
+}
+
+export type SignalLifecycleState = 'DETECTED' | 'CONFIRMED' | 'ACTIVE' | 'INVALIDATED' | 'EXPIRED' | 'COMPLETED';
+
+export interface SignalRecord {
+  id: string;
+  symbol: string;
+  displayName: string;
+  timeframe: string;
+  direction: 'CALL' | 'PUT' | 'NEUTRAL';
+  classification: 'Bullish' | 'Bearish' | 'Neutral' | 'Insufficient data' | 'Stale data';
+  state: SignalLifecycleState;
+  ruleName: string;
+  rationale: string;
+  entryPrice?: number;
+  invalidationLevel?: number;
+  indicators: {
+    rsi14?: number | null;
+    ema9?: number | null;
+    ema21?: number | null;
+    macdHist?: number | null;
+    atr14?: number | null;
+  };
+  detectedAt: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface SmartScanResult {
+  symbol: string;
+  displayName: string;
+  marketDisplayName: string;
+  timeframe: string;
+  quote: number | null;
+  classification: 'Bullish' | 'Bearish' | 'Neutral' | 'Insufficient data' | 'Stale data';
+  summary: string;
+  invalidationLevel: number | null;
+  indicators: {
+    rsi14: number | null;
+    ema9: number | null;
+    ema21: number | null;
+    sma20: number | null;
+    atr14: number | null;
+    macdHistogram: number | null;
+  };
+  scannedAt: string;
 }
 
 export interface MarketSymbol {
@@ -156,6 +290,8 @@ export interface StrategyRecord {
   templateKey: StrategyTemplateKey;
   description: string;
   dsl: StrategyDSL;
+  version?: number;
+  parentStrategyId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -179,6 +315,7 @@ export interface BotConfig {
   scheduleStartUtc: number; // 0-23
   scheduleEndUtc: number;   // 0-23
   notifyOnTrade: boolean;
+  paperMode?: boolean;
 }
 
 export interface BotRecord {
@@ -188,6 +325,7 @@ export interface BotRecord {
   state: BotLifecycleState;
   haltReason?: string;
   tradesCount: number;
+  paperTradesCount?: number;
   winsCount: number;
   lossesCount: number;
   consecutiveLosses: number;

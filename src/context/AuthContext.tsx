@@ -7,6 +7,7 @@ import type {
   UserProfile,
 } from '../shared/types.ts';
 import { apiFetch, setAuthTokens } from '../lib/api.ts';
+import { getFirstTouchAttribution } from '../lib/attribution.ts';
 import { useTheme } from './ThemeContext.tsx';
 
 interface AuthState {
@@ -24,8 +25,9 @@ interface AuthContextValue extends AuthState {
   logout: () => Promise<void>;
   switchDerivAccount: (loginId: string) => Promise<void>;
   syncDeriv: () => Promise<void>;
+  refreshDerivToken: () => Promise<boolean>;
   disconnectDeriv: () => Promise<void>;
-  startDerivOAuth: (destination?: string) => Promise<void>;
+  startDerivOAuth: (destination?: string, action?: 'connect' | 'signup') => Promise<void>;
 }
 
 const EMPTY_DERIV: SafeDerivConnection = {
@@ -76,6 +78,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (data.preferences?.theme) {
         setMode(data.preferences.theme);
       }
+
+      const firstTouch = getFirstTouchAttribution();
+      if (firstTouch) {
+        apiFetch('/api/partners/attribution', {
+          method: 'POST',
+          body: JSON.stringify(firstTouch),
+        }).catch(() => {});
+      }
     } catch {
       setState({
         user: null,
@@ -114,6 +124,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const register = async (payload: { email: string; password: string; fullName: string; country?: string }) => {
+    const attribution = getFirstTouchAttribution();
     const res = await apiFetch<{
       user: UserProfile;
       accessToken: string;
@@ -121,7 +132,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       verificationToken?: string;
     }>('/api/auth/register', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        ...(attribution ? { attribution } : {}),
+      }),
     });
     setAuthTokens(res.accessToken, res.csrfToken);
     await refreshMe();
@@ -156,27 +170,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => ({ ...prev, deriv: res.connection }));
   };
 
+  const refreshDerivToken = async (): Promise<boolean> => {
+    const res = await apiFetch<{ refreshed: boolean; connection: SafeDerivConnection }>('/api/deriv/refresh', {
+      method: 'POST',
+    });
+    setState((prev) => ({ ...prev, deriv: res.connection }));
+    return res.refreshed;
+  };
+
   const disconnectDeriv = async () => {
     const res = await apiFetch<{ connection: SafeDerivConnection }>('/api/deriv/connection', { method: 'DELETE' });
     setState((prev) => ({ ...prev, deriv: res.connection }));
   };
 
-  const startDerivOAuth = async (destination = '/app/connections') => {
+  const startDerivOAuth = async (destination = '/app/connections', action: 'connect' | 'signup' = 'connect') => {
+    const attribution = action === 'signup' ? getFirstTouchAttribution() : null;
     const data = await apiFetch<{ configured: boolean; authorizationUrl?: string; error?: string }>(
-      `/api/deriv/oauth/start?destination=${encodeURIComponent(destination)}`
+      '/api/deriv/oauth/start',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          destination,
+          action,
+          ...(attribution ? { attribution } : {}),
+        }),
+      }
     );
     if (!data.configured || !data.authorizationUrl) {
       throw new Error(data.error || 'Deriv OAuth is not configured on the server.');
     }
 
-    const popup = window.open(
-      data.authorizationUrl,
-      'quantis_deriv_oauth',
-      'width=520,height=720,menubar=no,toolbar=no,location=yes,status=no'
-    );
+    let popup: Window | null = null;
+    try {
+      popup = window.open(
+        data.authorizationUrl,
+        'quantis_deriv_oauth',
+        'width=520,height=720,menubar=no,toolbar=no,location=yes,status=no'
+      );
+    } catch {
+      popup = null;
+    }
 
-    if (!popup) {
-      // Popup blocked inside iframe/browser -> full-window fallback
+    if (!popup || popup.closed) {
       window.location.href = data.authorizationUrl;
       return;
     }
@@ -188,18 +223,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
 
       const onMessage = (event: MessageEvent) => {
+        if (event.origin && event.origin !== window.location.origin) return;
         const msg = event.data as { type?: string; message?: string };
         if (msg?.type === 'OAUTH_AUTH_SUCCESS') {
           cleanup();
           refreshMe().then(() => resolve()).catch(reject);
         } else if (msg?.type === 'OAUTH_AUTH_ERROR') {
           cleanup();
+          refreshMe().catch(() => {});
           reject(new Error(msg.message || 'Deriv authorization was not completed.'));
         }
       };
 
       const pollTimer = setInterval(() => {
-        if (popup.closed) {
+        if (popup?.closed) {
           cleanup();
           refreshMe().then(() => resolve()).catch(() => resolve());
         }
@@ -219,6 +256,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         logout,
         switchDerivAccount,
         syncDeriv,
+        refreshDerivToken,
         disconnectDeriv,
         startDerivOAuth,
       }}

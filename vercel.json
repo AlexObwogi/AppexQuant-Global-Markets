@@ -17,8 +17,9 @@
   "rewrites": [
     { "source": "/api/deriv/stream", "destination": "/api/deriv/stream.ts" },
     { "source": "/api/(.*)", "destination": "/api/index.ts" },
-    { "source": "/auth/(.*)", "destination": "/api/index.ts" },
+    { "source": "/auth/deriv/(.*)", "destination": "/api/index.ts" },
+    { "source": "/auth/callback", "destination": "/api/index.ts" },
     { "source": "/callback", "destination": "/api/index.ts" },
-    { "source": "/((?!api/|auth/|callback).*)", "destination": "/index.html" }
+    { "source": "/((?!api/|auth/deriv/|auth/callback|callback).*)", "destination": "/index.html" }
   ]
 }

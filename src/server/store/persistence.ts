@@ -3,20 +3,27 @@ import path from 'path';
 import pkg from 'pg';
 const { Pool } = pkg;
 import type {
+  AttributionParams,
   AuditLogRecord,
   BotRecord,
   DerivAccountInfo,
+  DerivConnectionStatus,
   FinancialTransactionRecord,
   JournalEntryRecord,
+  MarketAlertRule,
   NotificationRecord,
+  OAuthAttemptLog,
   PlanId,
   RiskEventRecord,
   RiskLimitConfig,
+  SignalRecord,
   StrategyRecord,
   SupportTicketRecord,
   TradeRecord,
+  UserAttributionRecord,
   UserPreferences,
   UserProfile,
+  WatchlistGroup,
 } from '../../shared/types.ts';
 import { decryptSensitive, encryptSensitive, generateId } from '../services/crypto.ts';
 
@@ -35,9 +42,12 @@ export interface StoredDerivConnection {
   encryptedAccessToken: string;
   encryptedRefreshToken?: string;
   scopes: string[];
-  status: 'CONNECTED' | 'DISCONNECTED' | 'EXPIRED' | 'RECONNECT_REQUIRED';
+  status: DerivConnectionStatus;
   expiresAt?: string | null;
   lastSyncedAt: string;
+  lastError?: string | null;
+  lastCorrelationId?: string | null;
+  redirectUri?: string;
   accounts: DerivAccountInfo[];
 }
 
@@ -51,11 +61,14 @@ export interface StoredSubscription {
 
 export interface StoredOAuthTransaction {
   state: string;
+  correlationId: string;
   codeVerifier: string;
   redirectUri: string;
+  origin?: string;
   action: 'connect' | 'signup';
   destination: string;
   userId?: string;
+  attribution?: AttributionParams;
   createdAt: number;
 }
 
@@ -65,6 +78,8 @@ export interface QuantisStoreData {
   revokedSessionIds: string[];
   derivConnections: Record<string, StoredDerivConnection>;
   oauthTransactions: Record<string, StoredOAuthTransaction>;
+  oauthAttempts: OAuthAttemptLog[];
+  userAttributions: Record<string, UserAttributionRecord>;
   strategies: StrategyRecord[];
   bots: BotRecord[];
   riskLimits: Record<string, RiskLimitConfig>;
@@ -77,6 +92,9 @@ export interface QuantisStoreData {
   supportTickets: SupportTicketRecord[];
   auditLogs: AuditLogRecord[];
   watchlists: Record<string, string[]>;
+  watchlistGroups: Record<string, WatchlistGroup[]>;
+  marketAlerts: MarketAlertRule[];
+  signals: SignalRecord[];
   aiUsageDaily: Record<string, number>; // `${userId}:${YYYY-MM-DD}` -> count
 }
 
@@ -149,6 +167,8 @@ function emptyStore(): QuantisStoreData {
     revokedSessionIds: [],
     derivConnections: {},
     oauthTransactions: {},
+    oauthAttempts: [],
+    userAttributions: {},
     strategies: [],
     bots: [],
     riskLimits: {},
@@ -161,6 +181,9 @@ function emptyStore(): QuantisStoreData {
     supportTickets: [],
     auditLogs: [],
     watchlists: {},
+    watchlistGroups: {},
+    marketAlerts: [],
+    signals: [],
     aiUsageDaily: {},
   };
 }
@@ -365,6 +388,9 @@ class PersistenceStore {
       status: conn.status,
       expiresAt: conn.expiresAt ?? null,
       lastSyncedAt: conn.lastSyncedAt,
+      lastError: conn.lastError ?? null,
+      lastCorrelationId: conn.lastCorrelationId ?? null,
+      redirectUri: conn.redirectUri,
       accounts: conn.accounts,
     };
     this.data.derivConnections[conn.userId] = stored;
@@ -372,16 +398,24 @@ class PersistenceStore {
     return stored;
   }
 
-  public getDerivConnection(userId: string): (StoredDerivConnection & { accessToken?: string }) | null {
+  public getDerivConnection(userId: string): (StoredDerivConnection & { accessToken?: string; refreshToken?: string }) | null {
     const stored = this.data.derivConnections[userId];
     if (!stored) return null;
     let accessToken: string | undefined;
+    let refreshToken: string | undefined;
     try {
       accessToken = decryptSensitive(stored.encryptedAccessToken);
     } catch {
       accessToken = undefined;
     }
-    return { ...stored, accessToken };
+    if (stored.encryptedRefreshToken) {
+      try {
+        refreshToken = decryptSensitive(stored.encryptedRefreshToken);
+      } catch {
+        refreshToken = undefined;
+      }
+    }
+    return { ...stored, accessToken, refreshToken };
   }
 
   public updateDerivAccounts(userId: string, accounts: DerivAccountInfo[], activeLoginId?: string): StoredDerivConnection | null {
@@ -390,14 +424,22 @@ class PersistenceStore {
     existing.accounts = accounts;
     if (activeLoginId) existing.activeLoginId = activeLoginId;
     existing.lastSyncedAt = new Date().toISOString();
+    existing.lastError = null;
     this.scheduleSave();
     return existing;
   }
 
-  public updateDerivStatus(userId: string, status: StoredDerivConnection['status']): void {
+  public updateDerivStatus(
+    userId: string,
+    status: StoredDerivConnection['status'],
+    lastError?: string | null,
+    correlationId?: string | null
+  ): void {
     const existing = this.data.derivConnections[userId];
     if (!existing) return;
     existing.status = status;
+    if (lastError !== undefined) existing.lastError = lastError;
+    if (correlationId !== undefined) existing.lastCorrelationId = correlationId;
     this.scheduleSave();
   }
 
@@ -410,7 +452,71 @@ class PersistenceStore {
     return Object.values(this.data.derivConnections);
   }
 
-  // --- Watchlists ---
+  // --- OAuth Attempts & Attribution ---
+  public addOAuthAttempt(attempt: OAuthAttemptLog): void {
+    this.data.oauthAttempts.unshift(attempt);
+    if (this.data.oauthAttempts.length > 1000) {
+      this.data.oauthAttempts = this.data.oauthAttempts.slice(0, 800);
+    }
+    this.scheduleSave();
+  }
+
+  public listOAuthAttempts(userId?: string): OAuthAttemptLog[] {
+    if (!userId) return [...this.data.oauthAttempts];
+    return this.data.oauthAttempts.filter((a) => a.userId === userId);
+  }
+
+  public getUserAttribution(userId: string): UserAttributionRecord | undefined {
+    return this.data.userAttributions[userId];
+  }
+
+  public ensureUserAttribution(userId: string, firstTouch?: AttributionParams): UserAttributionRecord {
+    const existing = this.data.userAttributions[userId];
+    if (existing) {
+      // Preserve first-touch attribution cleanly without overwriting existing attribution
+      return existing;
+    }
+    const cleanTouch: AttributionParams = {
+      affiliate_token: firstTouch?.affiliate_token?.trim() || undefined,
+      t: firstTouch?.t?.trim() || undefined,
+      sidi: firstTouch?.sidi?.trim() || undefined,
+      ca: firstTouch?.ca?.trim() || undefined,
+      utm_source: firstTouch?.utm_source?.trim() || undefined,
+      utm_medium: firstTouch?.utm_medium?.trim() || undefined,
+      utm_campaign: firstTouch?.utm_campaign?.trim() || undefined,
+      landingPath: firstTouch?.landingPath?.trim() || undefined,
+      capturedAt: firstTouch?.capturedAt || new Date().toISOString(),
+    };
+    const record: UserAttributionRecord = {
+      userId,
+      firstTouch: cleanTouch,
+      referralCode: `QNT-${userId.replace(/^usr_/, '').slice(0, 8).toUpperCase()}`,
+      referredByCode: cleanTouch.t || cleanTouch.affiliate_token,
+    };
+    this.data.userAttributions[userId] = record;
+    this.scheduleSave();
+    return record;
+  }
+
+  public updateDerivPartnerReferral(
+    userId: string,
+    patch: NonNullable<UserAttributionRecord['derivPartnerReferral']>
+  ): UserAttributionRecord {
+    const base = this.ensureUserAttribution(userId);
+    const updated: UserAttributionRecord = {
+      ...base,
+      derivPartnerReferral: patch,
+    };
+    this.data.userAttributions[userId] = updated;
+    this.scheduleSave();
+    return updated;
+  }
+
+  public listAllAttributions(): UserAttributionRecord[] {
+    return Object.values(this.data.userAttributions);
+  }
+
+  // --- Watchlists & Multi-Watchlist Groups ---
   public getWatchlist(userId: string): string[] {
     return this.data.watchlists[userId] || ['R_100', 'R_75', '1HZ100V', 'frxEURUSD', 'frxXAUUSD'];
   }
@@ -420,6 +526,74 @@ class PersistenceStore {
     this.data.watchlists[userId] = clean;
     this.scheduleSave();
     return clean;
+  }
+
+  public getWatchlistGroups(userId: string): WatchlistGroup[] {
+    const existing = this.data.watchlistGroups[userId];
+    if (existing && existing.length > 0) return existing;
+    const defaultList: WatchlistGroup[] = [
+      {
+        id: 'wl_default',
+        name: 'Core Watchlist',
+        symbols: this.getWatchlist(userId),
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+    this.data.watchlistGroups[userId] = defaultList;
+    return defaultList;
+  }
+
+  public saveWatchlistGroups(userId: string, groups: WatchlistGroup[]): WatchlistGroup[] {
+    const sanitized = groups.slice(0, 12).map((g) => ({
+      id: g.id || generateId('wl'),
+      name: g.name.trim().slice(0, 48) || 'Watchlist',
+      symbols: Array.from(new Set(g.symbols.map((s) => s.trim()).filter(Boolean))).slice(0, 50),
+      updatedAt: new Date().toISOString(),
+    }));
+    this.data.watchlistGroups[userId] = sanitized;
+    if (sanitized[0]) {
+      this.data.watchlists[userId] = sanitized[0].symbols;
+    }
+    this.scheduleSave();
+    return sanitized;
+  }
+
+  // --- Market Alerts ---
+  public listMarketAlerts(userId?: string): MarketAlertRule[] {
+    if (!userId) return [...this.data.marketAlerts];
+    return this.data.marketAlerts.filter((a) => a.userId === userId);
+  }
+
+  public saveMarketAlert(alert: MarketAlertRule): MarketAlertRule {
+    const idx = this.data.marketAlerts.findIndex((a) => a.id === alert.id && a.userId === alert.userId);
+    if (idx >= 0) this.data.marketAlerts[idx] = alert;
+    else this.data.marketAlerts.unshift(alert);
+    this.scheduleSave();
+    return alert;
+  }
+
+  public deleteMarketAlert(userId: string, alertId: string): boolean {
+    const before = this.data.marketAlerts.length;
+    this.data.marketAlerts = this.data.marketAlerts.filter((a) => !(a.id === alertId && a.userId === userId));
+    const changed = this.data.marketAlerts.length !== before;
+    if (changed) this.scheduleSave();
+    return changed;
+  }
+
+  // --- Signal Lifecycle Store ---
+  public listSignals(): SignalRecord[] {
+    return [...this.data.signals];
+  }
+
+  public upsertSignal(sig: SignalRecord): SignalRecord {
+    const idx = this.data.signals.findIndex((s) => s.id === sig.id);
+    if (idx >= 0) this.data.signals[idx] = sig;
+    else this.data.signals.unshift(sig);
+    if (this.data.signals.length > 200) {
+      this.data.signals = this.data.signals.slice(0, 150);
+    }
+    this.scheduleSave();
+    return sig;
   }
 
   // --- Strategies ---
@@ -707,6 +881,9 @@ class PersistenceStore {
     delete this.data.riskLimits[userId];
     delete this.data.subscriptions[userId];
     delete this.data.watchlists[userId];
+    delete this.data.watchlistGroups[userId];
+    delete this.data.userAttributions[userId];
+    this.data.marketAlerts = this.data.marketAlerts.filter((a) => a.userId !== userId);
     this.data.strategies = this.data.strategies.filter((s) => s.userId !== userId);
     this.data.bots = this.data.bots.filter((b) => b.userId !== userId);
     this.data.riskEvents = this.data.riskEvents.filter((e) => e.userId !== userId);

@@ -427,21 +427,54 @@ export function AdminSystemPage() {
     integrations: Record<string, boolean>;
     feed: { state: string; latencyMs: number };
   } | null>(null);
+  const [diag, setDiag] = useState<{
+    oauthAttempts: Array<{
+      correlationId: string;
+      action: string;
+      stage: string;
+      success: boolean;
+      errorCode?: string;
+      errorMessage?: string;
+      createdAt: string;
+    }>;
+    attributionsSummary: {
+      totalAttributedUsers: number;
+      partnerSignupsInitiated: number;
+      partnerSignupsConnected: number;
+    };
+    botHealth: {
+      total: number;
+      running: number;
+      riskLocked: number;
+      requiresReauth: number;
+      paperModeBots: number;
+    };
+    aiUsageToday: number;
+  } | null>(null);
 
   useEffect(() => {
-    apiFetch<typeof sys>('/api/admin/system').then(setSys).catch(() => {});
+    Promise.all([
+      apiFetch<typeof sys>('/api/admin/system'),
+      apiFetch<typeof diag>('/api/admin/diagnostics'),
+    ])
+      .then(([s, d]) => {
+        setSys(s);
+        setDiag(d);
+      })
+      .catch(() => {});
   }, []);
 
   if (!sys) return <div className="text-sm text-[#6B7280]">Loading system health...</div>;
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold">System Health & Integration Flags</h1>
+      <h1 className="text-2xl font-bold">System Health & Platform Diagnostics</h1>
       <Surface className="p-5 space-y-2 text-xs font-mono">
         <div>Node: {sys.runtime.nodeVersion} · Uptime: {sys.runtime.uptimeSeconds}s · Env: {sys.runtime.env}</div>
         <div>Database: {sys.database.mode} · {sys.database.detail}</div>
         <div>Deriv WS Feed: {sys.feed.state} ({sys.feed.latencyMs}ms latency)</div>
       </Surface>
+
       <Surface className="p-5 grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs font-mono">
         {Object.entries(sys.integrations).map(([k, v]) => (
           <div key={k} className="rounded border border-[#E5E7EB] dark:border-[#222834] p-3 flex items-center justify-between">
@@ -450,6 +483,37 @@ export function AdminSystemPage() {
           </div>
         ))}
       </Surface>
+
+      {diag && (
+        <>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <StatMetric label="Attributed Users" value={String(diag.attributionsSummary.totalAttributedUsers)} />
+            <StatMetric label="Partner Referrals Connected" value={String(diag.attributionsSummary.partnerSignupsConnected)} subValue={`${diag.attributionsSummary.partnerSignupsInitiated} initiated`} />
+            <StatMetric label="Paper / Reauth Bots" value={`${diag.botHealth.paperModeBots} / ${diag.botHealth.requiresReauth}`} subValue={`${diag.botHealth.running} live running`} />
+            <StatMetric label="AI Queries Today" value={String(diag.aiUsageToday)} />
+          </div>
+
+          <Surface className="p-5 space-y-3">
+            <h2 className="text-base font-semibold">Recent Deriv OAuth Correlation Log</h2>
+            {diag.oauthAttempts.length === 0 ? (
+              <p className="text-xs text-[#6B7280]">No OAuth handshakes logged yet.</p>
+            ) : (
+              <div className="space-y-2 text-xs font-mono">
+                {diag.oauthAttempts.slice(0, 20).map((att, idx) => (
+                  <div key={`${att.correlationId}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E7EB] dark:border-[#222834] pb-2">
+                    <div>
+                      <span className="font-bold">{att.correlationId}</span> · {att.action} · {att.stage}
+                      {att.errorCode ? ` · ${att.errorCode}` : ''}
+                    </div>
+                    <StatusText status={att.success ? 'OK' : 'FAILED'} />
+                  </div>
+                ))}
+              </div>
+            )}
+          </Surface>
+        </>
+      )}
     </div>
   );
 }
+

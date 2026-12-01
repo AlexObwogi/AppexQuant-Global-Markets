@@ -115,3 +115,23 @@ html.dark {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@keyframes quantisOrbPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(0, 184, 148, 0.38);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(0, 184, 148, 0);
+  }
+}
+
+.quantis-ai-orb {
+  animation: quantisOrbPulse 3.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quantis-ai-orb {
+    animation: none !important;
+  }
+}
+

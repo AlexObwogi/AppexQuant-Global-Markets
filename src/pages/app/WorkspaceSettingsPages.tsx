@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Link2, RefreshCw, Shield, Unplug } from 'lucide-react';
+import { Bell, Check, ChevronDown, ExternalLink, Link2, RefreshCw, Shield, Unplug } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
 import type { NotificationRecord, PlanEntitlements, SupportTicketRecord } from '../../shared/types.ts';
@@ -14,22 +14,36 @@ import {
 } from '../../components/ui/Primitives.tsx';
 
 export function ConnectionsPage() {
-  const { deriv, startDerivOAuth, switchDerivAccount, syncDeriv, disconnectDeriv } = useAuth();
+  const { deriv, startDerivOAuth, switchDerivAccount, syncDeriv, refreshDerivToken, disconnectDeriv } = useAuth();
   const [oauthConfigured, setOauthConfigured] = useState(true);
+  const [oauthMeta, setOauthMeta] = useState<{
+    activeRedirectUri?: string;
+    registeredCallbacks?: string[];
+    affiliateConfigured?: boolean;
+  }>({});
+  const [showCallbacks, setShowCallbacks] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
   useEffect(() => {
-    apiFetch<{ oauthConfigured: boolean }>('/api/deriv/connection')
-      .then((res) => setOauthConfigured(res.oauthConfigured))
+    apiFetch<{
+      oauthConfigured: boolean;
+      oauthConfig?: { activeRedirectUri?: string; registeredCallbacks?: string[]; affiliateConfigured?: boolean };
+    }>('/api/deriv/connection')
+      .then((res) => {
+        setOauthConfigured(res.oauthConfigured);
+        if (res.oauthConfig) setOauthMeta(res.oauthConfig);
+      })
       .catch(() => {});
   }, []);
 
-  const connect = async () => {
+  const connect = async (action: 'connect' | 'signup') => {
     setError('');
+    setNotice('');
     setBusy(true);
     try {
-      await startDerivOAuth('/app/connections');
+      await startDerivOAuth('/app/connections', action);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to start Deriv OAuth.');
     } finally {
@@ -37,29 +51,44 @@ export function ConnectionsPage() {
     }
   };
 
+  const handleRefresh = async () => {
+    setError('');
+    setNotice('');
+    const ok = await refreshDerivToken();
+    setNotice(ok ? 'Deriv OAuth token refreshed cleanly.' : 'Refresh token unavailable; reconnect if token expired.');
+  };
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold">Deriv Account Connections</h1>
+          <h1 className="text-2xl font-bold">Deriv Connection Health Centre</h1>
           <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF]">
-            Authorize via official Deriv OAuth 2.0 to discover and switch seamlessly between your Real and Demo accounts.
+            Connect your existing Deriv Real & Demo accounts or register a new Deriv account via partner referral.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {deriv.connected ? (
             <>
               <SecondaryButton type="button" onClick={() => syncDeriv().catch((e) => setError(e.message))}>
                 <RefreshCw className="w-4 h-4" /> Sync Accounts
+              </SecondaryButton>
+              <SecondaryButton type="button" onClick={handleRefresh}>
+                Refresh Token
               </SecondaryButton>
               <DangerButton type="button" onClick={() => disconnectDeriv()}>
                 <Unplug className="w-4 h-4" /> Disconnect
               </DangerButton>
             </>
           ) : (
-            <PrimaryButton type="button" onClick={connect} disabled={busy || !oauthConfigured}>
-              <Link2 className="w-4 h-4" /> {busy ? 'Authorizing...' : 'Connect Deriv via OAuth'}
-            </PrimaryButton>
+            <>
+              <PrimaryButton type="button" onClick={() => connect('connect')} disabled={busy || !oauthConfigured}>
+                <Link2 className="w-4 h-4" /> {busy ? 'Authorizing...' : 'Connect Existing Deriv Account'}
+              </PrimaryButton>
+              <SecondaryButton type="button" onClick={() => connect('signup')} disabled={busy || !oauthConfigured}>
+                <ExternalLink className="w-4 h-4" /> Create New Deriv Account
+              </SecondaryButton>
+            </>
           )}
         </div>
       </div>
@@ -76,10 +105,79 @@ export function ConnectionsPage() {
         </div>
       )}
 
+      {notice && (
+        <div className="rounded-lg border border-[#00B894]/35 bg-[#00B894]/10 p-3 text-xs text-[#008A6E] dark:text-[#16C784]">
+          {notice}
+        </div>
+      )}
+
+      {/* Subsystem Health Matrix */}
+      <Surface className="p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E7EB] dark:border-[#222834] pb-3">
+          <div>
+            <div className="text-sm font-semibold">Subsystem Diagnostics</div>
+            {deriv.lastCorrelationId && (
+              <div className="text-[11px] font-mono text-[#6B7280]">Last OAuth Ref: {deriv.lastCorrelationId}</div>
+            )}
+          </div>
+          <StatusText status={deriv.status} />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          {[
+            { label: 'OAuth 2.0 PKCE', state: deriv.subsystems?.oauth || deriv.status },
+            { label: 'Account Discovery', state: deriv.subsystems?.accountDiscovery || 'DISCONNECTED' },
+            { label: 'Execution OTP Socket', state: deriv.subsystems?.executionSocket || 'DISCONNECTED' },
+            { label: 'Live Market Feed', state: deriv.subsystems?.marketFeed || 'HEALTHY' },
+          ].map((sub) => (
+            <div
+              key={sub.label}
+              className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] px-3 py-2.5 flex items-center justify-between"
+            >
+              <span className="font-medium">{sub.label}</span>
+              <StatusText status={sub.state} />
+            </div>
+          ))}
+        </div>
+
+        {deriv.lastError && (
+          <div className="rounded-lg border border-[#EF4444]/30 bg-[#EF4444]/5 p-3 text-xs text-[#EF4444]">
+            Last OAuth Diagnostic: {deriv.lastError}
+          </div>
+        )}
+
+        <div className="pt-1 text-xs space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[#6B7280]">
+              Active Callback: <span className="font-mono text-[#111827] dark:text-[#F5F7FA]">{deriv.redirectUri || oauthMeta.activeRedirectUri || '—'}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowCallbacks((s) => !s)}
+              className="inline-flex items-center gap-1 text-[#00B894] font-semibold hover:underline cursor-pointer"
+            >
+              Allowlisted Callback Aliases <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {showCallbacks && (
+            <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] p-3 font-mono text-[11px] space-y-1">
+              {(deriv.registeredCallbacks || oauthMeta.registeredCallbacks || []).map((cb) => (
+                <div key={cb}>{cb}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Surface>
+
+      {/* Authorized Deriv Accounts */}
       <Surface className="p-5 space-y-4">
         <div className="flex items-center justify-between border-b border-[#E5E7EB] dark:border-[#222834] pb-3">
-          <div className="text-sm font-semibold">Connection Status</div>
-          <StatusText status={deriv.status} />
+          <div className="text-sm font-semibold">Authorized Trading Accounts</div>
+          {deriv.expiresAt && (
+            <span className="text-xs font-mono text-[#6B7280]">
+              Token Expires: {new Date(deriv.expiresAt).toLocaleString()}
+            </span>
+          )}
         </div>
 
         {deriv.accounts.length === 0 ? (
@@ -227,9 +325,17 @@ export function BillingPage() {
 }
 
 export function SettingsPage() {
-  const { user, refreshMe, logout } = useAuth();
+  const { user, preferences, refreshMe, logout } = useAuth();
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [country, setCountry] = useState(user?.country || 'KE');
+  const [quietHoursEnabled, setQuietHoursEnabled] = useState(Boolean(preferences?.quietHoursEnabled));
+  const [quietStartUtc, setQuietStartUtc] = useState(preferences?.quietStartUtc ?? 22);
+  const [quietEndUtc, setQuietEndUtc] = useState(preferences?.quietEndUtc ?? 6);
+  const [digestFrequency, setDigestFrequency] = useState<'IMMEDIATE' | 'HOURLY' | 'DAILY'>(
+    preferences?.digestFrequency || 'IMMEDIATE'
+  );
+  const [notifySignals, setNotifySignals] = useState(preferences?.notifySignals ?? true);
+
   const [mfaSecret, setMfaSecret] = useState('');
   const [mfaCode, setMfaCode] = useState('');
   const [deletePass, setDeletePass] = useState('');
@@ -240,6 +346,31 @@ export function SettingsPage() {
     await apiFetch('/api/auth/profile', { method: 'PATCH', body: JSON.stringify({ fullName, country }) });
     await refreshMe();
     setStatus('Profile updated.');
+  };
+
+  const saveAlertPrefs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await apiFetch('/api/auth/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        quietHoursEnabled,
+        quietStartUtc: Number(quietStartUtc),
+        quietEndUtc: Number(quietEndUtc),
+        digestFrequency,
+        notifySignals,
+      }),
+    });
+    await refreshMe();
+    setStatus('Notification & quiet hours preferences saved.');
+  };
+
+  const restoreOnboarding = async () => {
+    await apiFetch('/api/auth/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify({ onboardingDismissed: false }),
+    });
+    await refreshMe();
+    setStatus('Guided Onboarding checklist restored on Workspace Overview.');
   };
 
   const initMfa = async () => {
@@ -272,7 +403,14 @@ export function SettingsPage() {
       {status && <div className="rounded-lg border border-[#00B894]/35 bg-[#00B894]/10 p-3 text-xs text-[#00B894]">{status}</div>}
 
       <Surface className="p-6 space-y-4">
-        <h2 className="text-base font-semibold">Profile & Appearance</h2>
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-semibold">Profile & Appearance</h2>
+          {preferences?.onboardingDismissed && (
+            <SecondaryButton type="button" onClick={restoreOnboarding} className="text-xs px-3 py-1">
+              Show Onboarding Guide
+            </SecondaryButton>
+          )}
+        </div>
         <div className="flex items-center justify-between">
           <span className="text-sm">Theme Mode</span>
           <ThemeSelector syncBackend />
@@ -289,6 +427,59 @@ export function SettingsPage() {
           <div className="sm:col-span-2">
             <PrimaryButton type="submit">Save Profile</PrimaryButton>
           </div>
+        </form>
+      </Surface>
+
+      <Surface className="p-6 space-y-4">
+        <h2 className="text-base font-semibold flex items-center gap-2">
+          <Bell className="w-4 h-4 text-[#00B894]" />
+          Alert Delivery & Quiet Hours (UTC)
+        </h2>
+        <form onSubmit={saveAlertPrefs} className="space-y-4">
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notifySignals}
+                onChange={(e) => setNotifySignals(e.target.checked)}
+                className="accent-[#00B894]"
+              />
+              <span>Deliver Market Signal Lifecycle Notifications</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={quietHoursEnabled}
+                onChange={(e) => setQuietHoursEnabled(e.target.checked)}
+                className="accent-[#00B894]"
+              />
+              <span>Enable Alert Quiet Hours</span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-medium mb-1">Quiet Start (UTC Hour)</label>
+              <FieldInput type="number" min={0} max={23} value={quietStartUtc} onChange={(e) => setQuietStartUtc(Number(e.target.value))} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">Quiet End (UTC Hour)</label>
+              <FieldInput type="number" min={0} max={23} value={quietEndUtc} onChange={(e) => setQuietEndUtc(Number(e.target.value))} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">Digest Cadence</label>
+              <select
+                value={digestFrequency}
+                onChange={(e) => setDigestFrequency(e.target.value as 'IMMEDIATE' | 'HOURLY' | 'DAILY')}
+                className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-white dark:bg-[#0B0E11] px-3 py-2 text-sm"
+              >
+                <option value="IMMEDIATE">Immediate</option>
+                <option value="HOURLY">Hourly Digest</option>
+                <option value="DAILY">Daily Digest</option>
+              </select>
+            </div>
+          </div>
+          <PrimaryButton type="submit">Save Alert Preferences</PrimaryButton>
         </form>
       </Surface>
 

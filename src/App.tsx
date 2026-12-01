@@ -1,8 +1,9 @@
-import React from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import React, { useEffect } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { MarketProvider } from './context/MarketContext.tsx';
+import { captureFirstTouchAttribution } from './lib/attribution.ts';
 import { PublicLayout } from './components/layout/PublicLayout.tsx';
 import { AppLayout } from './components/layout/AppLayout.tsx';
 import { AdminLayout } from './components/layout/AdminLayout.tsx';
@@ -17,12 +18,15 @@ import {
   StaticContentPage,
 } from './pages/public/PublicPages.tsx';
 import {
+  AuthCallbackPage,
+  AuthErrorPage,
   ForgotPasswordPage,
   LoginPage,
   RegisterPage,
   ResetPasswordPage,
   VerifyEmailPage,
 } from './pages/public/AuthPages.tsx';
+import { LearningPage, PartnersPage } from './pages/app/PartnersAndLearningPages.tsx';
 
 import { OverviewPage } from './pages/app/OverviewPage.tsx';
 import { TradeTerminalPage } from './pages/app/TradeTerminalPage.tsx';
@@ -63,8 +67,17 @@ import {
   AdminUsersPage,
 } from './pages/admin/AdminPages.tsx';
 
+function AttributionCaptureEffect() {
+  const location = useLocation();
+  useEffect(() => {
+    captureFirstTouchAttribution(location.search, location.pathname);
+  }, [location.search, location.pathname]);
+  return null;
+}
+
 function RequireAuth({ children }: { children: React.ReactElement }) {
   const { user, loading } = useAuth();
+  const location = useLocation();
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#FFFFFF] dark:bg-[#0B0E11] text-sm text-[#6B7280]">
@@ -72,12 +85,16 @@ function RequireAuth({ children }: { children: React.ReactElement }) {
       </div>
     );
   }
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) {
+    const dest = `${location.pathname}${location.search}`;
+    return <Navigate to={`/login?next=${encodeURIComponent(dest)}`} replace />;
+  }
   return children;
 }
 
 function RequireAdmin({ children }: { children: React.ReactElement }) {
   const { user, loading } = useAuth();
+  const location = useLocation();
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#FFFFFF] dark:bg-[#0B0E11] text-sm text-[#6B7280]">
@@ -85,7 +102,10 @@ function RequireAdmin({ children }: { children: React.ReactElement }) {
       </div>
     );
   }
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) {
+    const dest = `${location.pathname}${location.search}`;
+    return <Navigate to={`/login?next=${encodeURIComponent(dest)}`} replace />;
+  }
   if (!['SUPPORT', 'MODERATOR', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
     return <Navigate to="/app" replace />;
   }
@@ -98,6 +118,7 @@ export function App() {
       <AuthProvider>
         <MarketProvider>
           <BrowserRouter>
+            <AttributionCaptureEffect />
             <Routes>
               {/* Public Routes (16+ routes) */}
               <Route element={<PublicLayout />}>
@@ -233,6 +254,8 @@ export function App() {
                 <Route path="/forgot-password" element={<ForgotPasswordPage />} />
                 <Route path="/reset-password" element={<ResetPasswordPage />} />
                 <Route path="/verify-email" element={<VerifyEmailPage />} />
+                <Route path="/auth/error" element={<AuthErrorPage />} />
+                <Route path="/auth/callback" element={<AuthCallbackPage />} />
               </Route>
 
               {/* Authenticated Application Routes (24 routes) */}
@@ -265,6 +288,8 @@ export function App() {
                 <Route path="transactions" element={<TransactionsPage />} />
                 <Route path="statements" element={<StatementsPage />} />
                 <Route path="connections" element={<ConnectionsPage />} />
+                <Route path="partners" element={<PartnersPage />} />
+                <Route path="learning" element={<LearningPage />} />
                 <Route path="settings" element={<SettingsPage />} />
                 <Route path="billing" element={<BillingPage />} />
                 <Route path="support" element={<SupportPage />} />

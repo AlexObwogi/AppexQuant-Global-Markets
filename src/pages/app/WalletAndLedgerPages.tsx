@@ -70,6 +70,24 @@ export function WalletOverviewPage() {
         <StatMetric label="Pending Withdrawals" value={`$${pendingOut.toFixed(2)}`} />
       </div>
 
+      <Surface className="p-5 space-y-2 text-xs">
+        <div className="font-semibold text-sm">Cashier & Ledger Reconciliation Policy</div>
+        <p className="text-[#6B7280] dark:text-[#9CA3AF]">
+          Every financial request enters <span className="font-mono">PENDING</span> using an idempotency key and never modifies Deriv account balance locally. Confirmed settlements sync automatically on your next Deriv balance refresh.
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1 font-mono tabular-nums">
+          <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] px-3 py-2">
+            Synced Equity: ${(totalAvailable + totalReserved).toFixed(2)}
+          </div>
+          <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] px-3 py-2">
+            Net Pending Cashflow: ${(pendingIn - pendingOut).toFixed(2)}
+          </div>
+          <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] px-3 py-2">
+            Linked Accounts: {accounts.length}
+          </div>
+        </div>
+      </Surface>
+
       <Surface className="p-5">
         <h2 className="text-base font-semibold mb-3">Connected Deriv Account Balances</h2>
         {accounts.length === 0 ? (

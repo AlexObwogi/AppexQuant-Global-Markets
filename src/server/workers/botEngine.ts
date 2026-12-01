@@ -50,15 +50,15 @@ class BotWorkerEngine {
 
     if (targetState === 'RUNNING') {
       const conn = getSafeDerivConnection(userId);
-      if (!conn.connected) {
+      if (!bot.config.paperMode && !conn.connected) {
         const reauth: BotRecord = {
           ...bot,
           state: 'REQUIRES_REAUTHORIZATION',
-          haltReason: 'Connect your Deriv account before activating this bot.',
+          haltReason: 'Connect your Deriv account before activating this live bot (or enable Paper Simulation mode).',
           updatedAt: new Date().toISOString(),
         };
         store.saveBot(reauth);
-        throw new Error('Deriv account connection required before starting bot.');
+        throw new Error('Deriv account connection required before starting live bot.');
       }
 
       const boundsCheck = validateBotRiskBounds(userId, bot.config);
@@ -70,7 +70,7 @@ class BotWorkerEngine {
       if (limits.emergencyStopActive) {
         throw new Error('Emergency Stop is active in Risk Controls.');
       }
-      if (bot.config.accountMode === 'real' && !limits.realAutomationEnabled) {
+      if (!bot.config.paperMode && bot.config.accountMode === 'real' && !limits.realAutomationEnabled) {
         throw new Error('Real-account automation is locked in Risk Controls.');
       }
     }
@@ -89,7 +89,7 @@ class BotWorkerEngine {
       action: `BOT_STATE_${targetState}`,
       resourceType: 'bot',
       resourceId: bot.id,
-      metadata: { symbol: bot.config.symbol, reason },
+      metadata: { symbol: bot.config.symbol, reason, paperMode: Boolean(bot.config.paperMode) },
     });
 
     if (targetState === 'RUNNING' || targetState === 'STOPPED' || targetState === 'RISK_LOCKED') {
@@ -119,7 +119,7 @@ class BotWorkerEngine {
 
   private async processBotCycle(bot: BotRecord): Promise<void> {
     const conn = getSafeDerivConnection(bot.userId);
-    if (!conn.connected) {
+    if (!bot.config.paperMode && !conn.connected) {
       store.saveBot({
         ...bot,
         state: 'REQUIRES_REAUTHORIZATION',
@@ -140,7 +140,7 @@ class BotWorkerEngine {
       conn.accounts.find((a) => a.accountType === bot.config.accountMode) ||
       conn.accounts[0];
 
-    if (!activeAccount) {
+    if (!bot.config.paperMode && !activeAccount) {
       store.saveBot({
         ...bot,
         state: 'REQUIRES_REAUTHORIZATION',
@@ -163,7 +163,6 @@ class BotWorkerEngine {
     const granularity = Number(bot.config.dsl.timeframe) || 60;
     const { candles, source } = await derivGateway.getCandles(bot.config.symbol, granularity, 120);
     if (source !== 'DERIV_LIVE' || candles.length < 30 || derivGateway.isMarketDataStale()) {
-      // Do not blindly crash on temporary blip, but record unavailable if feed stale
       return;
     }
 
@@ -179,14 +178,38 @@ class BotWorkerEngine {
       return;
     }
 
+    const direction = bot.config.dsl.contractDirection === 'AUTO' ? signal.direction : bot.config.contractType;
+
+    // Paper-simulation mode: logs simulated trade using live candle without placing broker order
+    if (bot.config.paperMode) {
+      this.lastBarExecuted.set(bot.id, latestBarTime);
+      const entrySpot = candles[candles.length - 1].close;
+      const nextCount = (bot.paperTradesCount || 0) + 1;
+      store.saveBot({
+        ...bot,
+        paperTradesCount: nextCount,
+        lastExecutionAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      if (bot.config.notifyOnTrade) {
+        store.addNotification(
+          bot.userId,
+          'TRADE_EXECUTION',
+          `Paper Signal (${bot.config.symbol})`,
+          `${bot.config.name} simulated ${direction} @ ${entrySpot.toFixed(4)} ($${bot.config.stake.toFixed(2)} stake).`
+        );
+      }
+      return;
+    }
+
     const risk = evaluateTradeRisk({
       userId: bot.userId,
       botId: bot.id,
       symbol: bot.config.symbol,
       stake: bot.config.stake,
-      accountMode: activeAccount.accountType,
+      accountMode: activeAccount!.accountType,
       executionSource: 'AUTOMATED',
-      accountBalance: activeAccount.balance,
+      accountBalance: activeAccount!.balance,
       connectionConnected: conn.connected,
       consecutiveLossesOverride: bot.consecutiveLosses,
     });
@@ -209,17 +232,15 @@ class BotWorkerEngine {
       return;
     }
 
-    // Reserve idempotency slot before firing network call
     this.lastBarExecuted.set(bot.id, latestBarTime);
 
-    const direction = bot.config.dsl.contractDirection === 'AUTO' ? signal.direction : bot.config.contractType;
     const tradeId = generateId('trd');
     const pendingTrade: TradeRecord = {
       id: tradeId,
       userId: bot.userId,
       botId: bot.id,
-      accountLoginId: activeAccount.loginId,
-      accountMode: activeAccount.accountType,
+      accountLoginId: activeAccount!.loginId,
+      accountMode: activeAccount!.accountType,
       symbol: bot.config.symbol,
       contractType: direction,
       stake: bot.config.stake,
@@ -233,13 +254,13 @@ class BotWorkerEngine {
     try {
       const exec = await derivGateway.executeContractOrder({
         userId: bot.userId,
-        accountLoginId: activeAccount.loginId,
+        accountLoginId: activeAccount!.loginId,
         symbol: bot.config.symbol,
         contractType: direction,
         stake: bot.config.stake,
         duration: bot.config.dsl.duration,
         durationUnit: bot.config.dsl.durationUnit,
-        currency: activeAccount.currency,
+        currency: activeAccount!.currency,
       });
 
       store.saveTrade({

@@ -38,6 +38,7 @@ export function BotsPage() {
   const [stake, setStake] = useState(5);
   const [maxTradesPerSession, setMaxTradesPerSession] = useState(15);
   const [cooldownSeconds, setCooldownSeconds] = useState(60);
+  const [paperMode, setPaperMode] = useState(true);
   const [error, setError] = useState('');
 
   const loadAll = useCallback(async () => {
@@ -83,6 +84,7 @@ export function BotsPage() {
           stake: Number(stake),
           maxTradesPerSession: Number(maxTradesPerSession),
           cooldownSeconds: Number(cooldownSeconds),
+          paperMode,
         }),
       });
       setShowForm(false);
@@ -181,6 +183,18 @@ export function BotsPage() {
               <label className="block text-xs font-medium mb-1.5">Cooldown (Seconds)</label>
               <FieldInput type="number" min={5} value={cooldownSeconds} onChange={(e) => setCooldownSeconds(Number(e.target.value))} />
             </div>
+            <div className="md:col-span-2 flex items-center gap-2 pt-5">
+              <input
+                id="paperModeCheck"
+                type="checkbox"
+                checked={paperMode}
+                onChange={(e) => setPaperMode(e.target.checked)}
+                className="w-4 h-4 accent-[#00B894]"
+              />
+              <label htmlFor="paperModeCheck" className="text-xs font-medium">
+                Paper Simulation Mode (evaluates live Deriv candles without placing live broker orders)
+              </label>
+            </div>
             <div className="md:col-span-3 flex items-center gap-3 pt-2">
               <PrimaryButton type="submit">Save Bot Worker</PrimaryButton>
               <SecondaryButton type="button" onClick={() => setShowForm(false)}>Cancel</SecondaryButton>
@@ -206,7 +220,7 @@ export function BotsPage() {
                     <h3 className="font-semibold text-base">{bot.config.name}</h3>
                   </div>
                   <div className="mt-1 text-xs font-mono text-[#6B7280] dark:text-[#9CA3AF]">
-                    {bot.config.symbol} · {bot.config.templateKey} · {bot.config.accountMode.toUpperCase()} ({bot.config.accountLoginId})
+                    {bot.config.symbol} · {bot.config.templateKey} · {bot.config.paperMode ? 'PAPER SIMULATION' : `${bot.config.accountMode.toUpperCase()} (${bot.config.accountLoginId})`}
                   </div>
                 </div>
                 <StatusText status={bot.state} />
@@ -224,8 +238,8 @@ export function BotsPage() {
                   <div className="font-semibold">${bot.config.stake.toFixed(2)}</div>
                 </div>
                 <div>
-                  <div className="text-[#6B7280]">Trades</div>
-                  <div className="font-semibold">{bot.tradesCount} / {bot.config.maxTradesPerSession}</div>
+                  <div className="text-[#6B7280]">{bot.config.paperMode ? 'Paper Signals' : 'Trades'}</div>
+                  <div className="font-semibold">{bot.config.paperMode ? bot.paperTradesCount || 0 : `${bot.tradesCount} / ${bot.config.maxTradesPerSession}`}</div>
                 </div>
                 <div>
                   <div className="text-[#6B7280]">W / L</div>
@@ -302,6 +316,11 @@ export function StrategiesPage() {
     await load();
   };
 
+  const duplicateStrategy = async (id: string) => {
+    await apiFetch(`/api/strategies/${id}/duplicate`, { method: 'POST' });
+    await load();
+  };
+
   const deleteStrategy = async (id: string) => {
     await apiFetch(`/api/strategies/${id}`, { method: 'DELETE' });
     await load();
@@ -332,10 +351,22 @@ export function StrategiesPage() {
             {strategies.map((s) => (
               <Surface key={s.id} className="p-4 space-y-2">
                 <div className="flex items-start justify-between gap-2">
-                  <h3 className="font-semibold text-sm">{s.name}</h3>
-                  <button type="button" onClick={() => deleteStrategy(s.id)} className="text-xs text-[#EF4444] cursor-pointer">
-                    Delete
-                  </button>
+                  <div>
+                    <h3 className="font-semibold text-sm">{s.name}</h3>
+                    <span className="text-[11px] font-mono text-[#00B894]">v{s.version || 1}</span>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => duplicateStrategy(s.id)}
+                      className="text-[#00B894] hover:underline cursor-pointer"
+                    >
+                      New Version
+                    </button>
+                    <button type="button" onClick={() => deleteStrategy(s.id)} className="text-[#EF4444] cursor-pointer">
+                      Delete
+                    </button>
+                  </div>
                 </div>
                 <p className="text-xs text-[#6B7280]">{s.description}</p>
                 <div className="text-[11px] font-mono text-[#6B7280]">

@@ -1,19 +1,30 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { AlertTriangle, ArrowRight } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
+import { sanitizeNextPath } from '../../lib/attribution.ts';
 import { BrandMark } from '../../components/BrandMark.tsx';
 import { FieldInput, PrimaryButton, Surface } from '../../components/ui/Primitives.tsx';
 
 export function LoginPage() {
-  const { login } = useAuth();
+  const { login, user } = useAuth();
   const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
+
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
   const [needsMfa, setNeedsMfa] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (user) {
+      navigate(nextPath, { replace: true });
+    }
+  }, [user, navigate, nextPath]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -26,7 +37,7 @@ export function LoginPage() {
         setBusy(false);
         return;
       }
-      navigate('/app', { replace: true });
+      navigate(nextPath, { replace: true });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to sign in.');
       setBusy(false);
@@ -96,7 +107,10 @@ export function LoginPage() {
 
         <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
           New to QUANTIS?{' '}
-          <Link to="/register" className="font-semibold text-[#00B894] hover:underline">
+          <Link
+            to={nextPath !== '/app' ? `/register?next=${encodeURIComponent(nextPath)}` : '/register'}
+            className="font-semibold text-[#00B894] hover:underline"
+          >
             Create an account
           </Link>
         </p>
@@ -106,8 +120,11 @@ export function LoginPage() {
 }
 
 export function RegisterPage() {
-  const { register } = useAuth();
+  const { register, user } = useAuth();
   const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
+
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [country, setCountry] = useState('KE');
@@ -115,14 +132,19 @@ export function RegisterPage() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (user) {
+      navigate(nextPath, { replace: true });
+    }
+  }, [user, navigate, nextPath]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setBusy(true);
     try {
       await register({ fullName, email, password, country });
-      // Redirect directly into our QUANTIS workspace immediately upon sign up
-      navigate('/app', { replace: true });
+      navigate(nextPath, { replace: true });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Registration failed.');
       setBusy(false);
@@ -135,7 +157,7 @@ export function RegisterPage() {
         <BrandMark />
         <h1 className="mt-5 text-2xl font-bold">Create your QUANTIS account</h1>
         <p className="mt-1 text-sm text-[#6B7280] dark:text-[#9CA3AF]">
-          Start immediately in your quantitative workspace and connect Deriv when ready.
+          Start immediately in your quantitative workspace and link Deriv when ready.
         </p>
 
         {error && (
@@ -199,7 +221,10 @@ export function RegisterPage() {
 
         <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
           Already registered?{' '}
-          <Link to="/login" className="font-semibold text-[#00B894] hover:underline">
+          <Link
+            to={nextPath !== '/app' ? `/login?next=${encodeURIComponent(nextPath)}` : '/login'}
+            className="font-semibold text-[#00B894] hover:underline"
+          >
             Sign in
           </Link>
         </p>
@@ -316,6 +341,72 @@ export function VerifyEmailPage() {
           <PrimaryButton type="submit" className="w-full">Verify Email</PrimaryButton>
         </form>
         {msg && <p className="mt-3 text-xs text-[#00B894]">{msg}</p>}
+      </Surface>
+    </div>
+  );
+}
+
+export function AuthErrorPage() {
+  const [params] = useSearchParams();
+  const { user } = useAuth();
+  const message =
+    params.get('message') ||
+    'Authorization was cancelled or could not be verified. Your QUANTIS account remains safe.';
+  const cid = params.get('cid');
+  const nextPath = sanitizeNextPath(params.get('next'), user ? '/app/connections' : '/login');
+
+  return (
+    <div className="min-h-[75vh] flex items-center justify-center px-4 py-12">
+      <Surface className="w-full max-w-lg p-6 sm:p-8 space-y-4">
+        <div className="flex items-center gap-2.5 text-[#EF4444]">
+          <AlertTriangle className="w-5 h-5 shrink-0" />
+          <h1 className="text-xl font-bold text-[#111827] dark:text-[#F5F7FA]">
+            Deriv Authorization Incomplete
+          </h1>
+        </div>
+        <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">{message}</p>
+        {cid && (
+          <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] px-3 py-2 text-xs font-mono text-[#6B7280]">
+            Diagnostic Reference: {cid}
+          </div>
+        )}
+        <div className="flex flex-wrap gap-3 pt-2">
+          <Link
+            to={nextPath}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#00B894] px-4 py-2 text-sm font-semibold text-white dark:text-[#0B0E11]"
+          >
+            {user ? 'Return to Connections' : 'Sign In to QUANTIS'}
+            <ArrowRight className="w-4 h-4" />
+          </Link>
+          <Link
+            to="/app"
+            className="inline-flex items-center rounded-lg border border-[#E5E7EB] dark:border-[#222834] px-4 py-2 text-sm font-medium"
+          >
+            Workspace Overview
+          </Link>
+        </div>
+      </Surface>
+    </div>
+  );
+}
+
+export function AuthCallbackPage() {
+  const { user, refreshMe } = useAuth();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    refreshMe().finally(() => {
+      navigate(user ? '/app/connections' : '/login', { replace: true });
+    });
+  }, [refreshMe, navigate, user]);
+
+  return (
+    <div className="min-h-[70vh] flex items-center justify-center px-4">
+      <Surface className="max-w-md w-full p-6 text-center space-y-2">
+        <h1 className="text-lg font-semibold">Completing Authorization</h1>
+        <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+          Verifying your workspace session and redirecting back to QUANTIS...
+        </p>
       </Surface>
     </div>
   );

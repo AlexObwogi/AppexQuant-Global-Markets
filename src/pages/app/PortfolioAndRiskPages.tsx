@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldAlert } from 'lucide-react';
+import { ShieldAlert, Sparkles } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
 import type { JournalEntryRecord, RiskEventRecord, RiskLimitConfig, TradeRecord } from '../../shared/types.ts';
@@ -348,6 +348,12 @@ export function JournalPage() {
   const [strategyTag, setStrategyTag] = useState('EMA Crossover');
   const [marketObservation, setMarketObservation] = useState('');
   const [reflection, setReflection] = useState('');
+  const [coachReport, setCoachReport] = useState<{
+    summary: string;
+    source: 'AI' | 'DETERMINISTIC';
+    metrics: { settledTrades: number; winRatePct: number; netPnl: number };
+  } | null>(null);
+  const [coachBusy, setCoachBusy] = useState(false);
 
   const load = async () => {
     const res = await apiFetch<{ entries: JournalEntryRecord[] }>('/api/journal');
@@ -370,6 +376,16 @@ export function JournalPage() {
     await load();
   };
 
+  const runCoach = async () => {
+    setCoachBusy(true);
+    try {
+      const res = await apiFetch<typeof coachReport>('/api/ai/journal-coach', { method: 'POST' });
+      setCoachReport(res);
+    } finally {
+      setCoachBusy(false);
+    }
+  };
+
   const removeEntry = async (id: string) => {
     await apiFetch(`/api/journal/${id}`, { method: 'DELETE' });
     await load();
@@ -377,7 +393,28 @@ export function JournalPage() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold">Trading Journal</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold">Trading Journal</h1>
+        <SecondaryButton type="button" onClick={runCoach} disabled={coachBusy}>
+          <Sparkles className="w-4 h-4 text-[#00B894]" />
+          {coachBusy ? 'Reviewing Journal...' : 'Run AI Discipline Coach'}
+        </SecondaryButton>
+      </div>
+
+      {coachReport && (
+        <Surface className="p-5 space-y-2 border-[#00B894]/40">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-[#00B894]">
+              Performance & Discipline Review ({coachReport.source === 'AI' ? 'QUANTIS AI' : 'Quantitative Audit'})
+            </span>
+            <span className="font-mono text-[#6B7280]">
+              {coachReport.metrics.settledTrades} settled · {coachReport.metrics.winRatePct}% win · ${coachReport.metrics.netPnl.toFixed(2)}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed whitespace-pre-wrap">{coachReport.summary}</p>
+        </Surface>
+      )}
+
       <Surface className="p-5">
         <form onSubmit={addEntry} className="space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

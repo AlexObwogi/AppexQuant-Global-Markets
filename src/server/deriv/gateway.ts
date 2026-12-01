@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { CandleBar, LiveTick, MarketSymbol } from '../../shared/types.ts';
-import { getDerivOAuthConfig, mintDerivOtpWebSocketUrl } from './oauth.ts';
+import { getDerivOAuthConfig, mintDerivOtpWebSocketUrl, pauseUserBotsForReauth, refreshDerivAccessToken } from './oauth.ts';
 import { store } from '../store/persistence.ts';
 
 export type GatewayConnectionState = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'DISCONNECTED';
@@ -467,13 +467,22 @@ class DerivMarketGateway {
     payout: number;
     entrySpot?: number;
   }> {
-    const conn = store.getDerivConnection(params.userId);
+    let conn = store.getDerivConnection(params.userId);
     if (!conn || conn.status !== 'CONNECTED' || !conn.accessToken) {
       throw new Error('Deriv account is not connected or authorization expired.');
     }
+    if (conn.expiresAt && Date.now() > new Date(conn.expiresAt).getTime() - 15_000) {
+      const ok = await refreshDerivAccessToken(params.userId);
+      if (!ok) {
+        store.updateDerivStatus(params.userId, 'EXPIRED', 'Deriv access token expired; reauthorize to trade.');
+        pauseUserBotsForReauth(params.userId, 'Deriv authorization expired.');
+        throw new Error('Deriv authorization expired. Please reconnect your Deriv account.');
+      }
+      conn = store.getDerivConnection(params.userId)!;
+    }
 
     const otpWsUrl = await mintDerivOtpWebSocketUrl({
-      accessToken: conn.accessToken,
+      accessToken: conn.accessToken!,
       accountLoginId: params.accountLoginId,
     });
 
@@ -556,13 +565,20 @@ class DerivMarketGateway {
     contractId: string;
     price?: number;
   }): Promise<{ soldFor: number; transactionId: string }> {
-    const conn = store.getDerivConnection(params.userId);
+    let conn = store.getDerivConnection(params.userId);
     if (!conn || conn.status !== 'CONNECTED' || !conn.accessToken) {
       throw new Error('Deriv account is not connected.');
     }
+    if (conn.expiresAt && Date.now() > new Date(conn.expiresAt).getTime() - 15_000) {
+      const ok = await refreshDerivAccessToken(params.userId);
+      if (!ok) {
+        throw new Error('Deriv authorization expired. Please reconnect your Deriv account.');
+      }
+      conn = store.getDerivConnection(params.userId)!;
+    }
 
     const otpWsUrl = await mintDerivOtpWebSocketUrl({
-      accessToken: conn.accessToken,
+      accessToken: conn.accessToken!,
       accountLoginId: params.accountLoginId,
     });
 

@@ -17,6 +17,7 @@ import {
   CreditCard,
   FileSpreadsheet,
   FlaskConical,
+  GraduationCap,
   HelpCircle,
   History,
   LayoutDashboard,
@@ -31,6 +32,7 @@ import {
   ShieldCheck,
   Sparkles,
   Star,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -38,6 +40,7 @@ import { BrandMark } from '../BrandMark.tsx';
 import { ThemeSelector } from '../ui/Primitives.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
+import { FloatingQuantisAssistant, type AssistantWidgetMode } from '../ai/FloatingQuantisAssistant.tsx';
 
 interface NavGroup {
   title: string;
@@ -51,7 +54,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/app', label: 'Overview', Icon: LayoutDashboard },
       { to: '/app/trade', label: 'Trade Terminal', Icon: CandlestickChart },
       { to: '/app/markets', label: 'Live Markets', Icon: Activity },
-      { to: '/app/watchlist', label: 'Watchlist', Icon: Star },
+      { to: '/app/watchlist', label: 'Watchlist & Alerts', Icon: Star },
     ],
   },
   {
@@ -71,6 +74,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/app/analytics', label: 'Analytics', Icon: BarChart3 },
       { to: '/app/risk', label: 'Risk Controls', Icon: ShieldAlert },
       { to: '/app/journal', label: 'Journal', Icon: BookOpen },
+      { to: '/app/learning', label: 'Learning Centre', Icon: GraduationCap },
     ],
   },
   {
@@ -88,6 +92,7 @@ const NAV_GROUPS: NavGroup[] = [
     title: 'Workspace',
     items: [
       { to: '/app/connections', label: 'Deriv Connections', Icon: Link2 },
+      { to: '/app/partners', label: 'Partner Hub', Icon: Users },
       { to: '/app/notifications', label: 'Notifications', Icon: Bell },
       { to: '/app/billing', label: 'Billing', Icon: CreditCard },
       { to: '/app/settings', label: 'Settings', Icon: Settings },
@@ -102,10 +107,7 @@ export function AppLayout() {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileDrawer, setMobileDrawer] = useState(false);
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
-  const [aiOpen, setAiOpen] = useState(false);
-  const [aiPrompt, setAiPrompt] = useState('');
-  const [aiMessages, setAiMessages] = useState<Array<{ role: 'user' | 'assistant'; text: string }>>([]);
-  const [aiBusy, setAiBusy] = useState(false);
+  const [aiWidgetMode, setAiWidgetMode] = useState<AssistantWidgetMode>('floating');
   const [unreadCount, setUnreadCount] = useState(0);
 
   const isAdmin = user && ['SUPPORT', 'MODERATOR', 'ADMIN', 'SUPER_ADMIN'].includes(user.role);
@@ -123,32 +125,6 @@ export function AppLayout() {
       await switchDerivAccount(loginId);
     } catch {
       // handled cleanly via UI state
-    }
-  };
-
-  const submitAi = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const q = aiPrompt.trim();
-    if (!q || aiBusy) return;
-    setAiMessages((prev) => [...prev, { role: 'user', text: q }]);
-    setAiPrompt('');
-    setAiBusy(true);
-    try {
-      const res = await apiFetch<{ answer: string; remainingQuota: number }>('/api/ai/query', {
-        method: 'POST',
-        body: JSON.stringify({ prompt: q }),
-      });
-      setAiMessages((prev) => [...prev, { role: 'assistant', text: res.answer }]);
-    } catch (err: unknown) {
-      setAiMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          text: err instanceof Error ? err.message : 'AI assistant unavailable.',
-        },
-      ]);
-    } finally {
-      setAiBusy(false);
     }
   };
 
@@ -259,17 +235,16 @@ export function AppLayout() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Single Unified Top Bar */}
         <header className="sticky top-0 z-30 h-16 border-b border-[#E5E7EB] dark:border-[#222834] bg-[#FFFFFF]/95 dark:bg-[#12161C]/95 backdrop-blur px-3 sm:px-6 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
             <button
               type="button"
               onClick={() => setMobileDrawer(true)}
               aria-label="Open navigation menu"
-              className="lg:hidden p-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] text-[#111827] dark:text-[#F5F7FA]"
+              className="lg:hidden shrink-0 p-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] text-[#111827] dark:text-[#F5F7FA]"
             >
               <Menu className="w-4 h-4" />
             </button>
 
-            {/* Deriv Active Account Switcher (Displays both Real & Demo accounts cleanly) */}
             {deriv.connected && deriv.accounts.length > 0 ? (
               <div className="flex items-center gap-2 min-w-0">
                 <span
@@ -285,7 +260,7 @@ export function AppLayout() {
                   aria-label="Active Deriv Account"
                   value={deriv.activeLoginId || ''}
                   onChange={handleAccountChange}
-                  className="max-w-[200px] sm:max-w-xs rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] px-2.5 py-1.5 text-xs sm:text-sm font-mono tabular-nums text-[#111827] dark:text-[#F5F7FA] focus:outline-none focus:border-[#00B894]"
+                  className="max-w-[115px] sm:max-w-xs min-w-0 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] px-2 sm:px-2.5 py-1.5 text-xs sm:text-sm font-mono tabular-nums text-[#111827] dark:text-[#F5F7FA] focus:outline-none focus:border-[#00B894]"
                 >
                   {deriv.accounts.map((acc) => (
                     <option key={acc.loginId} value={acc.loginId}>
@@ -297,23 +272,25 @@ export function AppLayout() {
             ) : (
               <Link
                 to="/app/connections"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#00B894]/40 bg-[#00B894]/10 px-3 py-1.5 text-xs font-semibold text-[#008A6E] dark:text-[#16C784] whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#00B894]/40 bg-[#00B894]/10 px-2 sm:px-3 py-1.5 text-xs font-semibold text-[#008A6E] dark:text-[#16C784] whitespace-nowrap min-w-0"
               >
-                <Link2 className="w-3.5 h-3.5" />
-                Connect Deriv
+                <Link2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="sm:hidden">Connect</span>
+                <span className="hidden sm:inline">Connect Deriv</span>
               </Link>
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {/* Quick Actions Dropdown */}
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setQuickMenuOpen((o) => !o)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-3 py-1.5 text-xs sm:text-sm font-semibold text-white dark:text-[#0B0E11] cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-semibold text-white dark:text-[#0B0E11] cursor-pointer"
               >
-                <span>Quick Actions</span>
+                <span className="hidden sm:inline">Quick Actions</span>
+                <span className="sm:hidden">Actions</span>
                 <ChevronDown className="w-3.5 h-3.5" />
               </button>
               {quickMenuOpen && (
@@ -360,8 +337,8 @@ export function AppLayout() {
 
             <button
               type="button"
-              onClick={() => setAiOpen(true)}
-              aria-label="Open Quantitative AI Assistant"
+              onClick={() => setAiWidgetMode((m) => (m === 'expanded' ? 'minimized' : 'expanded'))}
+              aria-label="Toggle QUANTIS AI Assistant"
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#171C24] px-2.5 py-1.5 text-xs font-medium hover:border-[#00B894] cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5 text-[#00B894]" />
@@ -387,64 +364,13 @@ export function AppLayout() {
           </div>
         </header>
 
-        <main className="flex-1 p-3 sm:p-6 max-w-[1600px] w-full mx-auto min-w-0">
+        <main className="flex-1 p-3 sm:p-6 pb-20 max-w-[1600px] w-full mx-auto min-w-0">
           <Outlet />
         </main>
       </div>
 
-      {/* AI Quantitative Intelligence Drawer */}
-      {aiOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end">
-          <div className="fixed inset-0 bg-black/40" onClick={() => setAiOpen(false)} />
-          <div className="relative w-full max-w-md bg-[#FFFFFF] dark:bg-[#12161C] border-l border-[#E5E7EB] dark:border-[#222834] flex flex-col z-10 h-full">
-            <div className="h-16 px-4 border-b border-[#E5E7EB] dark:border-[#222834] flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-[#00B894]" />
-                <span className="font-semibold text-sm">QUANTIS Quantitative Assistant</span>
-              </div>
-              <button type="button" onClick={() => setAiOpen(false)} className="p-1.5 text-[#6B7280] cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-4 space-y-3 text-sm">
-              {aiMessages.length === 0 && (
-                <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] p-3.5 text-xs text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">
-                  Ask about your live account risk parameters, trade performance, strategy parameter logic, or Deriv market mechanics. All calculations stay grounded in your verified account state.
-                </div>
-              )}
-              {aiMessages.map((m, idx) => (
-                <div
-                  key={idx}
-                  className={`rounded-lg p-3 whitespace-pre-wrap ${
-                    m.role === 'user'
-                      ? 'bg-[#00B894]/12 border border-[#00B894]/25 ml-6'
-                      : 'bg-[#F7F8FA] dark:bg-[#0B0E11] border border-[#E5E7EB] dark:border-[#222834] mr-6'
-                  }`}
-                >
-                  {m.text}
-                </div>
-              ))}
-              {aiBusy && <div className="text-xs text-[#6B7280]">Analyzing account context...</div>}
-            </div>
-            <form onSubmit={submitAi} className="p-3 border-t border-[#E5E7EB] dark:border-[#222834] flex gap-2">
-              <input
-                type="text"
-                value={aiPrompt}
-                onChange={(e) => setAiPrompt(e.target.value)}
-                placeholder="Ask about risk limits, trade stats, or strategy..."
-                className="flex-1 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] px-3 py-2 text-sm focus:outline-none focus:border-[#00B894]"
-              />
-              <button
-                type="submit"
-                disabled={aiBusy || !aiPrompt.trim()}
-                className="rounded-lg bg-[#00B894] px-4 py-2 text-sm font-semibold text-white dark:text-[#0B0E11] disabled:opacity-50 cursor-pointer"
-              >
-                Send
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Persistent Floating QUANTIS Intelligence Assistant */}
+      <FloatingQuantisAssistant mode={aiWidgetMode} onModeChange={setAiWidgetMode} />
     </div>
   );
 }

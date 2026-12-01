@@ -78,6 +78,7 @@ export interface QuantisStoreData {
   revokedSessionIds: string[];
   derivConnections: Record<string, StoredDerivConnection>;
   oauthTransactions: Record<string, StoredOAuthTransaction>;
+  consumedOAuthNonces: Record<string, number>;
   oauthAttempts: OAuthAttemptLog[];
   userAttributions: Record<string, UserAttributionRecord>;
   strategies: StrategyRecord[];
@@ -167,6 +168,7 @@ function emptyStore(): QuantisStoreData {
     revokedSessionIds: [],
     derivConnections: {},
     oauthTransactions: {},
+    consumedOAuthNonces: {},
     oauthAttempts: [],
     userAttributions: {},
     strategies: [],
@@ -373,6 +375,29 @@ class PersistenceStore {
     return tx;
   }
 
+  public isOAuthNonceConsumed(nonce: string): boolean {
+    const exp = this.data.consumedOAuthNonces[nonce];
+    if (!exp) return false;
+    if (Date.now() > exp) {
+      delete this.data.consumedOAuthNonces[nonce];
+      return false;
+    }
+    return true;
+  }
+
+  public markOAuthNonceConsumed(nonce: string, ttlMs = 15 * 60 * 1000): boolean {
+    const now = Date.now();
+    for (const [k, exp] of Object.entries(this.data.consumedOAuthNonces)) {
+      if (now > exp) delete this.data.consumedOAuthNonces[k];
+    }
+    if (this.data.consumedOAuthNonces[nonce] && now <= this.data.consumedOAuthNonces[nonce]) {
+      return false;
+    }
+    this.data.consumedOAuthNonces[nonce] = now + ttlMs;
+    this.scheduleSave();
+    return true;
+  }
+
   // --- Deriv Connections ---
   public setDerivConnection(conn: Omit<StoredDerivConnection, 'encryptedAccessToken' | 'encryptedRefreshToken'> & {
     accessToken: string;
@@ -450,6 +475,23 @@ class PersistenceStore {
 
   public listAllDerivConnections(): StoredDerivConnection[] {
     return Object.values(this.data.derivConnections);
+  }
+
+  public findUserIdByDerivAccounts(loginIds: string[]): string | undefined {
+    const normalized = new Set(loginIds.map((id) => id.trim().toUpperCase()).filter(Boolean));
+    if (normalized.size === 0) return undefined;
+    for (const conn of Object.values(this.data.derivConnections)) {
+      if (
+        normalized.has(conn.primaryLoginId.toUpperCase()) ||
+        normalized.has(conn.activeLoginId.toUpperCase()) ||
+        conn.accounts.some((acc) => normalized.has(acc.loginId.toUpperCase()))
+      ) {
+        if (this.findUserById(conn.userId)) {
+          return conn.userId;
+        }
+      }
+    }
+    return undefined;
   }
 
   // --- OAuth Attempts & Attribution ---

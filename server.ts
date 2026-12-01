@@ -71,6 +71,7 @@ interface AuthedRequest extends Request {
 }
 
 const SESSION_COOKIE = 'quantis_session';
+const OAUTH_TX_COOKIE = 'quantis_oauth_tx';
 const RATE_BUCKETS = new Map<string, { count: number; resetAt: number }>();
 
 function rateLimit(maxHits: number, windowMs: number) {
@@ -142,34 +143,34 @@ function parseCookies(req: Request): Record<string, string> {
   return out;
 }
 
-function setSessionCookie(res: Response, req: Request, token: string): void {
+function buildCookieAttrs(req: Request, name: string, value: string, maxAgeSeconds: number): string {
   const isHttps =
     req.secure ||
     (typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].includes('https'));
-  const attrs = [
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+  return [
+    `${name}=${encodeURIComponent(value)}`,
     'Path=/',
     'HttpOnly',
-    `Max-Age=${60 * 60 * 24 * 7}`,
+    `Max-Age=${maxAgeSeconds}`,
     isHttps ? 'SameSite=None' : 'SameSite=Lax',
     ...(isHttps ? ['Secure', 'Partitioned'] : []),
-  ];
-  res.setHeader('Set-Cookie', attrs.join('; '));
+  ].join('; ');
+}
+
+function setSessionCookie(res: Response, req: Request, token: string): void {
+  res.append('Set-Cookie', buildCookieAttrs(req, SESSION_COOKIE, token, 60 * 60 * 24 * 7));
 }
 
 function clearSessionCookie(res: Response, req: Request): void {
-  const isHttps =
-    req.secure ||
-    (typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].includes('https'));
-  const attrs = [
-    `${SESSION_COOKIE}=`,
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=0',
-    isHttps ? 'SameSite=None' : 'SameSite=Lax',
-    ...(isHttps ? ['Secure', 'Partitioned'] : []),
-  ];
-  res.setHeader('Set-Cookie', attrs.join('; '));
+  res.append('Set-Cookie', buildCookieAttrs(req, SESSION_COOKIE, '', 0));
+}
+
+function setOAuthTxCookie(res: Response, req: Request, token: string): void {
+  res.append('Set-Cookie', buildCookieAttrs(req, OAUTH_TX_COOKIE, token, 60 * 10));
+}
+
+function clearOAuthTxCookie(res: Response, req: Request): void {
+  res.append('Set-Cookie', buildCookieAttrs(req, OAUTH_TX_COOKIE, '', 0));
 }
 
 function extractSession(req: AuthedRequest): SessionClaims | null {
@@ -733,6 +734,10 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
 
+    if (init.txCookieToken) {
+      setOAuthTxCookie(res, req, init.txCookieToken);
+    }
+
     if (req.query.redirect === '1') {
       res.redirect(init.authorizationUrl);
       return;
@@ -743,13 +748,14 @@ export async function createApp(): Promise<express.Express> {
       action,
       authorizationUrl: init.authorizationUrl,
       redirectUri: init.redirectUri,
+      scopes: init.scopes,
       correlationId: init.correlationId,
     });
   };
 
-  app.get('/api/deriv/oauth/start', requireAuth, handleOAuthStart);
-  app.post('/api/deriv/oauth/start', requireAuth, handleOAuthStart);
-  app.get('/auth/deriv/start', requireAuth, handleOAuthStart);
+  app.get('/api/deriv/oauth/start', rateLimit(30, 60_000), handleOAuthStart);
+  app.post('/api/deriv/oauth/start', rateLimit(30, 60_000), handleOAuthStart);
+  app.get('/auth/deriv/start', rateLimit(30, 60_000), handleOAuthStart);
 
   const handleOAuthCallback = async (req: AuthedRequest, res: Response) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
@@ -757,6 +763,10 @@ export async function createApp(): Promise<express.Express> {
     const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
     const oauthErrorDesc = typeof req.query.error_description === 'string' ? req.query.error_description : '';
     const origin = getRequestOrigin(req);
+    const cookies = parseCookies(req);
+    const cookieTxToken = cookies[OAUTH_TX_COOKIE];
+
+    clearOAuthTxCookie(res, req);
 
     if (oauthError) {
       res
@@ -795,7 +805,17 @@ export async function createApp(): Promise<express.Express> {
         state,
         origin,
         fallbackUserId: claims?.userId,
+        cookieTxToken,
       });
+
+      if (!claims || claims.userId !== result.userId) {
+        const { accessToken } = buildUserSessionBundle(result.user);
+        setSessionCookie(res, req, accessToken);
+      }
+
+      const finalDestination =
+        result.destination || (result.isNewUser || result.action === 'signup' ? '/app' : '/app/connections');
+
       res
         .status(200)
         .type('html')
@@ -803,7 +823,7 @@ export async function createApp(): Promise<express.Express> {
           renderOAuthPopupHtml({
             success: true,
             message: `Connected ${result.connection.accounts.length} Deriv account(s). Active: ${result.connection.activeLoginId || 'Verified'}.`,
-            destination: result.destination || '/app/connections',
+            destination: finalDestination,
             activeLoginId: result.connection.activeLoginId,
             correlationId: result.correlationId,
             targetOrigin: result.origin || origin,
@@ -832,6 +852,10 @@ export async function createApp(): Promise<express.Express> {
     if (req.query.code || req.query.state || req.query.error) {
       return handleOAuthCallback(req, res);
     }
+    if (process.env.VERCEL) {
+      res.redirect('/app/connections');
+      return;
+    }
     return next();
   });
 
@@ -844,6 +868,8 @@ export async function createApp(): Promise<express.Express> {
       oauthConfig: {
         activeRedirectUri: cfg.redirectUri,
         registeredCallbacks: cfg.registeredCallbacks,
+        scopes: cfg.scopes,
+        droppedLegacyScopes: cfg.droppedLegacyScopes,
         affiliateConfigured: Boolean(cfg.affiliateToken),
       },
     });
@@ -2110,6 +2136,10 @@ export async function createApp(): Promise<express.Express> {
     res.write(`data: ${JSON.stringify({ type: 'status', data: derivGateway.getStatus() })}\n\n`);
 
     const symbol = String(req.query.symbol || 'R_100');
+    const initialTick = derivGateway.getTick(symbol);
+    if (initialTick) {
+      res.write(`data: ${JSON.stringify({ type: 'tick', data: initialTick })}\n\n`);
+    }
     const unsubTick = derivGateway.subscribeTick(symbol, (tick) => {
       try {
         res.write(`data: ${JSON.stringify({ type: 'tick', data: tick })}\n\n`);
@@ -2190,6 +2220,8 @@ const isDirectRun =
   typeof process !== 'undefined' &&
   Array.isArray(process.argv) &&
   (process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.cjs'));
+
+export { derivGateway };
 
 if (isDirectRun && !process.env.VERCEL && !process.env.VITEST) {
   startServer().catch((err) => {

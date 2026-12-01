@@ -4,9 +4,11 @@ import type {
   DerivAccountInfo,
   DerivConnectionStatus,
   SafeDerivConnection,
+  UserRole,
 } from '../../shared/types.ts';
-import { generateId } from '../services/crypto.ts';
-import { store } from '../store/persistence.ts';
+import { decryptSensitive, encryptSensitive, generateId, hashPassword } from '../services/crypto.ts';
+import { store, type StoredAuthUser, type StoredOAuthTransaction } from '../store/persistence.ts';
+import { resolveDerivOAuthScopes } from './scopes.ts';
 
 export const REGISTERED_CALLBACK_PATHS = [
   '/api/auth/deriv/callback',
@@ -23,6 +25,8 @@ export interface DerivOAuthConfig {
   tokenUrl: string;
   apiBaseUrl: string;
   scopes: string;
+  scopeList: string[];
+  droppedLegacyScopes: string[];
   redirectUri: string;
   registeredCallbacks: string[];
   affiliateToken?: string;
@@ -111,7 +115,8 @@ export function getDerivOAuthConfig(requestOrigin?: string, preferredCallbackPat
   const authUrl = (process.env.DERIV_AUTH_URL || 'https://auth.deriv.com/oauth2/auth').trim();
   const tokenUrl = (process.env.DERIV_TOKEN_URL || 'https://auth.deriv.com/oauth2/token').trim();
   const apiBaseUrl = (process.env.DERIV_API_BASE_URL || 'https://api.derivws.com/trading/v1/options').trim();
-  const scopes = (process.env.DERIV_OAUTH_SCOPES || process.env.DERIV_OAUTH_SCOPE || 'read trade admin payments').trim();
+  const resolvedScopes = resolveDerivOAuthScopes();
+  const scopes = resolvedScopes.scopeString;
   const affiliateToken = process.env.DERIV_AFFILIATE_TOKEN?.trim() || undefined;
   const utmMedium = process.env.DERIV_UTM_MEDIUM?.trim() || undefined;
 
@@ -163,6 +168,8 @@ export function getDerivOAuthConfig(requestOrigin?: string, preferredCallbackPat
     tokenUrl,
     apiBaseUrl,
     scopes,
+    scopeList: resolvedScopes.scopes,
+    droppedLegacyScopes: resolvedScopes.droppedLegacyScopes,
     redirectUri,
     registeredCallbacks,
     affiliateToken,
@@ -201,8 +208,10 @@ export function initiateDerivOAuth(params: {
   configured: boolean;
   authorizationUrl?: string;
   state?: string;
+  txCookieToken?: string;
   correlationId: string;
   redirectUri: string;
+  scopes?: string;
   error?: string;
 } {
   const correlationId = generateId('oauth');
@@ -251,7 +260,7 @@ export function initiateDerivOAuth(params: {
 
   const state = crypto.randomBytes(24).toString('base64url');
   const { codeVerifier, codeChallenge } = createPkcePair();
-  const destination = sanitizeDestinationPath(params.destination, '/app/connections');
+  const destination = sanitizeDestinationPath(params.destination, params.userId ? '/app/connections' : '/app');
 
   const userAttr = params.userId ? store.getUserAttribution(params.userId)?.firstTouch : undefined;
   const mergedAttribution: AttributionParams | undefined =
@@ -265,9 +274,9 @@ export function initiateDerivOAuth(params: {
           utm_medium: params.attribution?.utm_medium || userAttr?.utm_medium || cfg.utmMedium || 'partner_app',
           utm_campaign: params.attribution?.utm_campaign || userAttr?.utm_campaign,
         }
-      : undefined;
+      : params.attribution;
 
-  store.saveOAuthTransaction({
+  const txRecord: StoredOAuthTransaction = {
     state,
     correlationId,
     codeVerifier,
@@ -278,7 +287,15 @@ export function initiateDerivOAuth(params: {
     userId: params.userId,
     attribution: mergedAttribution,
     createdAt: Date.now(),
-  });
+  };
+
+  store.saveOAuthTransaction(txRecord);
+  const txCookieToken = encryptSensitive(
+    JSON.stringify({
+      ...txRecord,
+      exp: Date.now() + 10 * 60 * 1000,
+    })
+  );
 
   if (params.userId && action === 'signup') {
     store.updateDerivPartnerReferral(params.userId, {
@@ -326,8 +343,10 @@ export function initiateDerivOAuth(params: {
     configured: true,
     authorizationUrl: url.toString(),
     state,
+    txCookieToken,
     correlationId,
     redirectUri: cfg.redirectUri,
+    scopes: cfg.scopes,
   };
 }
 
@@ -436,19 +455,71 @@ export async function mintDerivOtpWebSocketUrl(params: {
   return payload.data.url;
 }
 
+function verifyCookieTransaction(cookieToken: string | undefined, expectedState: string): StoredOAuthTransaction | null {
+  if (!cookieToken || !expectedState) return null;
+  try {
+    const raw = decryptSensitive(cookieToken);
+    const parsed = JSON.parse(raw) as StoredOAuthTransaction & { exp?: number };
+    if (!parsed || typeof parsed.state !== 'string' || typeof parsed.codeVerifier !== 'string') {
+      return null;
+    }
+    const a = Buffer.from(parsed.state);
+    const b = Buffer.from(expectedState);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return null;
+    }
+    const exp = parsed.exp || parsed.createdAt + 10 * 60 * 1000;
+    if (Date.now() > exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export async function exchangeDerivAuthorizationCode(params: {
   code: string;
   state: string;
   origin: string;
   fallbackUserId?: string;
+  cookieTxToken?: string;
 }): Promise<{
   userId: string;
+  user: StoredAuthUser;
+  isNewUser: boolean;
+  action: 'connect' | 'signup';
   destination: string;
   correlationId: string;
   origin?: string;
   connection: SafeDerivConnection;
 }> {
-  const tx = store.consumeOAuthTransaction(params.state);
+  if (!params.state || !params.code) {
+    throw new Error('Missing Deriv authorization code or state parameter.');
+  }
+
+  // Enforce single-use replay protection even across stateless serverless requests
+  if (store.isOAuthNonceConsumed(params.state)) {
+    const cid = generateId('oauth');
+    store.addOAuthAttempt({
+      correlationId: cid,
+      userId: params.fallbackUserId,
+      action: 'connect',
+      stage: 'FAILED',
+      success: false,
+      errorCode: 'REPLAY_BLOCKED',
+      errorMessage: 'OAuth state parameter was already consumed.',
+      redirectUri: params.origin,
+      createdAt: new Date().toISOString(),
+    });
+    throw new Error('OAuth state token is invalid, already used, or expired. Please restart authorization.');
+  }
+
+  let tx = store.consumeOAuthTransaction(params.state);
+  if (!tx) {
+    tx = verifyCookieTransaction(params.cookieTxToken, params.state);
+  }
+
   if (!tx) {
     const cid = generateId('oauth');
     store.addOAuthAttempt({
@@ -465,20 +536,7 @@ export async function exchangeDerivAuthorizationCode(params: {
     throw new Error('OAuth state token is invalid, already used, or expired. Please restart authorization.');
   }
 
-  const targetUserId = tx.userId || params.fallbackUserId;
-  if (!targetUserId) {
-    store.addOAuthAttempt({
-      correlationId: tx.correlationId,
-      action: tx.action,
-      stage: 'FAILED',
-      success: false,
-      errorCode: 'MISSING_QUANTIS_USER',
-      errorMessage: 'No authenticated QUANTIS session matched this callback.',
-      redirectUri: tx.redirectUri,
-      createdAt: new Date().toISOString(),
-    });
-    throw new Error('No authenticated QUANTIS account was associated with this OAuth authorization. Please sign in and retry.');
-  }
+  store.markOAuthNonceConsumed(params.state);
 
   const cfg = getDerivOAuthConfig(params.origin);
   if (!cfg.clientId) {
@@ -520,7 +578,7 @@ export async function exchangeDerivAuthorizationCode(params: {
     }
     store.addOAuthAttempt({
       correlationId: tx.correlationId,
-      userId: targetUserId,
+      userId: tx.userId || params.fallbackUserId,
       action: tx.action,
       stage: 'FAILED',
       success: false,
@@ -529,7 +587,9 @@ export async function exchangeDerivAuthorizationCode(params: {
       redirectUri: tx.redirectUri,
       createdAt: new Date().toISOString(),
     });
-    store.updateDerivStatus(targetUserId, 'FAILED', safeMessage, tx.correlationId);
+    if (tx.userId || params.fallbackUserId) {
+      store.updateDerivStatus((tx.userId || params.fallbackUserId)!, 'FAILED', safeMessage, tx.correlationId);
+    }
     throw new Error(`${safeMessage} [Ref: ${tx.correlationId}]`);
   }
 
@@ -543,7 +603,7 @@ export async function exchangeDerivAuthorizationCode(params: {
   if (!tokenJson.access_token) {
     store.addOAuthAttempt({
       correlationId: tx.correlationId,
-      userId: targetUserId,
+      userId: tx.userId || params.fallbackUserId,
       action: tx.action,
       stage: 'FAILED',
       success: false,
@@ -562,7 +622,7 @@ export async function exchangeDerivAuthorizationCode(params: {
     const msg = err instanceof Error ? err.message : 'Account discovery failed.';
     store.addOAuthAttempt({
       correlationId: tx.correlationId,
-      userId: targetUserId,
+      userId: tx.userId || params.fallbackUserId,
       action: tx.action,
       stage: 'FAILED',
       success: false,
@@ -580,8 +640,69 @@ export async function exchangeDerivAuthorizationCode(params: {
 
   const preferred = accounts.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') || accounts[0];
   const mappedAccounts = accounts.map((a) => ({ ...a, isActive: a.loginId === preferred.loginId }));
+
+  // Match authenticated QUANTIS user, OR match existing user via stable Deriv loginId, OR create new profile cleanly
+  let targetUserId = tx.userId || params.fallbackUserId;
+  let user = targetUserId ? store.findUserById(targetUserId) : undefined;
+  let isNewUser = false;
+
+  if (!user) {
+    const matchedUserId = store.findUserIdByDerivAccounts(accounts.map((a) => a.loginId));
+    if (matchedUserId) {
+      user = store.findUserById(matchedUserId);
+      targetUserId = matchedUserId;
+    }
+  }
+
+  if (!user) {
+    isNewUser = true;
+    const now = new Date().toISOString();
+    const newId = generateId('usr');
+    const normalizedLogin = preferred.loginId.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const syntheticEmail = `deriv_${normalizedLogin || newId}@deriv.quantis.app`;
+    const adminAllowList = (process.env.ADMIN_EMAILS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const role: UserRole = adminAllowList.includes(syntheticEmail) ? 'SUPER_ADMIN' : 'USER';
+
+    user = store.upsertUser({
+      id: newId,
+      email: syntheticEmail,
+      fullName: `Deriv Trader (${preferred.loginId})`,
+      role,
+      status: 'ACTIVE',
+      emailVerified: true,
+      mfaEnabled: false,
+      country: 'GLOBAL',
+      passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
+      createdAt: now,
+      updatedAt: now,
+      lastLoginAt: now,
+    });
+    targetUserId = user.id;
+    store.ensureUserAttribution(targetUserId, tx.attribution);
+    store.addAuditLog({
+      userId: targetUserId,
+      actorId: targetUserId,
+      action: 'USER_REGISTERED_DERIV_OAUTH',
+      resourceType: 'user',
+      resourceId: targetUserId,
+      metadata: { primaryDerivLoginId: preferred.loginId, action: tx.action },
+    });
+  } else {
+    targetUserId = user.id;
+    store.upsertUser({
+      ...user,
+      lastLoginAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
   const expiresAt = tokenJson.expires_in ? new Date(Date.now() + tokenJson.expires_in * 1000).toISOString() : null;
-  const scopes = tokenJson.scope ? tokenJson.scope.split(/\s+/).filter(Boolean) : cfg.scopes.split(/\s+/).filter(Boolean);
+  const scopes = tokenJson.scope
+    ? resolveDerivOAuthScopes(tokenJson.scope).scopes
+    : cfg.scopeList;
 
   store.setDerivConnection({
     userId: targetUserId,
@@ -631,11 +752,15 @@ export async function exchangeDerivAuthorizationCode(params: {
       activeAccountType: preferred.accountType,
       correlationId: tx.correlationId,
       action: tx.action,
+      isNewUser,
     },
   });
 
   return {
     userId: targetUserId,
+    user,
+    isNewUser,
+    action: tx.action,
     destination: tx.destination,
     correlationId: tx.correlationId,
     origin: tx.origin,
@@ -684,7 +809,7 @@ export async function refreshDerivAccessToken(userId: string): Promise<boolean> 
       ...conn,
       accessToken: tokenJson.access_token,
       refreshToken: tokenJson.refresh_token || conn.refreshToken,
-      scopes: tokenJson.scope ? tokenJson.scope.split(/\s+/).filter(Boolean) : conn.scopes,
+      scopes: tokenJson.scope ? resolveDerivOAuthScopes(tokenJson.scope).scopes : conn.scopes,
       status: 'CONNECTED',
       expiresAt,
       lastError: null,

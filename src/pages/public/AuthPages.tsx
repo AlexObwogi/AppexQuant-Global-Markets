@@ -8,7 +8,7 @@ import { BrandMark } from '../../components/BrandMark.tsx';
 import { FieldInput, PrimaryButton, Surface } from '../../components/ui/Primitives.tsx';
 
 export function LoginPage() {
-  const { login, user } = useAuth();
+  const { login, user, startDerivOAuth } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
@@ -105,6 +105,29 @@ export function LoginPage() {
           </PrimaryButton>
         </form>
 
+        <div className="mt-4">
+          <div className="relative flex py-2 items-center">
+            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
+            <span className="shrink mx-3 text-[11px] uppercase tracking-wider text-[#6B7280]">Or</span>
+            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setError('');
+              setBusy(true);
+              startDerivOAuth(nextPath, 'connect').catch((err: unknown) => {
+                setError(err instanceof Error ? err.message : 'Unable to start Deriv OAuth.');
+                setBusy(false);
+              });
+            }}
+            className="w-full mt-1 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
+          >
+            Continue with Deriv OAuth
+          </button>
+        </div>
+
         <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
           New to QUANTIS?{' '}
           <Link
@@ -120,7 +143,7 @@ export function LoginPage() {
 }
 
 export function RegisterPage() {
-  const { register, user } = useAuth();
+  const { register, user, startDerivOAuth } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
@@ -218,6 +241,29 @@ export function RegisterPage() {
             {busy ? 'Creating Account...' : 'Create Account'}
           </PrimaryButton>
         </form>
+
+        <div className="mt-4">
+          <div className="relative flex py-2 items-center">
+            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
+            <span className="shrink mx-3 text-[11px] uppercase tracking-wider text-[#6B7280]">Or</span>
+            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setError('');
+              setBusy(true);
+              startDerivOAuth(nextPath, 'signup').catch((err: unknown) => {
+                setError(err instanceof Error ? err.message : 'Unable to start Deriv registration.');
+                setBusy(false);
+              });
+            }}
+            className="w-full mt-1 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
+          >
+            Sign up with Deriv
+          </button>
+        </div>
 
         <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
           Already registered?{' '}
@@ -391,14 +437,24 @@ export function AuthErrorPage() {
 }
 
 export function AuthCallbackPage() {
-  const { user, refreshMe } = useAuth();
+  const { refreshMe } = useAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
-    refreshMe().finally(() => {
-      navigate(user ? '/app/connections' : '/login', { replace: true });
-    });
-  }, [refreshMe, navigate, user]);
+    let active = true;
+    refreshMe()
+      .then((loadedUser) => {
+        if (!active) return;
+        navigate(loadedUser ? '/app/connections' : '/login', { replace: true });
+      })
+      .catch(() => {
+        if (!active) return;
+        navigate('/login', { replace: true });
+      });
+    return () => {
+      active = false;
+    };
+  }, [refreshMe, navigate]);
 
   return (
     <div className="min-h-[70vh] flex items-center justify-center px-4">

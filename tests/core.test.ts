@@ -198,7 +198,7 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
       primaryLoginId: 'CR10001',
       activeLoginId: 'CR10001',
       accessToken: 'tok_abc',
-      scopes: ['read', 'trade', 'payments'],
+      scopes: ['trade'],
       status: 'CONNECTED',
       lastSyncedAt: new Date().toISOString(),
       accounts: [

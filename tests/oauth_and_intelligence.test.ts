@@ -12,6 +12,8 @@ import {
   switchDerivActiveAccount,
 } from '../src/server/deriv/oauth.ts';
 import { derivGateway } from '../src/server/deriv/gateway.ts';
+import { resolveDerivOAuthScopes } from '../src/server/deriv/scopes.ts';
+import streamHandler from '../api/deriv/stream.ts';
 import { evaluateMarketAlertsForUser, evaluateSignalsLifecycle, isWithinQuietHours } from '../src/server/services/marketIntelligence.ts';
 
 let server: http.Server;
@@ -103,7 +105,7 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     const token = String(reg.json.accessToken);
     const userId = String((reg.json.user as { id: string }).id);
 
-    // Connect Existing flow MUST NOT send prompt=registration or affiliate_token
+    // Connect Existing flow MUST NOT send prompt=registration or affiliate_token, and MUST strip legacy 'read'/'admin'/'payments'
     const connectInit = initiateDerivOAuth({
       origin: 'https://ais-pre-example.run.app',
       userId,
@@ -114,11 +116,11 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     const connectUrl = new URL(connectInit.authorizationUrl!);
     expect(connectUrl.searchParams.get('client_id')).toBe('99999');
     expect(connectUrl.searchParams.get('code_challenge_method')).toBe('S256');
-    expect(connectUrl.searchParams.get('scope')).toBe('read trade admin payments');
+    expect(connectUrl.searchParams.get('scope')).toBe('trade');
     expect(connectUrl.searchParams.get('prompt')).toBeNull();
     expect(connectUrl.searchParams.get('affiliate_token')).toBeNull();
 
-    // Signup flow MUST include prompt=registration & affiliate attribution params
+    // Signup flow MUST include prompt=registration, identical sanitized scope, & affiliate attribution params
     const signupInit = initiateDerivOAuth({
       origin: 'https://ais-pre-example.run.app',
       userId,
@@ -126,6 +128,7 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
       destination: '/app/partners',
     });
     const signupUrl = new URL(signupInit.authorizationUrl!);
+    expect(signupUrl.searchParams.get('scope')).toBe('trade');
     expect(signupUrl.searchParams.get('prompt')).toBe('registration');
     expect(signupUrl.searchParams.get('affiliate_token')).toBe('aff_quantis_test_token');
     expect(signupUrl.searchParams.get('t')).toBe('partner_123');
@@ -142,7 +145,7 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
             access_token: 'deriv_access_mock_token',
             refresh_token: 'deriv_refresh_mock_token',
             expires_in: 3600,
-            scope: 'read trade admin payments',
+            scope: 'trade',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -230,7 +233,7 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
       activeLoginId: 'VRTC777',
       accessToken: 'expired_token',
       refreshToken: 'bad_refresh_token',
-      scopes: ['read', 'trade'],
+      scopes: ['trade'],
       status: 'CONNECTED',
       expiresAt: new Date(Date.now() - 60_000).toISOString(),
       lastSyncedAt: new Date().toISOString(),
@@ -388,4 +391,165 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     expect(adminDiag.status).toBe(200);
     expect(adminDiag.json.botHealth).toBeDefined();
   });
+
+  it('validates official Deriv OAuth 2.0 scopes, direct login/signup stateless cookie recovery, and stream handler execution', async () => {
+    // Scope sanitization tests
+    const legacy = resolveDerivOAuthScopes('read, admin, payments, trade');
+    expect(legacy.scopeString).toBe('trade');
+    expect(legacy.droppedLegacyScopes).toEqual(['read', 'admin', 'payments']);
+
+    const readOnly = resolveDerivOAuthScopes('read');
+    expect(readOnly.scopeString).toBe('trade');
+    expect(readOnly.droppedLegacyScopes).toEqual(['read']);
+
+    const fullValid = resolveDerivOAuthScopes('trade account_manage application_read payment');
+    expect(fullValid.scopeString).toBe('trade account_manage application_read payment');
+    expect(fullValid.droppedLegacyScopes).toEqual([]);
+
+    const plusEncodedLegacy = resolveDerivOAuthScopes('read+trade+payments+admin');
+    expect(plusEncodedLegacy.scopeString).toBe('trade');
+    expect(plusEncodedLegacy.droppedLegacyScopes).toEqual(['read', 'payments', 'admin']);
+
+    // Direct Signup with Deriv over HTTP (unauthenticated start -> stateless cookie callback -> session creation)
+    const startRes = await originalFetch(`${baseUrl}/api/deriv/oauth/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'signup', destination: '/app' }),
+    });
+    expect(startRes.status).toBe(200);
+    const setCookies = startRes.headers.getSetCookie ? startRes.headers.getSetCookie() : [];
+    const txCookie = setCookies.find((c) => c.startsWith('quantis_oauth_tx='));
+    expect(txCookie).toBeTruthy();
+    const startBody = (await startRes.json()) as { authorizationUrl: string; scopes: string };
+    expect(startBody.scopes).toBe('trade');
+    const authUrlObj = new URL(startBody.authorizationUrl);
+    const state = authUrlObj.searchParams.get('state')!;
+    expect(authUrlObj.searchParams.get('prompt')).toBe('registration');
+
+    // Simulate cold Vercel serverless lambda: wipe in-memory transaction so only HTTP-only cookie verifies callback!
+    store.consumeOAuthTransaction(state);
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/oauth2/token')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'direct_deriv_access',
+            refresh_token: 'direct_deriv_refresh',
+            expires_in: 3600,
+            scope: 'trade',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/accounts') && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { account_id: 'VRTC88101', account_type: 'demo', currency: 'USD', balance: 10000, status: 'ACTIVE' },
+              { account_id: 'CR88102', account_type: 'real', currency: 'USD', balance: 500, status: 'ACTIVE' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/otp')) {
+        return new Response(
+          JSON.stringify({ data: { url: 'wss://ws.derivws.com/websockets/v3?otp=mock_otp_1' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    const cookiePair = txCookie!.split(';')[0];
+    const cbRes = await originalFetch(`${baseUrl}/api/auth/deriv/callback?code=direct_code_1&state=${encodeURIComponent(state)}`, {
+      headers: { Cookie: cookiePair },
+    });
+    expect(cbRes.status).toBe(200);
+    const cbHtml = await cbRes.text();
+    expect(cbHtml).toContain('OAUTH_AUTH_SUCCESS');
+    const cbCookies = cbRes.headers.getSetCookie ? cbRes.headers.getSetCookie() : [];
+    const sessionCookie = cbCookies.find((c) => c.startsWith('quantis_session='));
+    expect(sessionCookie).toBeTruthy();
+    const clearedTxCookie = cbCookies.find((c) => c.startsWith('quantis_oauth_tx='));
+    expect(clearedTxCookie).toContain('Max-Age=0');
+
+    // Session works seamlessly
+    const sessionPair = sessionCookie!.split(';')[0];
+    const sessionCheck = await originalFetch(`${baseUrl}/api/auth/session`, {
+      headers: { Cookie: sessionPair },
+    });
+    const sessionData = (await sessionCheck.json()) as { authenticated: boolean; user: { id: string }; deriv: { activeLoginId: string } };
+    expect(sessionData.authenticated).toBe(true);
+    expect(sessionData.deriv.activeLoginId).toBe('CR88102');
+
+    // Repeat Login with Deriv matches existing user without creating a duplicate user
+    const userCountBefore = store.listUsers().length;
+    const loginStart = await originalFetch(`${baseUrl}/api/deriv/oauth/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'connect', destination: '/app' }),
+    });
+    const loginBody = (await loginStart.json()) as { authorizationUrl: string };
+    const loginState = new URL(loginBody.authorizationUrl).searchParams.get('state')!;
+    const loginCb = await originalFetch(`${baseUrl}/api/auth/deriv/callback?code=direct_code_2&state=${encodeURIComponent(loginState)}`);
+    expect(await loginCb.text()).toContain('OAUTH_AUTH_SUCCESS');
+    expect(store.listUsers().length).toBe(userCountBefore);
+
+    // Mint authenticated OTP WebSocket URL cleanly
+    const otpUrl = await derivGateway.mintAuthenticatedWsUrl(sessionData.user.id, 'CR88102');
+    expect(otpUrl).toContain('otp=mock_otp_1');
+
+    // Stream handler executes cleanly without ERR_MODULE_NOT_FOUND
+    let streamStatus = 0;
+    let streamPayload: Record<string, unknown> = {};
+    await streamHandler(
+      { headers: {}, query: { symbol: 'R_100' }, on: vi.fn() } as any,
+      {
+        status: (code: number) => {
+          streamStatus = code;
+          return {
+            json: (obj: Record<string, unknown>) => {
+              streamPayload = obj;
+            },
+          };
+        },
+        setHeader: vi.fn(),
+        headersSent: false,
+      } as any
+    );
+    expect(streamStatus).toBe(200);
+    expect(streamPayload.gateway).toBe('QUANTIS-Deriv-Gateway');
+  });
+
+  it('deduplicates concurrent upstream symbol subscriptions and sends forget on unsubscribe', async () => {
+    const sentPayloads: Record<string, unknown>[] = [];
+    const prevWs = (derivGateway as unknown as { ws: unknown }).ws;
+    (derivGateway as unknown as { ws: { readyState: number } }).ws = { readyState: 1 };
+    const rpcSpy = vi
+      .spyOn(derivGateway as unknown as { sendRpc: (p: Record<string, unknown>) => Promise<Record<string, unknown>> }, 'sendRpc')
+      .mockImplementation(async (payload) => {
+        sentPayloads.push(payload);
+        if (payload.ticks) {
+          return { subscription: { id: 'sub_r50_1' } };
+        }
+        return { forget: 1 };
+      });
+
+    await Promise.all([
+      derivGateway.ensureSymbolSubscribed('R_50'),
+      derivGateway.ensureSymbolSubscribed('R_50'),
+    ]);
+    await derivGateway.ensureSymbolSubscribed('R_50');
+
+    expect(sentPayloads.filter((p) => p.ticks === 'R_50')).toHaveLength(1);
+
+    await derivGateway.unsubscribeSymbol('R_50');
+    expect(sentPayloads.some((p) => p.forget === 'sub_r50_1')).toBe(true);
+
+    rpcSpy.mockRestore();
+    (derivGateway as unknown as { ws: unknown }).ws = prevWs;
+  });
 });
+

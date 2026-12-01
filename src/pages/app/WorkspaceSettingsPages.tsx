@@ -19,6 +19,8 @@ export function ConnectionsPage() {
   const [oauthMeta, setOauthMeta] = useState<{
     activeRedirectUri?: string;
     registeredCallbacks?: string[];
+    scopes?: string;
+    droppedLegacyScopes?: string[];
     affiliateConfigured?: boolean;
   }>({});
   const [showCallbacks, setShowCallbacks] = useState(false);
@@ -29,7 +31,13 @@ export function ConnectionsPage() {
   useEffect(() => {
     apiFetch<{
       oauthConfigured: boolean;
-      oauthConfig?: { activeRedirectUri?: string; registeredCallbacks?: string[]; affiliateConfigured?: boolean };
+      oauthConfig?: {
+        activeRedirectUri?: string;
+        registeredCallbacks?: string[];
+        scopes?: string;
+        droppedLegacyScopes?: string[];
+        affiliateConfigured?: boolean;
+      };
     }>('/api/deriv/connection')
       .then((res) => {
         setOauthConfigured(res.oauthConfigured);
@@ -159,6 +167,16 @@ export function ConnectionsPage() {
               Allowlisted Callback Aliases <ChevronDown className="w-3.5 h-3.5" />
             </button>
           </div>
+          {oauthMeta.scopes && (
+            <div className="text-[#6B7280]">
+              OAuth 2.0 Scopes: <span className="font-mono text-[#111827] dark:text-[#F5F7FA]">{oauthMeta.scopes}</span>
+              {oauthMeta.droppedLegacyScopes && oauthMeta.droppedLegacyScopes.length > 0 && (
+                <span className="ml-2 text-[#D97706] dark:text-[#F59E0B]">
+                  (Filtered unsupported env scopes: {oauthMeta.droppedLegacyScopes.join(', ')})
+                </span>
+              )}
+            </div>
+          )}
           {showCallbacks && (
             <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] p-3 font-mono text-[11px] space-y-1">
               {(deriv.registeredCallbacks || oauthMeta.registeredCallbacks || []).map((cb) => (

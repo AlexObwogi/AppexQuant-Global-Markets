@@ -1,14 +1,64 @@
 /**
- * QUANTIS — Deriv WebSocket Stream Handler (Vercel Serverless / HTTP Upgrade + SSE)
+ * QUANTIS — Deriv WebSocket & SSE Stream Handler
+ *
+ * Resolves the bundled gateway singleton from `dist/server.cjs` in Vercel
+ * serverless production (eliminating runtime `.ts` extension ERR_MODULE_NOT_FOUND),
+ * with dynamic fallback to source gateway module during local tsx/Vitest runs.
  */
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { IncomingMessage } from 'http';
-import { derivGateway } from '../../src/server/deriv/gateway.ts';
+import type { Duplex } from 'stream';
+
+interface DerivGatewayLike {
+  getConnectionState: () => string;
+  connect: () => Promise<void>;
+  handleUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+  getStatus: () => Record<string, unknown>;
+  subscribeTick: (symbol: string, cb: (tick: unknown) => void) => () => void;
+  onStatusChange: (cb: (status: unknown) => void) => () => void;
+  ensureSymbolSubscribed: (symbol: string) => Promise<void>;
+  getTick: (symbol: string) => unknown;
+}
+
+let cachedGateway: DerivGatewayLike | null = null;
+
+async function resolveDerivGateway(): Promise<DerivGatewayLike> {
+  if (cachedGateway) return cachedGateway;
+
+  try {
+    // @ts-ignore - compiled production CJS bundle included via vercel.json `includeFiles`
+    const serverBundle = await import('../../dist/server.cjs');
+    const gw = serverBundle.derivGateway || serverBundle.default?.derivGateway;
+    if (gw) {
+      cachedGateway = gw as DerivGatewayLike;
+      return cachedGateway;
+    }
+  } catch {
+    // Fallback for unbundled local dev / Vitest execution
+  }
+
+  const devSpecifier = ['..', '..', 'src', 'server', 'deriv', 'gateway.ts'].join('/');
+  const devModule = (await import(/* @vite-ignore */ devSpecifier)) as {
+    derivGateway?: DerivGatewayLike;
+    default?: { derivGateway?: DerivGatewayLike };
+  };
+  const fallbackGw = devModule.derivGateway || devModule.default?.derivGateway;
+  if (!fallbackGw) {
+    throw new Error('derivGateway export not found in dist/server.cjs or gateway module.');
+  }
+  cachedGateway = fallbackGw;
+  return cachedGateway;
+}
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
+    const derivGateway = await resolveDerivGateway();
+
     if (derivGateway.getConnectionState() === 'DISCONNECTED') {
-      derivGateway.connect().catch(() => {});
+      await Promise.race([
+        derivGateway.connect().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 1800)),
+      ]);
     }
 
     const upgradeHeader = req.headers['upgrade'];
@@ -28,6 +78,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return;
     }
 
+    const rawSymbol = typeof req.query?.symbol === 'string' ? req.query.symbol.trim() : '';
+    const symbol = rawSymbol || 'R_100';
+    derivGateway.ensureSymbolSubscribed(symbol).catch(() => {});
+
     const acceptHeader = req.headers['accept'] || '';
     const isSSE =
       (typeof acceptHeader === 'string' && acceptHeader.includes('text/event-stream')) ||
@@ -44,12 +98,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       res.write(`data: ${JSON.stringify({ type: 'status', data: derivGateway.getStatus() })}\n\n`);
 
-      const symbol = (req.query?.symbol as string) || 'R_100';
+      const initialTick = derivGateway.getTick(symbol);
+      if (initialTick) {
+        res.write(`data: ${JSON.stringify({ type: 'tick', data: initialTick })}\n\n`);
+      }
+
       const unsubTick = derivGateway.subscribeTick(symbol, (tick) => {
         try {
           res.write(`data: ${JSON.stringify({ type: 'tick', data: tick })}\n\n`);
         } catch {
-          // ignore
+          // client closed
         }
       });
 
@@ -57,7 +115,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         try {
           res.write(`data: ${JSON.stringify({ type: 'status', data: status })}\n\n`);
         } catch {
-          // ignore
+          // client closed
         }
       });
 
@@ -65,7 +123,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         try {
           res.write(`: ping ${Date.now()}\n\n`);
         } catch {
-          // ignore
+          // client closed
         }
       }, 15_000);
 

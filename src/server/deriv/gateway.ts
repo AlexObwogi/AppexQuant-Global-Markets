@@ -44,6 +44,10 @@ class DerivMarketGateway {
 
   private activeSymbols: MarketSymbol[] = [...DEFAULT_FALLBACK_SYMBOLS];
   private subscribedSymbols = new Set<string>(['R_100', 'R_75', '1HZ100V', 'frxEURUSD', 'frxXAUUSD', 'cryBTCUSD']);
+  private activeUpstreamSubscriptions = new Set<string>();
+  private subscriptionIds = new Map<string, string>();
+  private inFlightSubscriptions = new Map<string, Promise<void>>();
+  private consecutivePublicFailures = 0;
   private latestTicks = new Map<string, LiveTick>();
   private candleCache = new Map<string, { candles: CandleBar[]; fetchedAt: number }>();
 
@@ -53,18 +57,35 @@ class DerivMarketGateway {
   constructor() {
     this.wss = new WebSocketServer({ noServer: true });
     this.wss.on('connection', (client) => {
-      client.send(JSON.stringify({ type: 'status', data: this.getStatus() }));
-      for (const tick of this.latestTicks.values()) {
-        client.send(JSON.stringify({ type: 'tick', data: tick }));
+      try {
+        client.send(JSON.stringify({ type: 'status', data: this.getStatus() }));
+        for (const tick of this.latestTicks.values()) {
+          client.send(JSON.stringify({ type: 'tick', data: tick }));
+        }
+      } catch {
+        // ignore closed socket during initial handshake
       }
       client.on('message', (raw) => {
         try {
           const msg = JSON.parse(String(raw)) as { action?: string; symbol?: string };
-          if (msg.action === 'subscribe' && msg.symbol) {
-            this.ensureSymbolSubscribed(msg.symbol).catch(() => {});
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.action === 'subscribe' && typeof msg.symbol === 'string' && msg.symbol.trim()) {
+            this.ensureSymbolSubscribed(msg.symbol.trim()).catch(() => {});
+          } else if (msg.action === 'unsubscribe' && typeof msg.symbol === 'string' && msg.symbol.trim()) {
+            const sym = msg.symbol.trim();
+            if ((this.tickListeners.get(sym)?.size ?? 0) === 0 && this.wss.clients.size <= 1) {
+              this.unsubscribeSymbol(sym).catch(() => {});
+            }
           }
         } catch {
           // ignore invalid client frame
+        }
+      });
+      client.on('error', () => {
+        try {
+          client.close();
+        } catch {
+          // ignore
         }
       });
     });
@@ -74,6 +95,12 @@ class DerivMarketGateway {
     const explicit = process.env.DERIV_PUBLIC_WS_URL?.trim();
     if (explicit) return explicit;
     const cfg = getDerivOAuthConfig();
+    if (cfg.clientId && this.consecutivePublicFailures % 2 === 0) {
+      return `wss://ws.derivws.com/websockets/v3?app_id=${encodeURIComponent(cfg.clientId)}`;
+    }
+    if (cfg.clientId && this.consecutivePublicFailures >= 2) {
+      return 'wss://api.derivws.com/trading/v1/options/ws/public';
+    }
     if (cfg.clientId) {
       return `wss://ws.derivws.com/websockets/v3?app_id=${encodeURIComponent(cfg.clientId)}`;
     }
@@ -153,6 +180,7 @@ class DerivMarketGateway {
           clearTimeout(connectTimeout);
           this.state = 'CONNECTED';
           this.reconnectAttempt = 0;
+          this.consecutivePublicFailures = 0;
           this.emitStatus();
           this.startHeartbeat();
           this.bootstrapFeed().catch(() => {});
@@ -166,8 +194,15 @@ class DerivMarketGateway {
         socket.on('close', () => {
           clearTimeout(connectTimeout);
           this.stopHeartbeat();
+          this.activeUpstreamSubscriptions.clear();
+          this.subscriptionIds.clear();
+          this.inFlightSubscriptions.clear();
           this.rejectAllPending(new Error('Deriv public WebSocket closed.'));
+          if (this.ws === socket) {
+            this.ws = null;
+          }
           if (this.state !== 'DISCONNECTED') {
+            this.consecutivePublicFailures += 1;
             this.state = 'RECONNECTING';
             this.emitStatus();
             this.scheduleReconnect();
@@ -177,9 +212,11 @@ class DerivMarketGateway {
 
         socket.on('error', () => {
           clearTimeout(connectTimeout);
+          this.consecutivePublicFailures += 1;
           done();
         });
       } catch {
+        this.consecutivePublicFailures += 1;
         this.state = 'DISCONNECTED';
         this.scheduleReconnect();
         done();
@@ -194,6 +231,10 @@ class DerivMarketGateway {
       this.reconnectTimer = null;
     }
     this.stopHeartbeat();
+    this.activeUpstreamSubscriptions.clear();
+    this.subscriptionIds.clear();
+    this.inFlightSubscriptions.clear();
+    this.rejectAllPending(new Error('Deriv gateway disconnected.'));
     if (this.ws) {
       try {
         this.ws.close();
@@ -288,8 +329,13 @@ class DerivMarketGateway {
     }
 
     if (msg.msg_type === 'tick' && msg.tick && typeof msg.tick === 'object') {
-      const t = msg.tick as { symbol?: string; quote?: number; bid?: number; ask?: number; epoch?: number };
+      const t = msg.tick as { symbol?: string; quote?: number; bid?: number; ask?: number; epoch?: number; id?: string };
       if (!t.symbol || typeof t.quote !== 'number') return;
+      const subObj = msg.subscription as { id?: string } | undefined;
+      if (subObj?.id || t.id) {
+        this.subscriptionIds.set(t.symbol, String(subObj?.id || t.id));
+        this.activeUpstreamSubscriptions.add(t.symbol);
+      }
       const prev = this.latestTicks.get(t.symbol);
       const prevQuote = prev?.quote ?? t.quote;
       const changePct = prevQuote > 0 ? ((t.quote - prevQuote) / prevQuote) * 100 : 0;
@@ -350,14 +396,48 @@ class DerivMarketGateway {
     }
 
     for (const symbol of this.subscribedSymbols) {
-      this.sendRpc({ ticks: symbol, subscribe: 1 }, 6000).catch(() => {});
+      this.ensureSymbolSubscribed(symbol).catch(() => {});
     }
   }
 
   public async ensureSymbolSubscribed(symbol: string): Promise<void> {
-    this.subscribedSymbols.add(symbol);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      await this.sendRpc({ ticks: symbol, subscribe: 1 }, 6000).catch(() => {});
+    const clean = symbol.trim();
+    if (!clean) return;
+    this.subscribedSymbols.add(clean);
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.activeUpstreamSubscriptions.has(clean)) return;
+
+    const existingFlight = this.inFlightSubscriptions.get(clean);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const flight = (async () => {
+      try {
+        const res = await this.sendRpc({ ticks: clean, subscribe: 1 }, 6000);
+        this.activeUpstreamSubscriptions.add(clean);
+        const subId = (res.subscription as { id?: string } | undefined)?.id;
+        if (subId) {
+          this.subscriptionIds.set(clean, String(subId));
+        }
+      } catch {
+        // Retry allowed on next subscription call if upstream failed
+      } finally {
+        this.inFlightSubscriptions.delete(clean);
+      }
+    })();
+
+    this.inFlightSubscriptions.set(clean, flight);
+    return flight;
+  }
+
+  public async unsubscribeSymbol(symbol: string): Promise<void> {
+    const clean = symbol.trim();
+    const subId = this.subscriptionIds.get(clean);
+    this.activeUpstreamSubscriptions.delete(clean);
+    this.subscriptionIds.delete(clean);
+    if (subId && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      await this.sendRpc({ forget: subId }, 4000).catch(() => {});
     }
   }
 
@@ -451,6 +531,44 @@ class DerivMarketGateway {
     return (resp.proposal as Record<string, unknown>) || {};
   }
 
+  public async mintAuthenticatedWsUrl(userId: string, accountLoginId: string): Promise<string> {
+    let conn = store.getDerivConnection(userId);
+    if (!conn || conn.status !== 'CONNECTED' || !conn.accessToken) {
+      throw new Error('Deriv account is not connected or authorization expired.');
+    }
+    if (conn.expiresAt && Date.now() > new Date(conn.expiresAt).getTime() - 15_000) {
+      const ok = await refreshDerivAccessToken(userId);
+      if (!ok) {
+        store.updateDerivStatus(userId, 'EXPIRED', 'Deriv access token expired; reauthorize to trade.');
+        pauseUserBotsForReauth(userId, 'Deriv authorization expired.');
+        throw new Error('Deriv authorization expired. Please reconnect your Deriv account.');
+      }
+      conn = store.getDerivConnection(userId)!;
+    }
+
+    try {
+      return await mintDerivOtpWebSocketUrl({
+        accessToken: conn.accessToken!,
+        accountLoginId,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('(401)') || msg.includes('(403)')) {
+        const refreshed = await refreshDerivAccessToken(userId);
+        if (refreshed) {
+          const freshConn = store.getDerivConnection(userId);
+          if (freshConn?.accessToken) {
+            return await mintDerivOtpWebSocketUrl({
+              accessToken: freshConn.accessToken,
+              accountLoginId,
+            });
+          }
+        }
+      }
+      throw err;
+    }
+  }
+
   public async executeContractOrder(params: {
     userId: string;
     accountLoginId: string;
@@ -467,24 +585,7 @@ class DerivMarketGateway {
     payout: number;
     entrySpot?: number;
   }> {
-    let conn = store.getDerivConnection(params.userId);
-    if (!conn || conn.status !== 'CONNECTED' || !conn.accessToken) {
-      throw new Error('Deriv account is not connected or authorization expired.');
-    }
-    if (conn.expiresAt && Date.now() > new Date(conn.expiresAt).getTime() - 15_000) {
-      const ok = await refreshDerivAccessToken(params.userId);
-      if (!ok) {
-        store.updateDerivStatus(params.userId, 'EXPIRED', 'Deriv access token expired; reauthorize to trade.');
-        pauseUserBotsForReauth(params.userId, 'Deriv authorization expired.');
-        throw new Error('Deriv authorization expired. Please reconnect your Deriv account.');
-      }
-      conn = store.getDerivConnection(params.userId)!;
-    }
-
-    const otpWsUrl = await mintDerivOtpWebSocketUrl({
-      accessToken: conn.accessToken!,
-      accountLoginId: params.accountLoginId,
-    });
+    const otpWsUrl = await this.mintAuthenticatedWsUrl(params.userId, params.accountLoginId);
 
     return new Promise((resolve, reject) => {
       const authSocket = new WebSocket(otpWsUrl);
@@ -565,22 +666,7 @@ class DerivMarketGateway {
     contractId: string;
     price?: number;
   }): Promise<{ soldFor: number; transactionId: string }> {
-    let conn = store.getDerivConnection(params.userId);
-    if (!conn || conn.status !== 'CONNECTED' || !conn.accessToken) {
-      throw new Error('Deriv account is not connected.');
-    }
-    if (conn.expiresAt && Date.now() > new Date(conn.expiresAt).getTime() - 15_000) {
-      const ok = await refreshDerivAccessToken(params.userId);
-      if (!ok) {
-        throw new Error('Deriv authorization expired. Please reconnect your Deriv account.');
-      }
-      conn = store.getDerivConnection(params.userId)!;
-    }
-
-    const otpWsUrl = await mintDerivOtpWebSocketUrl({
-      accessToken: conn.accessToken!,
-      accountLoginId: params.accountLoginId,
-    });
+    const otpWsUrl = await this.mintAuthenticatedWsUrl(params.userId, params.accountLoginId);
 
     return new Promise((resolve, reject) => {
       const authSocket = new WebSocket(otpWsUrl);

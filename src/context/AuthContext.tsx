@@ -19,7 +19,7 @@ interface AuthState {
 }
 
 interface AuthContextValue extends AuthState {
-  refreshMe: () => Promise<void>;
+  refreshMe: () => Promise<UserProfile | null>;
   login: (email: string, password: string, mfaCode?: string) => Promise<{ requiresMfa?: boolean }>;
   register: (payload: { email: string; password: string; fullName: string; country?: string }) => Promise<{ verificationToken?: string }>;
   logout: () => Promise<void>;
@@ -49,7 +49,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     loading: true,
   });
 
-  const refreshMe = useCallback(async () => {
+  const refreshMe = useCallback(async (): Promise<UserProfile | null> => {
     try {
       const data = await apiFetch<{
         authenticated?: boolean;
@@ -66,7 +66,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           deriv: EMPTY_DERIV,
           loading: false,
         });
-        return;
+        return null;
       }
       setState({
         user: data.user,
@@ -86,6 +86,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify(firstTouch),
         }).catch(() => {});
       }
+      return data.user;
     } catch {
       setState({
         user: null,
@@ -94,6 +95,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         deriv: EMPTY_DERIV,
         loading: false,
       });
+      return null;
     }
   }, [setMode]);
 

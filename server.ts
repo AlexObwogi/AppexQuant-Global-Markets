@@ -2149,10 +2149,13 @@ export async function createApp(): Promise<express.Express> {
     const ping = setInterval(() => {
       try {
         res.write(`: ping ${Date.now()}\n\n`);
+        if (typeof (res as unknown as { flushHeaders?: () => void }).flushHeaders === 'function') {
+          (res as unknown as { flushHeaders: () => void }).flushHeaders();
+        }
       } catch {
         // closed
       }
-    }, 15_000);
+    }, 10_000);
 
     req.on('close', () => {
       clearInterval(ping);

@@ -122,10 +122,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const ssePing = setInterval(() => {
         try {
           res.write(`: ping ${Date.now()}\n\n`);
+          if (typeof (res as unknown as { flushHeaders?: () => void }).flushHeaders === 'function') {
+            (res as unknown as { flushHeaders: () => void }).flushHeaders();
+          }
         } catch {
           // client closed
         }
-      }, 15_000);
+      }, 10_000);
 
       req.on('close', () => {
         clearInterval(ssePing);

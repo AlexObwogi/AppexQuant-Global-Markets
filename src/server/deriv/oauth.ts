@@ -20,7 +20,7 @@ export const REGISTERED_CALLBACK_PATHS = [
 
 export interface DerivOAuthConfig {
   clientId: string;
-  clientSecret?: string;
+  tokenEndpointAuthMethod: 'none';
   authUrl: string;
   tokenUrl: string;
   apiBaseUrl: string;
@@ -111,7 +111,6 @@ export function getDerivOAuthConfig(requestOrigin?: string, preferredCallbackPat
     process.env.VITE_DERIV_APP_ID ||
     ''
   ).trim();
-  const clientSecret = (process.env.DERIV_OAUTH_SECRET || process.env.DERIV_CLIENT_SECRET || '').trim() || undefined;
   const authUrl = (process.env.DERIV_AUTH_URL || 'https://auth.deriv.com/oauth2/auth').trim();
   const tokenUrl = (process.env.DERIV_TOKEN_URL || 'https://auth.deriv.com/oauth2/token').trim();
   const apiBaseUrl = (process.env.DERIV_API_BASE_URL || 'https://api.derivws.com/trading/v1/options').trim();
@@ -163,7 +162,7 @@ export function getDerivOAuthConfig(requestOrigin?: string, preferredCallbackPat
 
   return {
     clientId,
-    clientSecret,
+    tokenEndpointAuthMethod: 'none',
     authUrl,
     tokenUrl,
     apiBaseUrl,
@@ -361,7 +360,6 @@ export function classifyDerivAccountType(loginId: string, rawType?: string): 'de
 
 export async function fetchDerivAccountsFromApi(
   accessToken: string,
-  clientId: string,
   apiBaseUrl: string
 ): Promise<DerivAccountInfo[]> {
   let lastError: Error | null = null;
@@ -371,7 +369,6 @@ export async function fetchDerivAccountsFromApi(
         method: 'GET',
         headers: {
           Authorization: `Bearer ${accessToken}`,
-          'Deriv-App-ID': clientId,
           Accept: 'application/json',
         },
       });
@@ -439,7 +436,6 @@ export async function mintDerivOtpWebSocketUrl(params: {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${params.accessToken}`,
-      'Deriv-App-ID': cfg.clientId,
       Accept: 'application/json',
     },
   });
@@ -543,18 +539,15 @@ export async function exchangeDerivAuthorizationCode(params: {
     throw new Error('DERIV_CLIENT_ID is not configured on the server.');
   }
 
-  const formParams: Record<string, string> = {
+  // Public-client OAuth 2.0 PKCE token exchange (token_endpoint_auth_method=none):
+  // Never send client_secret, client_secret_post, or Authorization Basic headers.
+  const form = new URLSearchParams({
     grant_type: 'authorization_code',
     client_id: cfg.clientId,
     code: params.code,
     redirect_uri: tx.redirectUri,
     code_verifier: tx.codeVerifier,
-  };
-  if (cfg.clientSecret) {
-    formParams.client_secret = cfg.clientSecret;
-  }
-
-  const form = new URLSearchParams(formParams);
+  });
 
   const tokenResp = await fetch(cfg.tokenUrl, {
     method: 'POST',
@@ -571,7 +564,7 @@ export async function exchangeDerivAuthorizationCode(params: {
     try {
       const parsed = JSON.parse(rawDetail) as { error?: string; error_description?: string };
       if (parsed.error_description || parsed.error) {
-        safeMessage = `Deriv OAuth rejected authorization (${parsed.error || tokenResp.status}): ${parsed.error_description || 'Verify client_id, client_secret, and allowlisted redirect_uri.'}`;
+        safeMessage = `Deriv OAuth rejected authorization (${parsed.error || tokenResp.status}): ${parsed.error_description || 'Verify client_id, token_endpoint_auth_method=none, PKCE verifier, and allowlisted redirect_uri.'}`;
       }
     } catch {
       if (rawDetail) safeMessage = `Deriv OAuth token exchange failed (${tokenResp.status}): ${rawDetail.slice(0, 180)}`;
@@ -595,8 +588,8 @@ export async function exchangeDerivAuthorizationCode(params: {
 
   const tokenJson = (await tokenResp.json()) as {
     access_token?: string;
-    refresh_token?: string;
     expires_in?: number;
+    token_type?: string;
     scope?: string;
   };
 
@@ -617,7 +610,7 @@ export async function exchangeDerivAuthorizationCode(params: {
 
   let accounts: DerivAccountInfo[];
   try {
-    accounts = await fetchDerivAccountsFromApi(tokenJson.access_token, cfg.clientId, cfg.apiBaseUrl);
+    accounts = await fetchDerivAccountsFromApi(tokenJson.access_token, cfg.apiBaseUrl);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Account discovery failed.';
     store.addOAuthAttempt({
@@ -699,7 +692,11 @@ export async function exchangeDerivAuthorizationCode(params: {
     });
   }
 
-  const expiresAt = tokenJson.expires_in ? new Date(Date.now() + tokenJson.expires_in * 1000).toISOString() : null;
+  const expiresInSeconds =
+    typeof tokenJson.expires_in === 'number' && Number.isFinite(tokenJson.expires_in) && tokenJson.expires_in > 0
+      ? tokenJson.expires_in
+      : null;
+  const expiresAt = expiresInSeconds ? new Date(Date.now() + expiresInSeconds * 1000).toISOString() : null;
   const scopes = tokenJson.scope
     ? resolveDerivOAuthScopes(tokenJson.scope).scopes
     : cfg.scopeList;
@@ -709,7 +706,6 @@ export async function exchangeDerivAuthorizationCode(params: {
     primaryLoginId: mappedAccounts[0].loginId,
     activeLoginId: preferred.loginId,
     accessToken: tokenJson.access_token,
-    refreshToken: tokenJson.refresh_token,
     scopes,
     status: 'CONNECTED',
     expiresAt,
@@ -768,57 +764,18 @@ export async function exchangeDerivAuthorizationCode(params: {
   };
 }
 
-export async function refreshDerivAccessToken(userId: string): Promise<boolean> {
-  const conn = store.getDerivConnection(userId);
-  if (!conn || !conn.refreshToken) return false;
-  const cfg = getDerivOAuthConfig();
-  if (!cfg.clientId) return false;
-
-  const formParams: Record<string, string> = {
-    grant_type: 'refresh_token',
-    client_id: cfg.clientId,
-    refresh_token: conn.refreshToken,
-  };
-  if (cfg.clientSecret) {
-    formParams.client_secret = cfg.clientSecret;
-  }
-
-  try {
-    const resp = await fetch(cfg.tokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: new URLSearchParams(formParams).toString(),
-    });
-    if (!resp.ok) {
-      pauseUserBotsForReauth(userId, 'Deriv refresh token rejected; please reauthorize your Deriv account.');
-      store.updateDerivStatus(userId, 'REQUIRES_REAUTHORIZATION', 'Refresh token rejected by Deriv.');
-      return false;
-    }
-    const tokenJson = (await resp.json()) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-      scope?: string;
-    };
-    if (!tokenJson.access_token) return false;
-    const expiresAt = tokenJson.expires_in ? new Date(Date.now() + tokenJson.expires_in * 1000).toISOString() : conn.expiresAt;
-    store.setDerivConnection({
-      ...conn,
-      accessToken: tokenJson.access_token,
-      refreshToken: tokenJson.refresh_token || conn.refreshToken,
-      scopes: tokenJson.scope ? resolveDerivOAuthScopes(tokenJson.scope).scopes : conn.scopes,
-      status: 'CONNECTED',
-      expiresAt,
-      lastError: null,
-      lastSyncedAt: new Date().toISOString(),
-    });
-    return true;
-  } catch {
-    return false;
-  }
+export function handleDerivTokenExpired(
+  userId: string,
+  reason = 'Deriv OAuth token expired; initiate a fresh Authorization Code + PKCE login to continue.'
+): void {
+  store.updateDerivStatus(userId, 'REQUIRES_REAUTHORIZATION', reason);
+  pauseUserBotsForReauth(userId, 'Deriv authorization expired; reconnect to resume automation.');
+  store.addNotification(
+    userId,
+    'TOKEN_EXPIRY',
+    'Deriv Reauthorization Required',
+    'Your Deriv OAuth authorization expired. Reconnect via Deriv OAuth to continue live sync and trading. Your QUANTIS workspace stays signed in.'
+  );
 }
 
 export function pauseUserBotsForReauth(userId: string, reason: string): void {
@@ -898,7 +855,7 @@ export function getSafeDerivConnection(userId: string, requestOrigin?: string): 
 }
 
 export async function syncDerivConnectionAccounts(userId: string): Promise<SafeDerivConnection> {
-  let conn = store.getDerivConnection(userId);
+  const conn = store.getDerivConnection(userId);
   if (!conn || !conn.accessToken) {
     throw new Error('No Deriv connection found for this account.');
   }
@@ -907,15 +864,13 @@ export async function syncDerivConnectionAccounts(userId: string): Promise<SafeD
     throw new Error('DERIV_CLIENT_ID is not configured on the server.');
   }
 
-  if (conn.expiresAt && Date.now() > new Date(conn.expiresAt).getTime() - 30_000) {
-    const refreshed = await refreshDerivAccessToken(userId);
-    if (refreshed) {
-      conn = store.getDerivConnection(userId)!;
-    }
+  if (conn.expiresAt && Date.now() >= new Date(conn.expiresAt).getTime()) {
+    handleDerivTokenExpired(userId, 'Deriv OAuth token expired; initiate fresh PKCE authorization.');
+    throw new Error('Deriv OAuth token expired. Please reauthorize your Deriv account.');
   }
 
   try {
-    const freshAccounts = await fetchDerivAccountsFromApi(conn.accessToken!, cfg.clientId, cfg.apiBaseUrl);
+    const freshAccounts = await fetchDerivAccountsFromApi(conn.accessToken, cfg.apiBaseUrl);
     if (freshAccounts.length > 0) {
       const activeStillExists = freshAccounts.some((a) => a.loginId === conn.activeLoginId);
       const nextActive = activeStillExists ? conn.activeLoginId : freshAccounts[0].loginId;
@@ -926,14 +881,7 @@ export async function syncDerivConnectionAccounts(userId: string): Promise<SafeD
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '';
     if (msg.includes('401') || msg.includes('403')) {
-      store.updateDerivStatus(userId, 'REQUIRES_REAUTHORIZATION', 'Deriv token rejected or expired.');
-      pauseUserBotsForReauth(userId, 'Deriv token expired or revoked; reconnect to resume automation.');
-      store.addNotification(
-        userId,
-        'TOKEN_EXPIRY',
-        'Deriv Authorization Expired',
-        'Your Deriv authorization requires reconnection before further trading or sync. Your QUANTIS workspace remains signed in.'
-      );
+      handleDerivTokenExpired(userId, 'Deriv token rejected or expired; reauthorize to resume.');
     } else {
       store.updateDerivStatus(userId, conn.status, msg);
     }

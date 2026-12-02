@@ -8,8 +8,8 @@ import {
   getSafeDerivConnection,
   initiateDerivOAuth,
   isAllowedRedirectUri,
-  refreshDerivAccessToken,
   switchDerivActiveAccount,
+  syncDerivConnectionAccounts,
 } from '../src/server/deriv/oauth.ts';
 import { derivGateway } from '../src/server/deriv/gateway.ts';
 import { resolveDerivOAuthScopes } from '../src/server/deriv/scopes.ts';
@@ -87,7 +87,7 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     expect(isAllowedRedirectUri(`${devOrigin}/arbitrary/path`, devOrigin)).toBe(false);
   });
 
-  it('strictly separates connect vs signup flows, sends client_secret & PKCE verifier, prevents replay, and switches Real/Demo accounts', async () => {
+  it('strictly separates connect vs signup flows, enforces token_endpoint_auth_method=none & PKCE verifier, omits Deriv-App-ID on OAuth Bearer calls, prevents replay, and switches Real/Demo accounts', async () => {
     const reg = await reqJson('/api/auth/register', {
       method: 'POST',
       body: {
@@ -136,21 +136,25 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
 
     // Mock Deriv OAuth token + account discovery endpoints
     let capturedTokenBody = '';
+    let capturedTokenHeaders: Record<string, string> = {};
+    let capturedAccountsHeaders: Record<string, string> = {};
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      const headersObj = new Headers(init?.headers || {});
       if (url.includes('/oauth2/token')) {
         capturedTokenBody = String(init?.body || '');
+        capturedTokenHeaders = Object.fromEntries(headersObj.entries());
         return new Response(
           JSON.stringify({
             access_token: 'deriv_access_mock_token',
-            refresh_token: 'deriv_refresh_mock_token',
-            expires_in: 3600,
-            scope: 'trade',
+            expires_in: 2592000,
+            token_type: 'Bearer',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
       if (url.includes('/accounts')) {
+        capturedAccountsHeaders = Object.fromEntries(headersObj.entries());
         return new Response(
           JSON.stringify({
             data: [
@@ -171,12 +175,25 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     });
 
     const parsedBody = new URLSearchParams(capturedTokenBody);
-    expect(parsedBody.get('client_secret')).toBe('test_client_secret_value');
+    expect(parsedBody.get('client_secret')).toBeNull();
+    expect(capturedTokenHeaders['authorization']).toBeUndefined();
+    expect(capturedTokenHeaders['content-type']).toBe('application/x-www-form-urlencoded');
+    expect(parsedBody.get('client_id')).toBe('99999');
     expect(parsedBody.get('code')).toBe('auth_code_xyz');
     expect(parsedBody.get('grant_type')).toBe('authorization_code');
+    expect(parsedBody.get('redirect_uri')).toBe(signupInit.redirectUri);
     const verifier = parsedBody.get('code_verifier')!;
     const derivedChallenge = crypto.createHash('sha256').update(verifier).digest('base64url');
     expect(derivedChallenge).toBe(signupUrl.searchParams.get('code_challenge'));
+
+    // OAuth Bearer requests must NOT require PAT-only Deriv-App-ID header
+    expect(capturedAccountsHeaders['authorization']).toBe('Bearer deriv_access_mock_token');
+    expect(capturedAccountsHeaders['deriv-app-id']).toBeUndefined();
+
+    // Stores real expiry from expires_in (2592000s = 30d) without expecting refresh_token
+    expect(exchanged.connection.expiresAt).toBeTruthy();
+    const expiryMs = new Date(exchanged.connection.expiresAt!).getTime() - Date.now();
+    expect(expiryMs).toBeGreaterThan(2500000 * 1000);
 
     // Prefers real account when present and preserves both real & demo
     expect(exchanged.connection.connected).toBe(true);
@@ -219,7 +236,7 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     }
   });
 
-  it('pauses active bots and marks REQUIRES_REAUTHORIZATION when refresh token fails without logging out QUANTIS user', async () => {
+  it('pauses active bots and marks REQUIRES_REAUTHORIZATION when token expires without logging out QUANTIS user or calling refresh_token', async () => {
     const reg = await reqJson('/api/auth/register', {
       method: 'POST',
       body: { email: 'expiry@quantis.test', password: 'Password123', fullName: 'Expiry Trader' },
@@ -232,7 +249,6 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
       primaryLoginId: 'VRTC777',
       activeLoginId: 'VRTC777',
       accessToken: 'expired_token',
-      refreshToken: 'bad_refresh_token',
       scopes: ['trade'],
       status: 'CONNECTED',
       expiresAt: new Date(Date.now() - 60_000).toISOString(),
@@ -278,16 +294,7 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     const botId = String((botCreate.json.bot as { id: string }).id);
     await reqJson(`/api/bots/${botId}/transition`, { method: 'POST', token, body: { state: 'RUNNING' } });
 
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.includes('/oauth2/token')) {
-        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
-      }
-      return originalFetch(input, init);
-    }) as typeof fetch;
-
-    const refreshed = await refreshDerivAccessToken(userId);
-    expect(refreshed).toBe(false);
+    await expect(syncDerivConnectionAccounts(userId)).rejects.toThrow(/expired/i);
     expect(getSafeDerivConnection(userId).status).toBe('REQUIRES_REAUTHORIZATION');
     expect(store.getBot(userId, botId)?.state).toBe('REQUIRES_REAUTHORIZATION');
 
@@ -429,15 +436,15 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     // Simulate cold Vercel serverless lambda: wipe in-memory transaction so only HTTP-only cookie verifies callback!
     store.consumeOAuthTransaction(state);
 
+    let otpHeaders: Record<string, string> = {};
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes('/oauth2/token')) {
         return new Response(
           JSON.stringify({
             access_token: 'direct_deriv_access',
-            refresh_token: 'direct_deriv_refresh',
-            expires_in: 3600,
-            scope: 'trade',
+            expires_in: 2592000,
+            token_type: 'Bearer',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -454,8 +461,9 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
         );
       }
       if (url.includes('/otp')) {
+        otpHeaders = Object.fromEntries(new Headers(init?.headers || {}).entries());
         return new Response(
-          JSON.stringify({ data: { url: 'wss://ws.derivws.com/websockets/v3?otp=mock_otp_1' } }),
+          JSON.stringify({ data: { url: 'wss://api.derivws.com/trading/v1/options/ws/authenticated?otp=mock_otp_1' } }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -497,9 +505,14 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     expect(await loginCb.text()).toContain('OAUTH_AUTH_SUCCESS');
     expect(store.listUsers().length).toBe(userCountBefore);
 
-    // Mint authenticated OTP WebSocket URL cleanly
+    // Mint authenticated OTP WebSocket URL cleanly without Deriv-App-ID header
     const otpUrl = await derivGateway.mintAuthenticatedWsUrl(sessionData.user.id, 'CR88102');
     expect(otpUrl).toContain('otp=mock_otp_1');
+    expect(otpHeaders['authorization']).toBe('Bearer direct_deriv_access');
+    expect(otpHeaders['deriv-app-id']).toBeUndefined();
+
+    // Public gateway status points to documented options public endpoint
+    expect(derivGateway.getStatus().source).toBe('DERIV_PUBLIC_WS_OPTIONS');
 
     // Stream handler executes cleanly without ERR_MODULE_NOT_FOUND
     let streamStatus = 0;
@@ -521,6 +534,7 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     );
     expect(streamStatus).toBe(200);
     expect(streamPayload.gateway).toBe('QUANTIS-Deriv-Gateway');
+    expect(streamPayload.source).toBe('DERIV_PUBLIC_WS_OPTIONS');
   });
 
   it('deduplicates concurrent upstream symbol subscriptions and sends forget on unsubscribe', async () => {

@@ -25,7 +25,7 @@ interface AuthContextValue extends AuthState {
   logout: () => Promise<void>;
   switchDerivAccount: (loginId: string) => Promise<void>;
   syncDeriv: () => Promise<void>;
-  refreshDerivToken: () => Promise<boolean>;
+  reauthorizeDeriv: (destination?: string) => Promise<void>;
   disconnectDeriv: () => Promise<void>;
   startDerivOAuth: (destination?: string, action?: 'connect' | 'signup') => Promise<void>;
 }
@@ -172,14 +172,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => ({ ...prev, deriv: res.connection }));
   };
 
-  const refreshDerivToken = async (): Promise<boolean> => {
-    const res = await apiFetch<{ refreshed: boolean; connection: SafeDerivConnection }>('/api/deriv/refresh', {
-      method: 'POST',
-    });
-    setState((prev) => ({ ...prev, deriv: res.connection }));
-    return res.refreshed;
-  };
-
   const disconnectDeriv = async () => {
     const res = await apiFetch<{ connection: SafeDerivConnection }>('/api/deriv/connection', { method: 'DELETE' });
     setState((prev) => ({ ...prev, deriv: res.connection }));
@@ -248,6 +240,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
+  const reauthorizeDeriv = async (destination = '/app/connections') => {
+    await startDerivOAuth(destination, 'connect');
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -258,7 +254,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         logout,
         switchDerivAccount,
         syncDeriv,
-        refreshDerivToken,
+        reauthorizeDeriv,
         disconnectDeriv,
         startDerivOAuth,
       }}

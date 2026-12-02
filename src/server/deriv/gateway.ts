@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { CandleBar, LiveTick, MarketSymbol } from '../../shared/types.ts';
-import { getDerivOAuthConfig, mintDerivOtpWebSocketUrl, pauseUserBotsForReauth, refreshDerivAccessToken } from './oauth.ts';
+import { handleDerivTokenExpired, mintDerivOtpWebSocketUrl } from './oauth.ts';
 import { store } from '../store/persistence.ts';
 
 export type GatewayConnectionState = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'DISCONNECTED';
@@ -47,7 +47,7 @@ class DerivMarketGateway {
   private activeUpstreamSubscriptions = new Set<string>();
   private subscriptionIds = new Map<string, string>();
   private inFlightSubscriptions = new Map<string, Promise<void>>();
-  private consecutivePublicFailures = 0;
+  private lastSubscribeAttemptAt = new Map<string, number>();
   private latestTicks = new Map<string, LiveTick>();
   private candleCache = new Map<string, { candles: CandleBar[]; fetchedAt: number }>();
 
@@ -94,16 +94,6 @@ class DerivMarketGateway {
   private resolvePublicWsUrl(): string {
     const explicit = process.env.DERIV_PUBLIC_WS_URL?.trim();
     if (explicit) return explicit;
-    const cfg = getDerivOAuthConfig();
-    if (cfg.clientId && this.consecutivePublicFailures % 2 === 0) {
-      return `wss://ws.derivws.com/websockets/v3?app_id=${encodeURIComponent(cfg.clientId)}`;
-    }
-    if (cfg.clientId && this.consecutivePublicFailures >= 2) {
-      return 'wss://api.derivws.com/trading/v1/options/ws/public';
-    }
-    if (cfg.clientId) {
-      return `wss://ws.derivws.com/websockets/v3?app_id=${encodeURIComponent(cfg.clientId)}`;
-    }
     return 'wss://api.derivws.com/trading/v1/options/ws/public';
   }
 
@@ -126,7 +116,7 @@ class DerivMarketGateway {
       connectedClientsCount: this.wss.clients.size,
       latencyMs: this.lastLatencyMs,
       uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
-      source: this.resolvePublicWsUrl().includes('ws.derivws.com') ? 'DERIV_PUBLIC_WS_V3' : 'DERIV_PUBLIC_WS_OPTIONS',
+      source: 'DERIV_PUBLIC_WS_OPTIONS',
     };
   }
 
@@ -180,7 +170,6 @@ class DerivMarketGateway {
           clearTimeout(connectTimeout);
           this.state = 'CONNECTED';
           this.reconnectAttempt = 0;
-          this.consecutivePublicFailures = 0;
           this.emitStatus();
           this.startHeartbeat();
           this.bootstrapFeed().catch(() => {});
@@ -202,7 +191,6 @@ class DerivMarketGateway {
             this.ws = null;
           }
           if (this.state !== 'DISCONNECTED') {
-            this.consecutivePublicFailures += 1;
             this.state = 'RECONNECTING';
             this.emitStatus();
             this.scheduleReconnect();
@@ -212,11 +200,9 @@ class DerivMarketGateway {
 
         socket.on('error', () => {
           clearTimeout(connectTimeout);
-          this.consecutivePublicFailures += 1;
           done();
         });
       } catch {
-        this.consecutivePublicFailures += 1;
         this.state = 'DISCONNECTED';
         this.scheduleReconnect();
         done();
@@ -412,6 +398,12 @@ class DerivMarketGateway {
       return existingFlight;
     }
 
+    const lastAttempt = this.lastSubscribeAttemptAt.get(clean) || 0;
+    if (Date.now() - lastAttempt < 1200) {
+      return;
+    }
+    this.lastSubscribeAttemptAt.set(clean, Date.now());
+
     const flight = (async () => {
       try {
         const res = await this.sendRpc({ ticks: clean, subscribe: 1 }, 6000);
@@ -421,7 +413,7 @@ class DerivMarketGateway {
           this.subscriptionIds.set(clean, String(subId));
         }
       } catch {
-        // Retry allowed on next subscription call if upstream failed
+        // Retry allowed after cooldown if upstream failed
       } finally {
         this.inFlightSubscriptions.delete(clean);
       }
@@ -532,38 +524,25 @@ class DerivMarketGateway {
   }
 
   public async mintAuthenticatedWsUrl(userId: string, accountLoginId: string): Promise<string> {
-    let conn = store.getDerivConnection(userId);
+    const conn = store.getDerivConnection(userId);
     if (!conn || conn.status !== 'CONNECTED' || !conn.accessToken) {
       throw new Error('Deriv account is not connected or authorization expired.');
     }
-    if (conn.expiresAt && Date.now() > new Date(conn.expiresAt).getTime() - 15_000) {
-      const ok = await refreshDerivAccessToken(userId);
-      if (!ok) {
-        store.updateDerivStatus(userId, 'EXPIRED', 'Deriv access token expired; reauthorize to trade.');
-        pauseUserBotsForReauth(userId, 'Deriv authorization expired.');
-        throw new Error('Deriv authorization expired. Please reconnect your Deriv account.');
-      }
-      conn = store.getDerivConnection(userId)!;
+    if (conn.expiresAt && Date.now() >= new Date(conn.expiresAt).getTime()) {
+      handleDerivTokenExpired(userId, 'Deriv access token expired; reauthorize via Deriv OAuth to trade.');
+      throw new Error('Deriv authorization expired. Please reconnect your Deriv account.');
     }
 
     try {
+      // Single-use OTP URL (valid for 120s); never send legacy authorize message over this socket.
       return await mintDerivOtpWebSocketUrl({
-        accessToken: conn.accessToken!,
+        accessToken: conn.accessToken,
         accountLoginId,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
       if (msg.includes('(401)') || msg.includes('(403)')) {
-        const refreshed = await refreshDerivAccessToken(userId);
-        if (refreshed) {
-          const freshConn = store.getDerivConnection(userId);
-          if (freshConn?.accessToken) {
-            return await mintDerivOtpWebSocketUrl({
-              accessToken: freshConn.accessToken,
-              accountLoginId,
-            });
-          }
-        }
+        handleDerivTokenExpired(userId, 'Deriv OAuth token was rejected; please reauthorize.');
       }
       throw err;
     }

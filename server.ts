@@ -26,7 +26,6 @@ import {
   getSafeDerivConnection,
   initiateDerivOAuth,
   isDerivOAuthConfigured,
-  refreshDerivAccessToken,
   renderOAuthPopupHtml,
   switchDerivActiveAccount,
   syncDerivConnectionAccounts,
@@ -870,6 +869,7 @@ export async function createApp(): Promise<express.Express> {
         registeredCallbacks: cfg.registeredCallbacks,
         scopes: cfg.scopes,
         droppedLegacyScopes: cfg.droppedLegacyScopes,
+        tokenEndpointAuthMethod: cfg.tokenEndpointAuthMethod,
         affiliateConfigured: Boolean(cfg.affiliateToken),
       },
     });
@@ -882,14 +882,6 @@ export async function createApp(): Promise<express.Express> {
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to sync Deriv accounts.' });
     }
-  });
-
-  app.post('/api/deriv/refresh', requireAuth, async (req: AuthedRequest, res) => {
-    const refreshed = await refreshDerivAccessToken(req.auth!.userId);
-    res.json({
-      refreshed,
-      connection: getSafeDerivConnection(req.auth!.userId, getRequestOrigin(req)),
-    });
   });
 
   app.post('/api/deriv/switch-account', requireAuth, (req: AuthedRequest, res) => {

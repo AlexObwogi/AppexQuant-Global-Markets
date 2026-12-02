@@ -14,13 +14,14 @@ import {
 } from '../../components/ui/Primitives.tsx';
 
 export function ConnectionsPage() {
-  const { deriv, startDerivOAuth, switchDerivAccount, syncDeriv, refreshDerivToken, disconnectDeriv } = useAuth();
+  const { deriv, startDerivOAuth, switchDerivAccount, syncDeriv, reauthorizeDeriv, disconnectDeriv } = useAuth();
   const [oauthConfigured, setOauthConfigured] = useState(true);
   const [oauthMeta, setOauthMeta] = useState<{
     activeRedirectUri?: string;
     registeredCallbacks?: string[];
     scopes?: string;
     droppedLegacyScopes?: string[];
+    tokenEndpointAuthMethod?: string;
     affiliateConfigured?: boolean;
   }>({});
   const [showCallbacks, setShowCallbacks] = useState(false);
@@ -36,6 +37,7 @@ export function ConnectionsPage() {
         registeredCallbacks?: string[];
         scopes?: string;
         droppedLegacyScopes?: string[];
+        tokenEndpointAuthMethod?: string;
         affiliateConfigured?: boolean;
       };
     }>('/api/deriv/connection')
@@ -59,11 +61,18 @@ export function ConnectionsPage() {
     }
   };
 
-  const handleRefresh = async () => {
+  const handleReauthorize = async () => {
     setError('');
     setNotice('');
-    const ok = await refreshDerivToken();
-    setNotice(ok ? 'Deriv OAuth token refreshed cleanly.' : 'Refresh token unavailable; reconnect if token expired.');
+    setBusy(true);
+    try {
+      await reauthorizeDeriv('/app/connections');
+      setNotice('Deriv OAuth PKCE authorization renewed cleanly.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to reauthorize Deriv.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -81,8 +90,8 @@ export function ConnectionsPage() {
               <SecondaryButton type="button" onClick={() => syncDeriv().catch((e) => setError(e.message))}>
                 <RefreshCw className="w-4 h-4" /> Sync Accounts
               </SecondaryButton>
-              <SecondaryButton type="button" onClick={handleRefresh}>
-                Refresh Token
+              <SecondaryButton type="button" onClick={handleReauthorize} disabled={busy}>
+                Reauthorize
               </SecondaryButton>
               <DangerButton type="button" onClick={() => disconnectDeriv()}>
                 <Unplug className="w-4 h-4" /> Disconnect
@@ -170,6 +179,11 @@ export function ConnectionsPage() {
           {oauthMeta.scopes && (
             <div className="text-[#6B7280]">
               OAuth 2.0 Scopes: <span className="font-mono text-[#111827] dark:text-[#F5F7FA]">{oauthMeta.scopes}</span>
+              {oauthMeta.tokenEndpointAuthMethod && (
+                <span className="ml-3">
+                  Client Auth: <span className="font-mono text-[#111827] dark:text-[#F5F7FA]">{oauthMeta.tokenEndpointAuthMethod} (PKCE)</span>
+                </span>
+              )}
               {oauthMeta.droppedLegacyScopes && oauthMeta.droppedLegacyScopes.length > 0 && (
                 <span className="ml-2 text-[#D97706] dark:text-[#F59E0B]">
                   (Filtered unsupported env scopes: {oauthMeta.droppedLegacyScopes.join(', ')})

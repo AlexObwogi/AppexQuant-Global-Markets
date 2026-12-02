@@ -40,7 +40,6 @@ export interface StoredDerivConnection {
   primaryLoginId: string;
   activeLoginId: string;
   encryptedAccessToken: string;
-  encryptedRefreshToken?: string;
   scopes: string[];
   status: DerivConnectionStatus;
   expiresAt?: string | null;
@@ -399,16 +398,14 @@ class PersistenceStore {
   }
 
   // --- Deriv Connections ---
-  public setDerivConnection(conn: Omit<StoredDerivConnection, 'encryptedAccessToken' | 'encryptedRefreshToken'> & {
+  public setDerivConnection(conn: Omit<StoredDerivConnection, 'encryptedAccessToken'> & {
     accessToken: string;
-    refreshToken?: string;
   }): StoredDerivConnection {
     const stored: StoredDerivConnection = {
       userId: conn.userId,
       primaryLoginId: conn.primaryLoginId,
       activeLoginId: conn.activeLoginId,
       encryptedAccessToken: encryptSensitive(conn.accessToken),
-      encryptedRefreshToken: conn.refreshToken ? encryptSensitive(conn.refreshToken) : undefined,
       scopes: conn.scopes,
       status: conn.status,
       expiresAt: conn.expiresAt ?? null,
@@ -423,24 +420,16 @@ class PersistenceStore {
     return stored;
   }
 
-  public getDerivConnection(userId: string): (StoredDerivConnection & { accessToken?: string; refreshToken?: string }) | null {
+  public getDerivConnection(userId: string): (StoredDerivConnection & { accessToken?: string }) | null {
     const stored = this.data.derivConnections[userId];
     if (!stored) return null;
     let accessToken: string | undefined;
-    let refreshToken: string | undefined;
     try {
       accessToken = decryptSensitive(stored.encryptedAccessToken);
     } catch {
       accessToken = undefined;
     }
-    if (stored.encryptedRefreshToken) {
-      try {
-        refreshToken = decryptSensitive(stored.encryptedRefreshToken);
-      } catch {
-        refreshToken = undefined;
-      }
-    }
-    return { ...stored, accessToken, refreshToken };
+    return { ...stored, accessToken };
   }
 
   public updateDerivAccounts(userId: string, accounts: DerivAccountInfo[], activeLoginId?: string): StoredDerivConnection | null {

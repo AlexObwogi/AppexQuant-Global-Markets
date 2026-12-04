@@ -108,10 +108,21 @@ export function getPostgresPool(): pkg.Pool | null {
   if (pgPool) return pgPool;
   const conn = process.env.DATABASE_URL?.trim();
   if (!conn) return null;
+  const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
   const isRemote = !conn.includes('localhost') && !conn.includes('127.0.0.1');
+
+  let sslConfig: boolean | { rejectUnauthorized: boolean; ca?: string } | undefined = undefined;
+  if (isRemote || conn.includes('supabase') || conn.includes('neon') || isProduction) {
+    const caCert = process.env.PG_CA_CERT || process.env.POSTGRES_CA_CERT;
+    sslConfig = {
+      rejectUnauthorized: isProduction ? true : (process.env.PG_REJECT_UNAUTHORIZED === 'false' ? false : true),
+      ...(caCert ? { ca: caCert } : {}),
+    };
+  }
+
   pgPool = new Pool({
     connectionString: conn,
-    ssl: isRemote || conn.includes('supabase') ? { rejectUnauthorized: false } : undefined,
+    ssl: sslConfig,
     max: 10,
     connectionTimeoutMillis: 3000,
   });

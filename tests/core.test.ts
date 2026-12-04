@@ -5,6 +5,8 @@ import {
   encryptSensitive,
   generateId,
   generateTotpSecret,
+  getHmacKey,
+  getSessionSigningKey,
   hashPassword,
   signSessionToken,
   verifyPassword,
@@ -43,6 +45,17 @@ function generateSyntheticPriceSeries(len = 120): CandleBar[] {
 describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
   beforeEach(() => {
     store.resetForTests();
+  });
+
+  it('verifies HKDF cryptographic key separation and independent domain keys', () => {
+    const encKey = encryptSensitive('test-secret');
+    expect(decryptSensitive(encKey)).toBe('test-secret');
+
+    const signKey = getSessionSigningKey();
+    const hmacKey = getHmacKey();
+    expect(signKey.equals(hmacKey)).toBe(false);
+    expect(signKey.length).toBe(32);
+    expect(hmacKey.length).toBe(32);
   });
 
   it('encrypts & decrypts sensitive tokens cleanly and verifies scrypt passwords & TOTP', () => {

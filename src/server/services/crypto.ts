@@ -20,8 +20,31 @@ function getSecretKey(envVar: string): string {
   return ephemeralSigningSecret;
 }
 
+export function deriveKey(context: string, length = 32): Buffer {
+  const masterSecret = getSecretKey('SESSION_SECRET');
+  const salt = Buffer.from('quantis-hkdf-salt-v1');
+  const info = Buffer.from(context);
+  try {
+    return Buffer.from(crypto.hkdfSync('sha256', masterSecret, salt, info, length));
+  } catch {
+    return crypto.createHash('sha256').update(`${masterSecret}:${context}`).digest();
+  }
+}
+
 export function getEncryptionKey(): Buffer {
+  return deriveKey('quantis:token-encryption:v1', 32);
+}
+
+export function getLegacyEncryptionKey(): Buffer {
   return crypto.createHash('sha256').update(getSecretKey('SESSION_SECRET')).digest();
+}
+
+export function getSessionSigningKey(): Buffer {
+  return deriveKey('quantis:session-signing:v1', 32);
+}
+
+export function getHmacKey(): Buffer {
+  return deriveKey('quantis:token-hmac:v1', 32);
 }
 
 export function encryptSensitive(plaintext: string): string {
@@ -42,9 +65,21 @@ export function decryptSensitive(ciphertext: string): string {
   const iv = Buffer.from(parts[1], 'hex');
   const tag = Buffer.from(parts[2], 'hex');
   const data = Buffer.from(parts[3], 'hex');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch (err) {
+    // Fallback to legacy key for backward compatibility with existing records
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', getLegacyEncryptionKey(), iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    } catch {
+      throw err;
+    }
+  }
 }
 
 export function hashPassword(password: string): string {
@@ -78,7 +113,7 @@ export function signSessionToken(claims: SessionClaims): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const body = Buffer.from(JSON.stringify(claims)).toString('base64url');
   const sig = crypto
-    .createHmac('sha256', getSecretKey('SESSION_SECRET'))
+    .createHmac('sha256', getSessionSigningKey())
     .update(`${header}.${body}`)
     .digest('base64url');
   return `${header}.${body}.${sig}`;
@@ -90,7 +125,7 @@ export function verifySessionToken(token: string): SessionClaims | null {
     if (parts.length !== 3) return null;
     const [header, body, sig] = parts;
     const expectedSig = crypto
-      .createHmac('sha256', getSecretKey('SESSION_SECRET'))
+      .createHmac('sha256', getSessionSigningKey())
       .update(`${header}.${body}`)
       .digest('base64url');
     const a = Buffer.from(sig);
@@ -106,7 +141,7 @@ export function verifySessionToken(token: string): SessionClaims | null {
 
 export function signGenericToken(payload: Record<string, unknown>, ttlMs: number): string {
   const data = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + ttlMs })).toString('base64url');
-  const sig = crypto.createHmac('sha256', getSecretKey('SESSION_SECRET')).update(data).digest('base64url');
+  const sig = crypto.createHmac('sha256', getHmacKey()).update(data).digest('base64url');
   return `${data}.${sig}`;
 }
 
@@ -115,7 +150,7 @@ export function verifyGenericToken<T = Record<string, unknown>>(token: string): 
     const parts = token.split('.');
     if (parts.length !== 2) return null;
     const [data, sig] = parts;
-    const expected = crypto.createHmac('sha256', getSecretKey('SESSION_SECRET')).update(data).digest('base64url');
+    const expected = crypto.createHmac('sha256', getHmacKey()).update(data).digest('base64url');
     const a = Buffer.from(sig);
     const b = Buffer.from(expected);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;

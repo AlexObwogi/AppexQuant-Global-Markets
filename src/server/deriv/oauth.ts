@@ -764,8 +764,13 @@ export async function exchangeDerivAuthorizationCode(params: {
     };
   }
 
-  const preferred = accounts.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') || accounts[0];
-  const mappedAccounts = accounts.map((a) => ({ ...a, isActive: a.loginId === preferred.loginId }));
+  const sortedAccounts = [...accounts].sort((a, b) => {
+    if (a.accountType === 'real' && b.accountType !== 'real') return -1;
+    if (b.accountType === 'real' && a.accountType !== 'real') return 1;
+    return 0;
+  });
+  const preferred = sortedAccounts.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') || sortedAccounts[0];
+  const mappedAccounts = sortedAccounts.map((a) => ({ ...a, isActive: a.loginId === preferred.loginId }));
 
   // Match authenticated QUANTIS user, OR match existing user via stable Deriv loginId, OR create new profile cleanly
   let targetUserId = tx.userId || params.fallbackUserId;

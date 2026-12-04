@@ -1014,9 +1014,20 @@ export async function syncDerivConnectionAccounts(userId: string): Promise<SafeD
   try {
     const freshAccounts = await fetchDerivAccountsFromApi(conn.accessToken, cfg.apiBaseUrl);
     if (freshAccounts.length > 0) {
-      const activeStillExists = freshAccounts.some((a) => a.loginId === conn.activeLoginId);
-      const nextActive = activeStillExists ? conn.activeLoginId : freshAccounts[0].loginId;
-      const mapped = freshAccounts.map((a) => ({ ...a, isActive: a.loginId === nextActive }));
+      const sortedFresh = [...freshAccounts].sort((a, b) => {
+        if (a.accountType === 'real' && b.accountType !== 'real') return -1;
+        if (b.accountType === 'real' && a.accountType !== 'real') return 1;
+        return 0;
+      });
+      const preferredReal = sortedFresh.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') || sortedFresh[0];
+      const currentActiveObj = conn.accounts.find((a) => a.loginId === conn.activeLoginId);
+      const userExplicitDemo = currentActiveObj?.accountType === 'demo';
+
+      const nextActive = userExplicitDemo && sortedFresh.some((a) => a.loginId === conn.activeLoginId)
+        ? conn.activeLoginId
+        : preferredReal.loginId;
+
+      const mapped = sortedFresh.map((a) => ({ ...a, isActive: a.loginId === nextActive }));
       store.updateDerivAccounts(userId, mapped, nextActive);
       store.updateDerivStatus(userId, 'CONNECTED', null);
     }

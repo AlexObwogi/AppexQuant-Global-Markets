@@ -801,6 +801,43 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     expect(cashierUrls.withdrawal).toContain('https://app.deriv.com/cashier/withdrawal?account=CR99881');
     expect(cashierUrls.transfer).toContain('https://app.deriv.com/cashier/account-transfer?account=CR99881');
   });
+
+  it('prioritizes REAL account as default upon connection even when DEMO is listed first by API', async () => {
+    const reg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'default.real@quantis.test', password: 'Password123', fullName: 'Real Default' },
+    });
+    const userId = String((reg.json.user as { id: string }).id);
+    const init = initiateDerivOAuth({ origin: 'https://ais-pre-example.run.app', userId, action: 'connect' });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'tok_real_default', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes('/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { account_id: 'VRTC_DEMO_FIRST', account_type: 'demo', currency: 'USD', balance: 5000, status: 'ACTIVE' },
+              { account_id: 'CR_REAL_SECOND', account_type: 'real', currency: 'USD', balance: 1200, status: 'ACTIVE' },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return originalFetch(input);
+    }) as typeof fetch;
+
+    const exchanged = await exchangeDerivAuthorizationCode({
+      code: 'code_real_default',
+      state: init.state!,
+      origin: 'https://ais-pre-example.run.app',
+    });
+
+    expect(exchanged.connection.activeLoginId).toBe('CR_REAL_SECOND');
+    expect(exchanged.connection.accountType).toBe('real');
+  });
 });
 
 

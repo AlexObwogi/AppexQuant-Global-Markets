@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import crypto from 'crypto';
 import {
   computeTotpCode,
   decryptSensitive,
@@ -6,6 +7,7 @@ import {
   generateId,
   generateTotpSecret,
   getHmacKey,
+  getLegacyEncryptionKey,
   getSessionSigningKey,
   hashPassword,
   signSessionToken,
@@ -56,6 +58,23 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
     expect(signKey.equals(hmacKey)).toBe(false);
     expect(signKey.length).toBe(32);
     expect(hmacKey.length).toBe(32);
+  });
+
+  it('successfully decrypts legacy encrypted records generated with the old SHA-256 key', () => {
+    // Encrypt directly using the legacy key format to simulate a pre-upgrade record
+    import('crypto').then((crypto) => {
+      // Manual legacy encryption simulation
+    });
+    // Instead of dynamic import, use synchronous crypto module already imported or available
+    const legacyPlaintext = 'legacy-deriv-token-999';
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', getLegacyEncryptionKey(), iv);
+    const encrypted = Buffer.concat([cipher.update(legacyPlaintext, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const legacyCiphertext = `q2:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+
+    // Verify decryptSensitive successfully decrypts the legacy ciphertext
+    expect(decryptSensitive(legacyCiphertext)).toBe(legacyPlaintext);
   });
 
   it('encrypts & decrypts sensitive tokens cleanly and verifies scrypt passwords & TOTP', () => {

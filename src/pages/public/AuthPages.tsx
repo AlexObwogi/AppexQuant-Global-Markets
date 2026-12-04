@@ -13,6 +13,7 @@ export function LoginPage() {
   const [params] = useSearchParams();
   const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
 
+  const [showWorkspaceLogin, setShowWorkspaceLogin] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
@@ -44,13 +45,22 @@ export function LoginPage() {
     }
   };
 
+  const handleDerivOAuth = (action: 'connect' | 'signup') => {
+    setError('');
+    setBusy(true);
+    startDerivOAuth(nextPath, action).catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : 'Unable to start Deriv OAuth.');
+      setBusy(false);
+    });
+  };
+
   return (
     <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
       <Surface className="w-full max-w-md p-6 sm:p-8">
         <BrandMark />
         <h1 className="mt-5 text-2xl font-bold">Sign in to QUANTIS</h1>
         <p className="mt-1 text-sm text-[#6B7280] dark:text-[#9CA3AF]">
-          Access your trading workspace, automated bots, and risk controls.
+          Authenticate directly with your Deriv account via OAuth 2.0 PKCE to access live trading, balances, and bots.
         </p>
 
         {error && (
@@ -59,73 +69,89 @@ export function LoginPage() {
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          <div>
-            <label className="block text-xs font-medium mb-1.5">Email Address</label>
-            <FieldInput
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="trader@example.com"
-              required
-              autoComplete="email"
-            />
-          </div>
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="text-xs font-medium">Password</label>
-              <Link to="/forgot-password" className="text-xs text-[#00B894] hover:underline">
-                Forgot password?
-              </Link>
-            </div>
-            <FieldInput
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              autoComplete="current-password"
-            />
-          </div>
-
-          {needsMfa && (
-            <div>
-              <label className="block text-xs font-medium mb-1.5">Authenticator 6-Digit Code</label>
-              <FieldInput
-                type="text"
-                value={mfaCode}
-                onChange={(e) => setMfaCode(e.target.value)}
-                placeholder="123456"
-                required
-              />
-            </div>
-          )}
-
-          <PrimaryButton type="submit" disabled={busy} className="w-full py-2.5">
-            {busy ? 'Authenticating...' : needsMfa ? 'Verify & Sign In' : 'Sign In'}
+        <div className="mt-6 space-y-2.5">
+          <PrimaryButton
+            type="button"
+            disabled={busy}
+            onClick={() => handleDerivOAuth('connect')}
+            className="w-full py-2.5"
+          >
+            {busy ? 'Redirecting to Deriv...' : 'Continue with Deriv OAuth'}
           </PrimaryButton>
-        </form>
-
-        <div className="mt-4">
-          <div className="relative flex py-2 items-center">
-            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
-            <span className="shrink mx-3 text-[11px] uppercase tracking-wider text-[#6B7280]">Or</span>
-            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
-          </div>
           <button
             type="button"
             disabled={busy}
-            onClick={() => {
-              setError('');
-              setBusy(true);
-              startDerivOAuth(nextPath, 'connect').catch((err: unknown) => {
-                setError(err instanceof Error ? err.message : 'Unable to start Deriv OAuth.');
-                setBusy(false);
-              });
-            }}
-            className="w-full mt-1 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
+            onClick={() => handleDerivOAuth('signup')}
+            className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
           >
-            Continue with Deriv OAuth
+            Create a New Deriv Account
           </button>
+        </div>
+
+        <div className="mt-5">
+          <div className="relative flex py-2 items-center">
+            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
+            <button
+              type="button"
+              onClick={() => setShowWorkspaceLogin((v) => !v)}
+              className="shrink mx-3 text-[11px] uppercase tracking-wider text-[#6B7280] hover:text-[#00B894] cursor-pointer"
+            >
+              {showWorkspaceLogin ? 'Hide workspace email sign-in' : 'Workspace / Admin email sign-in'}
+            </button>
+            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
+          </div>
+
+          {showWorkspaceLogin && (
+            <form onSubmit={handleSubmit} className="mt-3 space-y-4">
+              <div>
+                <label className="block text-xs font-medium mb-1.5">Email Address</label>
+                <FieldInput
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="trader@example.com"
+                  required
+                  autoComplete="email"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-medium">Password</label>
+                  <Link to="/forgot-password" className="text-xs text-[#00B894] hover:underline">
+                    Forgot password?
+                  </Link>
+                </div>
+                <FieldInput
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  autoComplete="current-password"
+                />
+              </div>
+
+              {needsMfa && (
+                <div>
+                  <label className="block text-xs font-medium mb-1.5">Authenticator 6-Digit Code</label>
+                  <FieldInput
+                    type="text"
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    placeholder="123456"
+                    required
+                  />
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {busy ? 'Authenticating...' : needsMfa ? 'Verify & Sign In' : 'Sign In with Email'}
+              </button>
+            </form>
+          )}
         </div>
 
         <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
@@ -148,6 +174,7 @@ export function RegisterPage() {
   const [params] = useSearchParams();
   const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
 
+  const [showEmailSignup, setShowEmailSignup] = useState(false);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [country, setCountry] = useState('KE');
@@ -174,13 +201,22 @@ export function RegisterPage() {
     }
   };
 
+  const handleDerivOAuth = (action: 'connect' | 'signup') => {
+    setError('');
+    setBusy(true);
+    startDerivOAuth(nextPath, action).catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : 'Unable to start Deriv registration.');
+      setBusy(false);
+    });
+  };
+
   return (
     <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
       <Surface className="w-full max-w-md p-6 sm:p-8">
         <BrandMark />
-        <h1 className="mt-5 text-2xl font-bold">Create your QUANTIS account</h1>
+        <h1 className="mt-5 text-2xl font-bold">Get started on QUANTIS</h1>
         <p className="mt-1 text-sm text-[#6B7280] dark:text-[#9CA3AF]">
-          Start immediately in your quantitative workspace and link Deriv when ready.
+          Create a new Deriv trading account or connect an existing Deriv account to enter your QUANTIS workspace.
         </p>
 
         {error && (
@@ -189,80 +225,96 @@ export function RegisterPage() {
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          <div>
-            <label className="block text-xs font-medium mb-1.5">Full Name</label>
-            <FieldInput
-              type="text"
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              placeholder="Alex Mercer"
-              required
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium mb-1.5">Email Address</label>
-            <FieldInput
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="trader@example.com"
-              required
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium mb-1.5">Country</label>
-            <select
-              value={country}
-              onChange={(e) => setCountry(e.target.value)}
-              className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-white dark:bg-[#0B0E11] px-3 py-2 text-sm"
-            >
-              <option value="KE">Kenya (KE)</option>
-              <option value="ZA">South Africa (ZA)</option>
-              <option value="NG">Nigeria (NG)</option>
-              <option value="GB">United Kingdom (GB)</option>
-              <option value="EU">European Union (EU)</option>
-              <option value="AE">United Arab Emirates (AE)</option>
-              <option value="GLOBAL">Other / Global</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium mb-1.5">Password (8+ chars, letters & numbers)</label>
-            <FieldInput
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              minLength={8}
-            />
-          </div>
-
-          <PrimaryButton type="submit" disabled={busy} className="w-full py-2.5">
-            {busy ? 'Creating Account...' : 'Create Account'}
+        <div className="mt-6 space-y-2.5">
+          <PrimaryButton
+            type="button"
+            disabled={busy}
+            onClick={() => handleDerivOAuth('signup')}
+            className="w-full py-2.5"
+          >
+            {busy ? 'Opening Deriv...' : 'Create Deriv Account'}
           </PrimaryButton>
-        </form>
-
-        <div className="mt-4">
-          <div className="relative flex py-2 items-center">
-            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
-            <span className="shrink mx-3 text-[11px] uppercase tracking-wider text-[#6B7280]">Or</span>
-            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
-          </div>
           <button
             type="button"
             disabled={busy}
-            onClick={() => {
-              setError('');
-              setBusy(true);
-              startDerivOAuth(nextPath, 'signup').catch((err: unknown) => {
-                setError(err instanceof Error ? err.message : 'Unable to start Deriv registration.');
-                setBusy(false);
-              });
-            }}
-            className="w-full mt-1 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
+            onClick={() => handleDerivOAuth('connect')}
+            className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
           >
-            Sign up with Deriv
+            Connect Existing Deriv Account
           </button>
+        </div>
+
+        <div className="mt-5">
+          <div className="relative flex py-2 items-center">
+            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
+            <button
+              type="button"
+              onClick={() => setShowEmailSignup((v) => !v)}
+              className="shrink mx-3 text-[11px] uppercase tracking-wider text-[#6B7280] hover:text-[#00B894] cursor-pointer"
+            >
+              {showEmailSignup ? 'Hide workspace email signup' : 'Workspace email signup'}
+            </button>
+            <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#222834]" />
+          </div>
+
+          {showEmailSignup && (
+            <form onSubmit={handleSubmit} className="mt-3 space-y-4">
+              <div>
+                <label className="block text-xs font-medium mb-1.5">Full Name</label>
+                <FieldInput
+                  type="text"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Alex Mercer"
+                  required
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1.5">Email Address</label>
+                <FieldInput
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="trader@example.com"
+                  required
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1.5">Country</label>
+                <select
+                  value={country}
+                  onChange={(e) => setCountry(e.target.value)}
+                  className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-white dark:bg-[#0B0E11] px-3 py-2 text-sm"
+                >
+                  <option value="KE">Kenya (KE)</option>
+                  <option value="ZA">South Africa (ZA)</option>
+                  <option value="NG">Nigeria (NG)</option>
+                  <option value="GB">United Kingdom (GB)</option>
+                  <option value="EU">European Union (EU)</option>
+                  <option value="AE">United Arab Emirates (AE)</option>
+                  <option value="GLOBAL">Other / Global</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1.5">Password (8+ chars, letters & numbers)</label>
+                <FieldInput
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  minLength={8}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {busy ? 'Creating Account...' : 'Create Workspace Account'}
+              </button>
+            </form>
+          )}
         </div>
 
         <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">

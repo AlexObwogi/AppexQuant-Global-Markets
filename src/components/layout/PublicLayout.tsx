@@ -43,9 +43,7 @@ export function PublicLayout() {
           </nav>
 
           <div className="flex items-center gap-2 sm:gap-3">
-            <div className="hidden sm:block">
-              <ThemeSelector />
-            </div>
+            <ThemeSelector />
             {user ? (
               <Link
                 to="/app"

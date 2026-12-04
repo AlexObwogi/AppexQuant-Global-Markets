@@ -1,9 +1,14 @@
 /**
- * QUANTIS — Deriv WebSocket & SSE Stream Handler
+ * QUANTIS — Deriv Stream & Discovery Handler
  *
- * Resolves the bundled gateway singleton from `dist/server.cjs` in Vercel
- * serverless production (eliminating runtime `.ts` extension ERR_MODULE_NOT_FOUND),
- * with dynamic fallback to source gateway module during local tsx/Vitest runs.
+ * Architectural role:
+ * - Primary live market streaming happens DIRECTLY from the browser to Deriv's
+ *   public WebSocket (`wss://api.derivws.com/trading/v1/options/ws/public`), so
+ *   Vercel serverless functions are NEVER held open for public market ticks.
+ * - Standard GET `/api/deriv/stream` responds immediately (<2s) with gateway status,
+ *   direct public WebSocket endpoint config, active symbols, and latest cached ticks.
+ * - Legacy SSE callers (`?format=sse`) receive a strictly bounded window (18s) on
+ *   serverless runtimes and terminate cleanly well before Vercel's 30s hard limit.
  */
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { IncomingMessage } from 'http';
@@ -11,6 +16,7 @@ import type { Duplex } from 'stream';
 
 interface DerivGatewayLike {
   getConnectionState: () => string;
+  getPublicWsUrl?: () => string;
   connect: () => Promise<void>;
   handleUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
   getStatus: () => Record<string, unknown>;
@@ -18,7 +24,11 @@ interface DerivGatewayLike {
   onStatusChange: (cb: (status: unknown) => void) => () => void;
   ensureSymbolSubscribed: (symbol: string) => Promise<void>;
   getTick: (symbol: string) => unknown;
+  getLatestTicks?: () => unknown[];
 }
+
+const DEFAULT_PUBLIC_DERIV_WS = 'wss://api.derivws.com/trading/v1/options/ws/public';
+const SERVERLESS_SSE_WINDOW_MS = 18_000;
 
 let cachedGateway: DerivGatewayLike | null = null;
 
@@ -53,13 +63,10 @@ async function resolveDerivGateway(): Promise<DerivGatewayLike> {
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     const derivGateway = await resolveDerivGateway();
-
-    if (derivGateway.getConnectionState() === 'DISCONNECTED') {
-      await Promise.race([
-        derivGateway.connect().catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 1800)),
-      ]);
-    }
+    const publicWsUrl =
+      (typeof derivGateway.getPublicWsUrl === 'function' ? derivGateway.getPublicWsUrl() : '') ||
+      process.env.DERIV_PUBLIC_WS_URL?.trim() ||
+      DEFAULT_PUBLIC_DERIV_WS;
 
     const upgradeHeader = req.headers['upgrade'];
     const connectionHeader = req.headers['connection'];
@@ -68,9 +75,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       (typeof connectionHeader === 'string' && connectionHeader.toLowerCase().includes('upgrade'));
 
     if (isWsUpgrade) {
+      // Vercel serverless functions cannot sustain inbound long-lived RFC 6455 upgrades;
+      // fail fast with direct endpoint metadata if serverless runtime doesn't support it.
+      if (process.env.VERCEL === '1') {
+        res.status(426).json({
+          status: 'upgrade_not_supported_on_serverless',
+          message: 'Connect directly to Deriv public WebSocket for live market streaming.',
+          publicWsUrl,
+        });
+        return;
+      }
+
+      if (derivGateway.getConnectionState() === 'DISCONNECTED') {
+        await Promise.race([
+          derivGateway.connect().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 1800)),
+        ]);
+      }
+
       const socket = req.socket || (res as unknown as { socket?: IncomingMessage['socket'] })?.socket;
       if (!socket) {
-        res.status(400).json({ error: 'Socket unavailable for WebSocket upgrade' });
+        res.status(400).json({ error: 'Socket unavailable for WebSocket upgrade', publicWsUrl });
         return;
       }
       const head = (req as unknown as { rawBody?: Buffer }).rawBody || Buffer.alloc(0);
@@ -80,12 +105,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const rawSymbol = typeof req.query?.symbol === 'string' ? req.query.symbol.trim() : '';
     const symbol = rawSymbol || 'R_100';
-    derivGateway.ensureSymbolSubscribed(symbol).catch(() => {});
 
     const acceptHeader = req.headers['accept'] || '';
     const isSSE =
       (typeof acceptHeader === 'string' && acceptHeader.includes('text/event-stream')) ||
       req.query?.format === 'sse';
+
+    if (derivGateway.getConnectionState() === 'DISCONNECTED') {
+      await Promise.race([
+        derivGateway.connect().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
+
+    derivGateway.ensureSymbolSubscribed(symbol).catch(() => {});
 
     if (isSSE) {
       res.setHeader('Content-Type', 'text/event-stream');
@@ -96,7 +129,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         (res as unknown as { flushHeaders: () => void }).flushHeaders();
       }
 
-      res.write(`data: ${JSON.stringify({ type: 'status', data: derivGateway.getStatus() })}\n\n`);
+      let closed = false;
+      let ssePing: ReturnType<typeof setInterval> | null = null;
+      let boundedCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'status',
+          data: { ...derivGateway.getStatus(), publicWsUrl },
+        })}\n\n`
+      );
 
       const initialTick = derivGateway.getTick(symbol);
       if (initialTick) {
@@ -104,39 +146,64 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       const unsubTick = derivGateway.subscribeTick(symbol, (tick) => {
+        if (closed) return;
         try {
           res.write(`data: ${JSON.stringify({ type: 'tick', data: tick })}\n\n`);
         } catch {
-          // client closed
+          cleanup();
         }
       });
 
       const unsubStatus = derivGateway.onStatusChange((status) => {
+        if (closed) return;
         try {
           res.write(`data: ${JSON.stringify({ type: 'status', data: status })}\n\n`);
         } catch {
-          // client closed
+          cleanup();
         }
       });
 
-      const ssePing = setInterval(() => {
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (ssePing) clearInterval(ssePing);
+        if (boundedCloseTimer) clearTimeout(boundedCloseTimer);
+        unsubTick();
+        unsubStatus();
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      };
+
+      ssePing = setInterval(() => {
+        if (closed) return;
         try {
           res.write(`: ping ${Date.now()}\n\n`);
           if (typeof (res as unknown as { flushHeaders?: () => void }).flushHeaders === 'function') {
             (res as unknown as { flushHeaders: () => void }).flushHeaders();
           }
         } catch {
-          // client closed
+          cleanup();
         }
-      }, 10_000);
+      }, 8_000);
 
-      req.on('close', () => {
-        clearInterval(ssePing);
-        unsubTick();
-        unsubStatus();
-        res.end();
-      });
+      // Strictly bound SSE lifetime on serverless runtimes so Vercel never hits the 30s timeout
+      const isServerless = Boolean(process.env.VERCEL === '1' || process.env.AWS_LAMBDA_FUNCTION_NAME || req.query?.bounded === '1');
+      if (isServerless) {
+        boundedCloseTimer = setTimeout(() => {
+          if (closed) return;
+          try {
+            res.write(`retry: 1000\nevent: reconnect\ndata: ${JSON.stringify({ reason: 'bounded_serverless_window', publicWsUrl })}\n\n`);
+          } catch {
+            // ignore
+          }
+          cleanup();
+        }, Number(req.query?.windowMs) > 0 && Number(req.query?.windowMs) <= SERVERLESS_SSE_WINDOW_MS ? Number(req.query?.windowMs) : SERVERLESS_SSE_WINDOW_MS);
+      }
 
+      req.on('close', cleanup);
       return;
     }
 
@@ -144,8 +211,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       status: 'ok',
       endpoint: '/api/deriv/stream',
       gateway: 'QUANTIS-Deriv-Gateway',
-      protocols: ['WebSocket (RFC 6455)', 'Server-Sent Events (SSE)'],
+      publicWsUrl,
+      protocols: ['Direct Browser Deriv WebSocket (Primary)', 'Snapshot JSON', 'Bounded SSE'],
       ...derivGateway.getStatus(),
+      ticks: typeof derivGateway.getLatestTicks === 'function' ? derivGateway.getLatestTicks() : [],
       timestamp: new Date().toISOString(),
     });
   } catch (err: unknown) {

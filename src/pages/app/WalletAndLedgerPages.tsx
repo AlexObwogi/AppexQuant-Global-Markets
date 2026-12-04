@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Download, ExternalLink } from 'lucide-react';
+import { Download, ExternalLink, RefreshCw } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
 import type { FinancialTransactionRecord, WalletAccountSummary } from '../../shared/types.ts';
 import {
   FieldInput,
   FieldSelect,
   PrimaryButton,
+  SecondaryButton,
   StatMetric,
   StatusText,
   Surface,
@@ -23,23 +25,46 @@ interface FundingMethod {
   note: string;
 }
 
+type CashierUrlsMap = Record<string, { deposit: string; withdrawal: string; transfer: string }>;
+
 export function WalletOverviewPage() {
+  const { deriv, syncDeriv } = useAuth();
   const [accounts, setAccounts] = useState<WalletAccountSummary[]>([]);
   const [methods, setMethods] = useState<FundingMethod[]>([]);
+  const [cashierUrls, setCashierUrls] = useState<CashierUrlsMap>({});
+  const [syncing, setSyncing] = useState(false);
+
+  const loadSummary = useCallback(async () => {
+    const res = await apiFetch<{
+      accounts: WalletAccountSummary[];
+      eligibleMethods: FundingMethod[];
+      cashierUrls?: CashierUrlsMap;
+    }>('/api/wallet/summary');
+    setAccounts(res.accounts);
+    setMethods(res.eligibleMethods);
+    setCashierUrls(res.cashierUrls || {});
+  }, []);
 
   useEffect(() => {
-    apiFetch<{ accounts: WalletAccountSummary[]; eligibleMethods: FundingMethod[] }>('/api/wallet/summary')
-      .then((res) => {
-        setAccounts(res.accounts);
-        setMethods(res.eligibleMethods);
-      })
-      .catch(() => {});
-  }, []);
+    loadSummary().catch(() => {});
+  }, [loadSummary, deriv.activeLoginId]);
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      await syncDeriv();
+      await loadSummary();
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const totalAvailable = accounts.reduce((s, a) => s + a.availableBalance, 0);
   const totalReserved = accounts.reduce((s, a) => s + a.reservedBalance, 0);
   const pendingIn = accounts.reduce((s, a) => s + a.pendingDeposit, 0);
   const pendingOut = accounts.reduce((s, a) => s + a.pendingWithdrawal, 0);
+  const activeLogin = deriv.activeLoginId || accounts[0]?.accountLoginId || '';
+  const directDepositUrl = activeLogin ? cashierUrls[activeLogin]?.deposit : undefined;
 
   return (
     <div className="space-y-6">
@@ -47,10 +72,16 @@ export function WalletOverviewPage() {
         <div>
           <h1 className="text-2xl font-bold">Wallet & Capital Ledger</h1>
           <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF]">
-            Live balances synced from connected Deriv accounts with pending deposit and withdrawal reconciliation.
+            Live balances synced from connected Deriv accounts with direct official Deriv Cashier settlement.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          {accounts.length > 0 && (
+            <SecondaryButton type="button" onClick={handleSync} disabled={syncing} className="text-xs px-3 py-2">
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              {syncing ? 'Syncing...' : 'Sync Balances'}
+            </SecondaryButton>
+          )}
           <Link to="/app/wallet/deposit" className="rounded-lg bg-[#00B894] px-4 py-2 text-sm font-semibold text-white dark:text-[#0B0E11]">
             Deposit
           </Link>
@@ -60,6 +91,16 @@ export function WalletOverviewPage() {
           <Link to="/app/wallet/transfer" className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] px-4 py-2 text-sm font-medium">
             Transfer
           </Link>
+          {directDepositUrl && (
+            <a
+              href={directDepositUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#00B894]/40 bg-[#00B894]/10 px-3.5 py-2 text-xs font-semibold text-[#008A6E] dark:text-[#16C784]"
+            >
+              Deriv Cashier <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
         </div>
       </div>
 
@@ -73,7 +114,7 @@ export function WalletOverviewPage() {
       <Surface className="p-5 space-y-2 text-xs">
         <div className="font-semibold text-sm">Cashier & Ledger Reconciliation Policy</div>
         <p className="text-[#6B7280] dark:text-[#9CA3AF]">
-          Every financial request enters <span className="font-mono">PENDING</span> using an idempotency key and never modifies Deriv account balance locally. Confirmed settlements sync automatically on your next Deriv balance refresh.
+          Deposits, withdrawals, and account transfers settle authoritatively through official Deriv Cashier for your selected account. Recorded reference entries stay <span className="font-mono">PENDING</span> until confirmed and never mutate Deriv balances locally.
         </p>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1 font-mono tabular-nums">
           <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] px-3 py-2">
@@ -131,42 +172,81 @@ export function WalletOverviewPage() {
 }
 
 export function WalletOperationPage({ mode }: { mode: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' }) {
+  const { deriv, syncDeriv } = useAuth();
   const [accounts, setAccounts] = useState<WalletAccountSummary[]>([]);
   const [methods, setMethods] = useState<FundingMethod[]>([]);
+  const [cashierUrls, setCashierUrls] = useState<CashierUrlsMap>({});
   const [accountLoginId, setAccountLoginId] = useState('');
   const [method, setMethod] = useState('DERIV_CASHIER');
   const [amount, setAmount] = useState(50);
   const [note, setNote] = useState('');
   const [createdTx, setCreatedTx] = useState<FinancialTransactionRecord | null>(null);
   const [error, setError] = useState('');
+  const [syncing, setSyncing] = useState(false);
+
+  const loadSummary = useCallback(async () => {
+    const res = await apiFetch<{
+      accounts: WalletAccountSummary[];
+      eligibleMethods: FundingMethod[];
+      cashierUrls?: CashierUrlsMap;
+    }>('/api/wallet/summary');
+    setAccounts(res.accounts);
+    setMethods(res.eligibleMethods);
+    setCashierUrls(res.cashierUrls || {});
+    setAccountLoginId((prev) => {
+      if (prev && res.accounts.some((a) => a.accountLoginId === prev)) return prev;
+      if (deriv.activeLoginId && res.accounts.some((a) => a.accountLoginId === deriv.activeLoginId)) {
+        return deriv.activeLoginId;
+      }
+      return res.accounts[0]?.accountLoginId || '';
+    });
+  }, [deriv.activeLoginId]);
 
   useEffect(() => {
-    apiFetch<{ accounts: WalletAccountSummary[]; eligibleMethods: FundingMethod[] }>('/api/wallet/summary')
-      .then((res) => {
-        setAccounts(res.accounts);
-        setMethods(res.eligibleMethods);
-        if (res.accounts[0]) setAccountLoginId(res.accounts[0].accountLoginId);
-      })
-      .catch(() => {});
-  }, []);
+    loadSummary().catch(() => {});
+  }, [loadSummary]);
+
+  const handleSyncBalance = async () => {
+    setError('');
+    setSyncing(true);
+    try {
+      await syncDeriv();
+      await loadSummary();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to sync Deriv account balance.');
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const endpoint =
     mode === 'DEPOSIT' ? '/api/wallet/deposit' : mode === 'WITHDRAWAL' ? '/api/wallet/withdraw' : '/api/wallet/transfer';
-  const title = mode === 'DEPOSIT' ? 'Deposit Funds' : mode === 'WITHDRAWAL' ? 'Withdraw Funds' : 'Transfer Funds';
+  const title = mode === 'DEPOSIT' ? 'Deposit Funds' : mode === 'WITHDRAWAL' ? 'Withdraw Funds' : 'Account Transfer';
+  const actionLabel =
+    mode === 'DEPOSIT'
+      ? 'Open Deriv Deposit Cashier'
+      : mode === 'WITHDRAWAL'
+        ? 'Open Deriv Withdrawal Cashier'
+        : 'Open Deriv Account Transfer';
+
+  const selectedAcc = accounts.find((a) => a.accountLoginId === accountLoginId) || accounts[0];
+  const urlKey = mode === 'DEPOSIT' ? 'deposit' : mode === 'WITHDRAWAL' ? 'withdrawal' : 'transfer';
+  const directCashierUrl =
+    (accountLoginId && cashierUrls[accountLoginId]?.[urlKey]) ||
+    (selectedAcc ? `https://app.deriv.com/cashier/${mode === 'WITHDRAWAL' ? 'withdrawal' : mode === 'TRANSFER' ? 'account-transfer' : 'deposit'}?account=${encodeURIComponent(selectedAcc.accountLoginId)}` : '');
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setCreatedTx(null);
     const idempotencyKey = `op_${mode}_${accountLoginId}_${amount}_${Date.now()}`;
-    const targetAcc = accounts.find((a) => a.accountLoginId === accountLoginId);
     try {
       const res = await apiFetch<{ transaction: FinancialTransactionRecord }>(endpoint, {
         method: 'POST',
         body: JSON.stringify({
           accountLoginId,
           method,
-          currency: targetAcc?.currency || 'USD',
+          currency: selectedAcc?.currency || 'USD',
           amount: Number(amount),
           idempotencyKey,
           note,
@@ -174,7 +254,7 @@ export function WalletOperationPage({ mode }: { mode: 'DEPOSIT' | 'WITHDRAWAL' |
       });
       setCreatedTx(res.transaction);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to initiate request.');
+      setError(err instanceof Error ? err.message : 'Unable to record reference.');
     }
   };
 
@@ -183,19 +263,30 @@ export function WalletOperationPage({ mode }: { mode: 'DEPOSIT' | 'WITHDRAWAL' |
       <div>
         <h1 className="text-2xl font-bold">{title}</h1>
         <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF]">
-          Transactions remain PENDING until verified confirmation from Deriv Cashier or your selected payment rail.
+          Launch the official Deriv Cashier directly for your connected account, then sync your updated balance back into QUANTIS.
         </p>
       </div>
 
-      <Surface className="p-6">
-        {accounts.length === 0 ? (
+      {accounts.length === 0 ? (
+        <Surface className="p-6">
           <p className="text-sm text-[#6B7280]">
             Connect your Deriv account first in <Link to="/app/connections" className="text-[#00B894] underline">Deriv Connections</Link>.
           </p>
-        ) : (
-          <form onSubmit={submit} className="space-y-4">
+        </Surface>
+      ) : (
+        <>
+          <Surface className="p-6 space-y-4 border-[#00B894]/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold">Official Deriv Cashier</h2>
+              {selectedAcc && (
+                <span className="text-xs font-mono font-semibold text-[#00B894]">
+                  {selectedAcc.accountType.toUpperCase()} · {selectedAcc.accountLoginId} · {selectedAcc.tradingAccountBalance.toFixed(2)} {selectedAcc.currency}
+                </span>
+              )}
+            </div>
+
             <div>
-              <label className="block text-xs font-medium mb-1">Deriv Account</label>
+              <label className="block text-xs font-medium mb-1">Target Deriv Account</label>
               <FieldSelect value={accountLoginId} onChange={(e) => setAccountLoginId(e.target.value)}>
                 {accounts.map((acc) => (
                   <option key={acc.accountLoginId} value={acc.accountLoginId}>
@@ -204,48 +295,79 @@ export function WalletOperationPage({ mode }: { mode: 'DEPOSIT' | 'WITHDRAWAL' |
                 ))}
               </FieldSelect>
             </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">Payment Rail</label>
-              <FieldSelect value={method} onChange={(e) => setMethod(e.target.value)}>
-                {methods.map((m) => (
-                  <option key={m.id} value={m.id}>{m.label}</option>
-                ))}
-              </FieldSelect>
-            </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">Amount</label>
-              <FieldInput type="number" min={1} step="0.01" value={amount} onChange={(e) => setAmount(Number(e.target.value))} />
-            </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">Reference Note (optional)</label>
-              <FieldInput value={note} onChange={(e) => setNote(e.target.value)} placeholder="Destination wallet or note" />
-            </div>
-            {error && <div className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">{error}</div>}
-            <PrimaryButton type="submit">Initiate {mode}</PrimaryButton>
-          </form>
-        )}
 
-        {createdTx && (
-          <div className="mt-5 rounded-lg border border-[#00B894]/35 bg-[#00B894]/10 p-4 space-y-2 text-xs">
-            <div className="font-semibold text-[#008A6E] dark:text-[#16C784]">
-              Request Recorded ({createdTx.status}) · Ref: {createdTx.providerReference}
-            </div>
-            <p className="text-[#6B7280] dark:text-[#9CA3AF]">
-              Complete settlement via the official Deriv Cashier handoff portal below:
-            </p>
-            {createdTx.cashierUrl && (
+            {selectedAcc?.accountType === 'demo' && mode !== 'TRANSFER' && (
+              <div className="rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 p-3 text-xs text-[#D97706] dark:text-[#F59E0B]">
+                This is a DEMO account ({selectedAcc.accountLoginId}). Switch to your REAL account above for real-money {mode.toLowerCase()}s, or manage virtual funds in Deriv Cashier.
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
               <a
-                href={createdTx.cashierUrl}
+                href={directCashierUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 font-semibold text-[#00B894] underline"
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-4 py-2.5 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors"
               >
-                Open Official Deriv Cashier <ExternalLink className="w-3.5 h-3.5" />
+                {actionLabel} <ExternalLink className="w-4 h-4" />
               </a>
+              <SecondaryButton type="button" onClick={handleSyncBalance} disabled={syncing}>
+                <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? 'Syncing Balance...' : 'Sync Updated Balance'}
+              </SecondaryButton>
+            </div>
+          </Surface>
+
+          <Surface className="p-6 space-y-4">
+            <div>
+              <h2 className="text-sm font-semibold">Optional Ledger Reconciliation Reference</h2>
+              <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
+                Log a planned {mode.toLowerCase()} entry in your QUANTIS transaction history for tracking and CSV statement export.
+              </p>
+            </div>
+            <form onSubmit={submit} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium mb-1">Payment Rail</label>
+                  <FieldSelect value={method} onChange={(e) => setMethod(e.target.value)}>
+                    {methods.map((m) => (
+                      <option key={m.id} value={m.id}>{m.label}</option>
+                    ))}
+                  </FieldSelect>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Amount ({selectedAcc?.currency || 'USD'})</label>
+                  <FieldInput type="number" min={1} step="0.01" value={amount} onChange={(e) => setAmount(Number(e.target.value))} />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Reference Note (optional)</label>
+                <FieldInput value={note} onChange={(e) => setNote(e.target.value)} placeholder="Destination wallet or cashier note" />
+              </div>
+              {error && <div className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">{error}</div>}
+              <SecondaryButton type="submit">Log {mode} Reference in Ledger</SecondaryButton>
+            </form>
+
+            {createdTx && (
+              <div className="mt-4 rounded-lg border border-[#00B894]/35 bg-[#00B894]/10 p-4 space-y-2 text-xs">
+                <div className="font-semibold text-[#008A6E] dark:text-[#16C784]">
+                  Reference Logged ({createdTx.status}) · Ref: {createdTx.providerReference}
+                </div>
+                {createdTx.cashierUrl && (
+                  <a
+                    href={createdTx.cashierUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 font-semibold text-[#00B894] underline"
+                  >
+                    Open Official Deriv Cashier <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
             )}
-          </div>
-        )}
-      </Surface>
+          </Surface>
+        </>
+      )}
     </div>
   );
 }

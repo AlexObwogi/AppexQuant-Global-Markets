@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Bell, Check, ChevronDown, ExternalLink, Link2, RefreshCw, Shield, Unplug } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
+import { useMarket } from '../../context/MarketContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
 import type { NotificationRecord, PlanEntitlements, SupportTicketRecord } from '../../shared/types.ts';
 import {
@@ -15,6 +16,7 @@ import {
 
 export function ConnectionsPage() {
   const { deriv, startDerivOAuth, switchDerivAccount, syncDeriv, reauthorizeDeriv, disconnectDeriv } = useAuth();
+  const { gateway: marketGateway } = useMarket();
   const [oauthConfigured, setOauthConfigured] = useState(true);
   const [oauthMeta, setOauthMeta] = useState<{
     activeRedirectUri?: string;
@@ -145,7 +147,13 @@ export function ConnectionsPage() {
             { label: 'OAuth 2.0 PKCE', state: deriv.subsystems?.oauth || deriv.status },
             { label: 'Account Discovery', state: deriv.subsystems?.accountDiscovery || 'DISCONNECTED' },
             { label: 'Execution OTP Socket', state: deriv.subsystems?.executionSocket || 'DISCONNECTED' },
-            { label: 'Live Market Feed', state: deriv.subsystems?.marketFeed || 'HEALTHY' },
+            {
+              label: 'Live Market Feed',
+              state:
+                marketGateway.state === 'CONNECTED'
+                  ? 'CONNECTED'
+                  : marketGateway.state || deriv.subsystems?.marketFeed || 'DISCONNECTED',
+            },
           ].map((sub) => (
             <div
               key={sub.label}

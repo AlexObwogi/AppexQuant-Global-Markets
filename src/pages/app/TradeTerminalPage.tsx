@@ -11,7 +11,7 @@ import { DangerButton, FieldInput, FieldSelect, PrimaryButton, StatusText, Surfa
 export function TradeTerminalPage() {
   const [params, setParams] = useSearchParams();
   const { deriv, syncDeriv } = useAuth();
-  const { symbols, ticks, subscribeSymbol } = useMarket();
+  const { symbols, ticks, subscribeSymbol, unsubscribeSymbol } = useMarket();
 
   const [symbol, setSymbol] = useState(params.get('symbol') || 'R_100');
   const [granularity, setGranularity] = useState('60');
@@ -70,8 +70,11 @@ export function TradeTerminalPage() {
     subscribeSymbol(symbol);
     loadCandles();
     const id = setInterval(loadCandles, 15_000);
-    return () => clearInterval(id);
-  }, [symbol, granularity, subscribeSymbol, loadCandles]);
+    return () => {
+      clearInterval(id);
+      unsubscribeSymbol(symbol);
+    };
+  }, [symbol, granularity, subscribeSymbol, unsubscribeSymbol, loadCandles]);
 
   useEffect(() => {
     loadTrades();

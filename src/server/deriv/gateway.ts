@@ -5,7 +5,7 @@ import type { CandleBar, LiveTick, MarketSymbol } from '../../shared/types.ts';
 import { handleDerivTokenExpired, mintDerivOtpWebSocketUrl } from './oauth.ts';
 import { store } from '../store/persistence.ts';
 
-export type GatewayConnectionState = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'DISCONNECTED';
+export type GatewayConnectionState = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'DISCONNECTED' | 'ERROR';
 
 interface PendingRpc {
   resolve: (data: Record<string, unknown>) => void;
@@ -29,6 +29,29 @@ const DEFAULT_FALLBACK_SYMBOLS: MarketSymbol[] = [
   { symbol: 'cryETHUSD', displayName: 'ETH/USD', market: 'cryptocurrency', submarket: 'non_stable_coin', pip: 0.01, marketDisplayName: 'Cryptocurrencies', exchangeIsOpen: true },
 ];
 
+const SERVER_CORE_SYMBOLS = [
+  '1HZ100V',
+  '1HZ10V',
+  '1HZ15V',
+  '1HZ25V',
+  '1HZ30V',
+  '1HZ50V',
+  '1HZ75V',
+  '1HZ90V',
+  'R_100',
+  'R_75',
+  'R_50',
+  'R_25',
+  'R_10',
+  'frxEURUSD',
+  'frxGBPUSD',
+  'frxUSDJPY',
+  'frxXAUUSD',
+  'cryBTCUSD',
+  'cryETHUSD',
+];
+const MAX_SERVER_LIVE_SUBSCRIPTIONS = 44;
+
 class DerivMarketGateway {
   private ws: WebSocket | null = null;
   private wss: WebSocketServer;
@@ -41,9 +64,10 @@ class DerivMarketGateway {
   private startedAt = Date.now();
   private lastTickAt: number | null = null;
   private lastLatencyMs = 0;
+  private lastError: string | null = null;
 
   private activeSymbols: MarketSymbol[] = [...DEFAULT_FALLBACK_SYMBOLS];
-  private subscribedSymbols = new Set<string>(['R_100', 'R_75', '1HZ100V', 'frxEURUSD', 'frxXAUUSD', 'cryBTCUSD']);
+  private subscribedSymbols = new Set<string>(SERVER_CORE_SYMBOLS);
   private activeUpstreamSubscriptions = new Set<string>();
   private subscriptionIds = new Map<string, string>();
   private inFlightSubscriptions = new Map<string, Promise<void>>();
@@ -97,6 +121,10 @@ class DerivMarketGateway {
     return 'wss://api.derivws.com/trading/v1/options/ws/public';
   }
 
+  public getPublicWsUrl(): string {
+    return this.resolvePublicWsUrl();
+  }
+
   public getConnectionState(): GatewayConnectionState {
     return this.state;
   }
@@ -111,12 +139,14 @@ class DerivMarketGateway {
       state: this.state,
       stale: this.isMarketDataStale(),
       lastTickAt: this.lastTickAt,
+      lastError: this.lastError,
       activeSymbolsCount: this.activeSymbols.length,
       subscribedSymbolsCount: this.subscribedSymbols.size,
       connectedClientsCount: this.wss.clients.size,
       latencyMs: this.lastLatencyMs,
       uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
       source: 'DERIV_PUBLIC_WS_OPTIONS',
+      publicWsUrl: this.resolvePublicWsUrl(),
     };
   }
 
@@ -168,9 +198,8 @@ class DerivMarketGateway {
 
         socket.on('open', () => {
           clearTimeout(connectTimeout);
-          this.state = 'CONNECTED';
           this.reconnectAttempt = 0;
-          this.emitStatus();
+          this.lastError = null;
           this.startHeartbeat();
           this.bootstrapFeed().catch(() => {});
           done();
@@ -198,8 +227,13 @@ class DerivMarketGateway {
           done();
         });
 
-        socket.on('error', () => {
+        socket.on('error', (err) => {
           clearTimeout(connectTimeout);
+          this.lastError = err instanceof Error ? err.message : 'Deriv public WebSocket error.';
+          if (this.state !== 'DISCONNECTED') {
+            this.state = 'ERROR';
+            this.emitStatus();
+          }
           done();
         });
       } catch {
@@ -301,6 +335,12 @@ class DerivMarketGateway {
       return;
     }
 
+    if (this.state !== 'CONNECTED' && !msg.error) {
+      this.state = 'CONNECTED';
+      this.lastError = null;
+      this.emitStatus();
+    }
+
     const reqId = typeof msg.req_id === 'number' ? msg.req_id : undefined;
     if (reqId && this.pending.has(reqId)) {
       const entry = this.pending.get(reqId)!;
@@ -360,22 +400,49 @@ class DerivMarketGateway {
     }
   }
 
+  private formatMarketDisplayName(rawMarket: string, explicit?: unknown): string {
+    if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+    const map: Record<string, string> = {
+      synthetic_index: 'Derived',
+      forex: 'Forex',
+      commodities: 'Commodities',
+      cryptocurrency: 'Cryptocurrencies',
+      indices: 'Stock Indices',
+    };
+    return map[rawMarket] || rawMarket.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()) || 'Market';
+  }
+
   private async bootstrapFeed(): Promise<void> {
     try {
-      const res = await this.sendRpc({ active_symbols: 'brief', product_type: 'basic' }, 12_000);
+      const res = await this.sendRpc({ active_symbols: 'brief' }, 12_000);
       if (Array.isArray(res.active_symbols)) {
-        this.activeSymbols = (res.active_symbols as Array<Record<string, unknown>>)
-          .filter((s) => typeof s.symbol === 'string')
-          .slice(0, 120)
-          .map((s) => ({
-            symbol: String(s.symbol),
-            displayName: String(s.display_name || s.symbol),
-            market: String(s.market || 'derived'),
-            submarket: String(s.submarket || ''),
-            pip: Number(s.pip || 0.01),
-            marketDisplayName: String(s.market_display_name || s.market || 'Market'),
-            exchangeIsOpen: Boolean(s.exchange_is_open ?? true),
-          }));
+        const parsed = (res.active_symbols as Array<Record<string, unknown>>)
+          .map((s): MarketSymbol | null => {
+            const sym = typeof s.underlying_symbol === 'string'
+              ? s.underlying_symbol
+              : typeof s.symbol === 'string'
+                ? s.symbol
+                : '';
+            if (!sym) return null;
+            const market = String(s.market || 'synthetic_index');
+            return {
+              symbol: sym,
+              displayName: String(s.underlying_symbol_name || s.display_name || sym),
+              market,
+              submarket: String(s.submarket || ''),
+              pip: Number(s.pip_size ?? s.pip ?? 0.01),
+              marketDisplayName: this.formatMarketDisplayName(market, s.market_display_name),
+              exchangeIsOpen: Boolean(s.exchange_is_open ?? true),
+            };
+          })
+          .filter((item): item is MarketSymbol => item !== null)
+          .slice(0, 250);
+
+        if (parsed.length > 0) {
+          this.activeSymbols = parsed;
+          this.emitStatus();
+          this.hydrateCatalogQuotes(parsed).catch(() => {});
+        }
       }
     } catch {
       // Keep fallback symbol directory cleanly if upstream is unreachable
@@ -386,12 +453,65 @@ class DerivMarketGateway {
     }
   }
 
+  private async hydrateCatalogQuotes(catalog: MarketSymbol[]): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
+
+    const remaining = catalog
+      .map((s) => s.symbol)
+      .filter((sym) => !this.subscribedSymbols.has(sym) && !this.latestTicks.has(sym));
+
+    const CHUNK_SIZE = 12;
+    for (let i = 0; i < remaining.length; i += CHUNK_SIZE) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) break;
+      const chunk = remaining.slice(i, i + CHUNK_SIZE);
+      await Promise.allSettled(
+        chunk.map(async (sym) => {
+          const resp = await this.sendRpc(
+            { ticks_history: sym, count: 2, end: 'latest', style: 'ticks' },
+            8_000
+          );
+          const hist = resp.history as { prices?: unknown[]; times?: unknown[] } | undefined;
+          if (!hist || !Array.isArray(hist.prices) || hist.prices.length === 0) return;
+          const quote = Number(hist.prices[hist.prices.length - 1]);
+          if (!Number.isFinite(quote)) return;
+          const prevQuote =
+            hist.prices.length > 1 && Number.isFinite(Number(hist.prices[hist.prices.length - 2]))
+              ? Number(hist.prices[hist.prices.length - 2])
+              : quote;
+          const epoch =
+            Array.isArray(hist.times) && hist.times.length > 0
+              ? Number(hist.times[hist.times.length - 1])
+              : Math.floor(Date.now() / 1000);
+          const changePct = prevQuote > 0 ? ((quote - prevQuote) / prevQuote) * 100 : 0;
+          if (!this.latestTicks.has(sym)) {
+            this.latestTicks.set(sym, {
+              symbol: sym,
+              quote,
+              epoch,
+              changePct,
+              prevQuote,
+              receivedAt: Date.now(),
+            });
+          }
+        })
+      );
+    }
+  }
+
   public async ensureSymbolSubscribed(symbol: string): Promise<void> {
     const clean = symbol.trim();
     if (!clean) return;
     this.subscribedSymbols.add(clean);
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     if (this.activeUpstreamSubscriptions.has(clean)) return;
+
+    if (this.activeUpstreamSubscriptions.size >= MAX_SERVER_LIVE_SUBSCRIPTIONS && !SERVER_CORE_SYMBOLS.includes(clean)) {
+      const oldestNonCore = Array.from(this.activeUpstreamSubscriptions).find((s) => !SERVER_CORE_SYMBOLS.includes(s));
+      if (oldestNonCore) {
+        await this.unsubscribeSymbol(oldestNonCore).catch(() => {});
+      }
+    }
 
     const existingFlight = this.inFlightSubscriptions.get(clean);
     if (existingFlight) {
@@ -491,11 +611,13 @@ class DerivMarketGateway {
     return { candles: [], source: 'UNAVAILABLE' };
   }
 
-  public async getContractsFor(symbol: string, currency = 'USD'): Promise<unknown[]> {
+  public async getContractsFor(symbol: string, _currency = 'USD'): Promise<unknown[]> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return [];
     try {
-      const resp = await this.sendRpc({ contracts_for: symbol, currency, product_type: 'basic' }, 10_000);
-      const contracts = (resp.contracts_for as { available?: unknown[] } | undefined)?.available;
+      const resp = await this.sendRpc({ contracts_for: symbol }, 10_000);
+      const cf = resp.contracts_for as { available?: unknown[] } | unknown[] | undefined;
+      if (Array.isArray(cf)) return cf;
+      const contracts = cf?.available;
       return Array.isArray(contracts) ? contracts : [];
     } catch {
       return [];
@@ -518,7 +640,7 @@ class DerivMarketGateway {
       currency: params.currency,
       duration: params.duration,
       duration_unit: params.durationUnit,
-      symbol: params.symbol,
+      underlying_symbol: params.symbol,
     });
     return (resp.proposal as Record<string, unknown>) || {};
   }
@@ -580,18 +702,15 @@ class DerivMarketGateway {
       authSocket.on('open', () => {
         authSocket.send(
           JSON.stringify({
-            buy: 1,
-            price: params.stake,
-            parameters: {
-              amount: params.stake,
-              basis: 'stake',
-              contract_type: params.contractType,
-              currency: params.currency,
-              duration: params.duration,
-              duration_unit: params.durationUnit,
-              symbol: params.symbol,
-            },
-            req_id: 101,
+            proposal: 1,
+            amount: params.stake,
+            basis: 'stake',
+            contract_type: params.contractType,
+            currency: params.currency,
+            duration: params.duration,
+            duration_unit: params.durationUnit,
+            underlying_symbol: params.symbol,
+            req_id: 100,
           })
         );
       });
@@ -600,6 +719,7 @@ class DerivMarketGateway {
         try {
           const msg = JSON.parse(String(raw)) as {
             error?: { message?: string };
+            proposal?: { id?: string; ask_price?: number; payout?: number };
             buy?: {
               contract_id?: string | number;
               transaction_id?: string | number;
@@ -612,6 +732,16 @@ class DerivMarketGateway {
             clearTimeout(timer);
             authSocket.close();
             reject(new Error(msg.error.message || 'Deriv rejected order execution.'));
+            return;
+          }
+          if (msg.proposal?.id) {
+            authSocket.send(
+              JSON.stringify({
+                buy: msg.proposal.id,
+                price: Number(msg.proposal.ask_price ?? params.stake),
+                req_id: 101,
+              })
+            );
             return;
           }
           if (msg.buy) {

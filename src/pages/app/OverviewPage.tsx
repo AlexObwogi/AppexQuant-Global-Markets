@@ -50,7 +50,7 @@ const DEFAULT_WIDGETS = ['briefing', 'onboarding', 'snapshot', 'bots'];
 
 export function OverviewPage() {
   const { user, deriv, subscription, preferences, refreshMe } = useAuth();
-  const { ticks, symbols } = useMarket();
+  const { ticks, symbols, subscribeMany } = useMarket();
   const [bots, setBots] = useState<BotRecord[]>([]);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [risk, setRisk] = useState<RiskLimitConfig | null>(null);
@@ -114,6 +114,13 @@ export function OverviewPage() {
   const netPnl = settled.reduce((s, t) => s + t.profit, 0);
   const runningBots = bots.filter((b) => b.state === 'RUNNING').length;
   const watchlistPreview = symbols.slice(0, 5);
+  const previewKey = watchlistPreview.map((s) => s.symbol).join(',');
+
+  useEffect(() => {
+    if (previewKey) {
+      subscribeMany(previewKey.split(','));
+    }
+  }, [previewKey, subscribeMany]);
 
   return (
     <div className="space-y-6">

@@ -54,6 +54,7 @@ import {
   exportTransactionsCsv,
   getEligibleFundingMethods,
   getWalletSummaryForUser,
+  resolveCashierHandoffUrl,
   transitionFinancialTxStatus,
 } from './src/server/services/financialLedger.ts';
 import { isAiConfigured, runJournalCoach, runQuantisAiQuery } from './src/server/services/aiAssistant.ts';
@@ -935,6 +936,13 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --- Live Market Data ---
+  app.get('/api/market/config', (_req, res) => {
+    res.json({
+      publicWsUrl: derivGateway.getPublicWsUrl(),
+      gateway: derivGateway.getStatus(),
+    });
+  });
+
   app.get('/api/market/symbols', (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const market = String(req.query.market || '').trim().toLowerCase();
@@ -1054,27 +1062,32 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --- Market Intelligence, Smart Scan, Signals Lifecycle & Alerts ---
-  app.get('/api/intelligence/scanner', requireAuth, async (req: AuthedRequest, res) => {
+  app.get('/api/intelligence/scanner', async (req: AuthedRequest, res) => {
+    const claims = extractSession(req);
     const rawSymbols = typeof req.query.symbols === 'string' ? req.query.symbols.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
     const granularity = Math.min(3600, Math.max(60, Number(req.query.granularity || 60)));
+    const defaultSymbols = claims ? store.getWatchlist(claims.userId) : undefined;
     const data = await runSmartScan({
-      symbols: rawSymbols && rawSymbols.length > 0 ? rawSymbols : store.getWatchlist(req.auth!.userId),
+      symbols: rawSymbols && rawSymbols.length > 0 ? rawSymbols : defaultSymbols,
       granularity,
     });
     res.json(data);
   });
 
-  app.post('/api/intelligence/smart-scan', requireAuth, rateLimit(25, 60_000), async (req: AuthedRequest, res) => {
+  app.post('/api/intelligence/smart-scan', rateLimit(25, 60_000), async (req: AuthedRequest, res) => {
+    const claims = extractSession(req);
     const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : '';
     const symbols = Array.isArray(req.body?.symbols) ? req.body.symbols.map(String) : undefined;
     const granularity = Math.min(3600, Math.max(60, Number(req.body?.granularity || 60)));
-    const targetList = symbol ? [symbol] : symbols && symbols.length > 0 ? symbols : store.getWatchlist(req.auth!.userId);
+    const defaultSymbols = claims ? store.getWatchlist(claims.userId) : undefined;
+    const targetList = symbol ? [symbol] : symbols && symbols.length > 0 ? symbols : defaultSymbols;
     const data = await runSmartScan({ symbols: targetList, granularity });
     res.json(data);
   });
 
-  app.get('/api/intelligence/briefing', requireAuth, async (req: AuthedRequest, res) => {
-    const briefing = await generateDailyBriefing(req.auth!.userId);
+  app.get('/api/intelligence/briefing', async (req: AuthedRequest, res) => {
+    const claims = extractSession(req);
+    const briefing = await generateDailyBriefing(claims?.userId);
     res.json({ briefing });
   });
 
@@ -1603,9 +1616,18 @@ export async function createApp(): Promise<express.Express> {
     const accounts = getWalletSummaryForUser(req.auth!.userId);
     const activeCurrency = accounts[0]?.currency || 'USD';
     const eligibleMethods = getEligibleFundingMethods(user?.country || 'KE', activeCurrency);
+    const cashierUrls: Record<string, { deposit: string; withdrawal: string; transfer: string }> = {};
+    for (const acc of accounts) {
+      cashierUrls[acc.accountLoginId] = {
+        deposit: resolveCashierHandoffUrl(acc.accountLoginId, 'deposit'),
+        withdrawal: resolveCashierHandoffUrl(acc.accountLoginId, 'withdrawal'),
+        transfer: resolveCashierHandoffUrl(acc.accountLoginId, 'transfer'),
+      };
+    }
     res.json({
       accounts,
       eligibleMethods,
+      cashierUrls,
       country: user?.country || 'KE',
     });
   });
@@ -2111,12 +2133,14 @@ export async function createApp(): Promise<express.Express> {
 
   // SSE fallback on /api/deriv/stream (WS upgrades handled at HTTP server layer)
   app.get('/api/deriv/stream', (req, res) => {
+    const publicWsUrl = derivGateway.getPublicWsUrl();
     const accept = String(req.headers.accept || '');
     const isSse = accept.includes('text/event-stream') || req.query.format === 'sse';
     if (!isSse) {
       res.json({
         endpoint: '/api/deriv/stream',
         gateway: 'QUANTIS-Deriv-Gateway',
+        publicWsUrl,
         status: derivGateway.getStatus(),
       });
       return;
@@ -2125,44 +2149,76 @@ export async function createApp(): Promise<express.Express> {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
-    res.write(`data: ${JSON.stringify({ type: 'status', data: derivGateway.getStatus() })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'status', data: { ...derivGateway.getStatus(), publicWsUrl } })}\n\n`);
 
     const symbol = String(req.query.symbol || 'R_100');
     const initialTick = derivGateway.getTick(symbol);
     if (initialTick) {
       res.write(`data: ${JSON.stringify({ type: 'tick', data: initialTick })}\n\n`);
     }
+
+    let closed = false;
+    let boundedTimer: ReturnType<typeof setTimeout> | null = null;
+    let ping: ReturnType<typeof setInterval> | null = null;
+
     const unsubTick = derivGateway.subscribeTick(symbol, (tick) => {
+      if (closed) return;
       try {
         res.write(`data: ${JSON.stringify({ type: 'tick', data: tick })}\n\n`);
       } catch {
-        // closed
+        cleanup();
       }
     });
     const unsubStatus = derivGateway.onStatusChange((status) => {
+      if (closed) return;
       try {
         res.write(`data: ${JSON.stringify({ type: 'status', data: status })}\n\n`);
       } catch {
-        // closed
+        cleanup();
       }
     });
-    const ping = setInterval(() => {
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (ping) clearInterval(ping);
+      if (boundedTimer) clearTimeout(boundedTimer);
+      unsubTick();
+      unsubStatus();
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    };
+
+    ping = setInterval(() => {
+      if (closed) return;
       try {
         res.write(`: ping ${Date.now()}\n\n`);
         if (typeof (res as unknown as { flushHeaders?: () => void }).flushHeaders === 'function') {
           (res as unknown as { flushHeaders: () => void }).flushHeaders();
         }
       } catch {
-        // closed
+        cleanup();
       }
-    }, 10_000);
+    }, 8_000);
 
-    req.on('close', () => {
-      clearInterval(ping);
-      unsubTick();
-      unsubStatus();
-      res.end();
-    });
+    if (process.env.VERCEL === '1' || req.query.bounded === '1') {
+      const windowMs = Math.min(18_000, Math.max(500, Number(req.query.windowMs || 18_000)));
+      boundedTimer = setTimeout(() => {
+        if (!closed) {
+          try {
+            res.write(`retry: 1000\nevent: reconnect\ndata: ${JSON.stringify({ reason: 'bounded_serverless_window', publicWsUrl })}\n\n`);
+          } catch {
+            // ignore
+          }
+          cleanup();
+        }
+      }, windowMs);
+    }
+
+    req.on('close', cleanup);
   });
 
   // API JSON 404

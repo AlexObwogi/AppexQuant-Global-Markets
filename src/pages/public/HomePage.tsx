@@ -10,12 +10,21 @@ import {
   ShieldCheck,
   Wallet,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext.tsx';
 import { useMarket } from '../../context/MarketContext.tsx';
 import { Surface } from '../../components/ui/Primitives.tsx';
 
 export function HomePage() {
-  const { symbols, ticks, gateway } = useMarket();
+  const { user, startDerivOAuth } = useAuth();
+  const { symbols, ticks, gateway, subscribeMany } = useMarket();
   const featured = symbols.slice(0, 6);
+  const featuredKey = featured.map((s) => s.symbol).join(',');
+
+  React.useEffect(() => {
+    if (featured.length > 0) {
+      subscribeMany(featured.map((s) => s.symbol));
+    }
+  }, [featuredKey, subscribeMany]);
 
   return (
     <div>
@@ -33,13 +42,37 @@ export function HomePage() {
               QUANTIS brings live Deriv market streaming, deterministic strategy backtesting, automated bot execution, independent risk enforcement, and multi-account wallet management into a single institutional workspace.
             </p>
             <div className="mt-8 flex flex-wrap items-center gap-3">
-              <Link
-                to="/register"
-                className="inline-flex items-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-5 py-3 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors"
-              >
-                Create Account
-                <ArrowRight className="w-4 h-4" />
-              </Link>
+              {user ? (
+                <Link
+                  to="/app"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-5 py-3 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors"
+                >
+                  Open Workspace
+                  <ArrowRight className="w-4 h-4" />
+                </Link>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      startDerivOAuth('/app', 'connect').catch(() => {});
+                    }}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-5 py-3 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors cursor-pointer"
+                  >
+                    Continue with Deriv
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      startDerivOAuth('/app', 'signup').catch(() => {});
+                    }}
+                    className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#12161C] hover:border-[#00B894] px-5 py-3 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer"
+                  >
+                    Create Deriv Account
+                  </button>
+                </>
+              )}
               <Link
                 to="/markets"
                 className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#12161C] hover:border-[#00B894] px-5 py-3 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors"

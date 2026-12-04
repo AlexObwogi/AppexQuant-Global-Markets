@@ -1,5 +1,5 @@
 import React from 'react';
-import { Monitor, Moon, Sun } from 'lucide-react';
+import { Moon, Sun } from 'lucide-react';
 import { useTheme } from '../../context/ThemeContext.tsx';
 import type { ThemeMode } from '../../shared/types.ts';
 import { apiFetch } from '../../lib/api.ts';
@@ -121,11 +121,11 @@ export function StatusText({
 }) {
   const upper = status.toUpperCase();
   let color = 'text-[#6B7280] dark:text-[#9CA3AF] bg-[#F7F8FA] dark:bg-[#171C24] border-[#E5E7EB] dark:border-[#222834]';
-  if (['CONNECTED', 'RUNNING', 'ACTIVE', 'WON', 'COMPLETED', 'ALLOWED', 'READY', 'OK'].includes(upper)) {
+  if (['CONNECTED', 'RUNNING', 'ACTIVE', 'WON', 'COMPLETED', 'ALLOWED', 'READY', 'OK', 'HEALTHY'].includes(upper)) {
     color = 'text-[#008A6E] dark:text-[#16C784] bg-[#00B894]/10 border-[#00B894]/25';
-  } else if (['FAILED', 'RISK_LOCKED', 'SUSPENDED', 'LOST', 'REJECTED', 'BLOCKED', 'DISCONNECTED', 'EXPIRED'].includes(upper)) {
+  } else if (['FAILED', 'ERROR', 'RISK_LOCKED', 'SUSPENDED', 'LOST', 'REJECTED', 'BLOCKED', 'DISCONNECTED', 'EXPIRED'].includes(upper)) {
     color = 'text-[#DC2626] dark:text-[#EF4444] bg-[#EF4444]/10 border-[#EF4444]/25';
-  } else if (['PENDING', 'PAUSED', 'OPEN', 'RECONNECTING', 'REQUIRES_REAUTHORIZATION', 'PROCESSING'].includes(upper)) {
+  } else if (['PENDING', 'PAUSED', 'OPEN', 'CONNECTING', 'RECONNECTING', 'REQUIRES_REAUTHORIZATION', 'ACTION_REQUIRED', 'DEGRADED', 'PROCESSING'].includes(upper)) {
     color = 'text-[#D97706] dark:text-[#F59E0B] bg-[#F59E0B]/10 border-[#F59E0B]/25';
   }
 
@@ -137,9 +137,11 @@ export function StatusText({
 }
 
 export function ThemeSelector({ syncBackend = false }: { syncBackend?: boolean }) {
-  const { mode, setMode } = useTheme();
+  const { resolvedTheme, setMode } = useTheme();
+  const isDark = resolvedTheme === 'dark';
 
-  const handleSelect = (next: ThemeMode) => {
+  const handleToggle = () => {
+    const next: ThemeMode = isDark ? 'light' : 'dark';
     setMode(next);
     if (syncBackend) {
       apiFetch('/api/auth/preferences', {
@@ -149,39 +151,27 @@ export function ThemeSelector({ syncBackend = false }: { syncBackend?: boolean }
     }
   };
 
-  const options: Array<{ id: ThemeMode; label: string; Icon: React.ComponentType<{ className?: string }> }> = [
-    { id: 'light', label: 'Light', Icon: Sun },
-    { id: 'dark', label: 'Dark', Icon: Moon },
-    { id: 'system', label: 'System', Icon: Monitor },
-  ];
-
   return (
-    <div
-      className="inline-flex items-center rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#171C24] p-0.5"
-      role="group"
-      aria-label="Theme mode"
+    <button
+      type="button"
+      onClick={handleToggle}
+      title={isDark ? 'Night theme active — click for Light theme' : 'Light theme active — click for Night theme'}
+      aria-label={isDark ? 'Switch to light theme' : 'Switch to night theme'}
+      aria-pressed={isDark}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#171C24] hover:border-[#00B894] px-2.5 py-1.5 text-xs font-medium text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer whitespace-nowrap"
     >
-      {options.map(({ id, label, Icon }) => {
-        const active = mode === id;
-        return (
-          <button
-            key={id}
-            type="button"
-            title={`${label} theme`}
-            aria-label={`${label} theme`}
-            onClick={() => handleSelect(id)}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
-              active
-                ? 'bg-white dark:bg-[#0B0E11] text-[#111827] dark:text-[#F5F7FA] shadow-xs'
-                : 'text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F5F7FA]'
-            }`}
-          >
-            <Icon className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{label}</span>
-          </button>
-        );
-      })}
-    </div>
+      {isDark ? (
+        <>
+          <Moon className="w-3.5 h-3.5 text-[#00B894]" />
+          <span>Night</span>
+        </>
+      ) : (
+        <>
+          <Sun className="w-3.5 h-3.5 text-[#F59E0B]" />
+          <span>Light</span>
+        </>
+      )}
+    </button>
   );
 }
 

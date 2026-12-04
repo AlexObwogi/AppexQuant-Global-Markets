@@ -338,15 +338,16 @@ export async function evaluateMarketAlertsForUser(userId: string): Promise<{
   return { alerts: store.listMarketAlerts(userId), triggeredCount };
 }
 
-export async function generateDailyBriefing(userId: string) {
+export async function generateDailyBriefing(userId?: string) {
   const gateway = derivGateway.getStatus();
-  const watchlist = store.getWatchlist(userId).slice(0, 5);
+  const defaultTargets = ['R_100', 'R_75', '1HZ100V', 'frxEURUSD', 'frxXAUUSD', 'cryBTCUSD'];
+  const watchlist = userId ? store.getWatchlist(userId).slice(0, 5) : defaultTargets.slice(0, 5);
   const scans = await runSmartScan({ symbols: watchlist, granularity: 60 });
-  const trades = store.listTrades(userId);
+  const trades = userId ? store.listTrades(userId) : [];
   const today = new Date().toISOString().slice(0, 10);
   const todayTrades = trades.filter((t) => t.openedAt.startsWith(today));
   const todayPnl = todayTrades.reduce((sum, t) => sum + t.profit, 0);
-  const bots = store.listBots(userId);
+  const bots = userId ? store.listBots(userId) : [];
 
   const bullishCount = scans.results.filter((r) => r.classification === 'Bullish').length;
   const bearishCount = scans.results.filter((r) => r.classification === 'Bearish').length;

@@ -55,7 +55,7 @@ export function FeaturesPage() {
 }
 
 export function MarketsPage() {
-  const { symbols, ticks, gateway } = useMarket();
+  const { symbols, ticks, gateway, subscribeMany } = useMarket();
   const [query, setQuery] = useState('');
   const [marketFilter, setMarketFilter] = useState('ALL');
 
@@ -66,6 +66,17 @@ export function MarketsPage() {
     const matchesQ = !q || s.symbol.toLowerCase().includes(q) || s.displayName.toLowerCase().includes(q);
     return matchesMarket && matchesQ;
   });
+
+  const visibleStreamKey = filtered
+    .slice(0, 22)
+    .map((s) => s.symbol)
+    .join(',');
+
+  useEffect(() => {
+    if (visibleStreamKey) {
+      subscribeMany(visibleStreamKey.split(','));
+    }
+  }, [visibleStreamKey, subscribeMany]);
 
   return (
     <div className="mx-auto max-w-7xl px-4 sm:px-6 py-14 space-y-6">

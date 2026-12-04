@@ -7,7 +7,7 @@ import type { MarketAlertRule, SignalRecord, SmartScanResult, WatchlistGroup } f
 import { FieldInput, PrimaryButton, SecondaryButton, StatusText, Surface } from '../../components/ui/Primitives.tsx';
 
 export function AppMarketsPage() {
-  const { symbols, ticks, gateway } = useMarket();
+  const { symbols, ticks, gateway, subscribeMany } = useMarket();
   const [query, setQuery] = useState('');
   const [watchlist, setWatchlist] = useState<string[]>([]);
 
@@ -29,6 +29,17 @@ export function AppMarketsPage() {
       s.symbol.toLowerCase().includes(query.toLowerCase()) ||
       s.displayName.toLowerCase().includes(query.toLowerCase())
   );
+
+  const visibleStreamKey = filtered
+    .slice(0, 22)
+    .map((s) => s.symbol)
+    .join(',');
+
+  useEffect(() => {
+    if (visibleStreamKey) {
+      subscribeMany(visibleStreamKey.split(','));
+    }
+  }, [visibleStreamKey, subscribeMany]);
 
   return (
     <div className="space-y-6">
@@ -95,7 +106,7 @@ export function AppMarketsPage() {
 }
 
 export function WatchlistPage() {
-  const { symbols, ticks } = useMarket();
+  const { symbols, ticks, subscribeMany } = useMarket();
   const [groups, setGroups] = useState<WatchlistGroup[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string>('wl_default');
   const [newGroupName, setNewGroupName] = useState('');
@@ -125,6 +136,13 @@ export function WatchlistPage() {
 
   const currentGroup = groups.find((g) => g.id === activeGroupId) || groups[0];
   const watchlist = currentGroup?.symbols || [];
+  const watchlistKey = watchlist.join(',');
+
+  useEffect(() => {
+    if (watchlistKey) {
+      subscribeMany(watchlistKey.split(','));
+    }
+  }, [watchlistKey, subscribeMany]);
 
   const saveGroups = async (nextGroups: WatchlistGroup[]) => {
     const res = await apiFetch<{ groups: WatchlistGroup[] }>('/api/watchlists', {

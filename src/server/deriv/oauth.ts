@@ -358,10 +358,68 @@ export function classifyDerivAccountType(loginId: string, rawType?: string): 'de
   return 'real';
 }
 
-export async function fetchDerivAccountsFromApi(
+export interface DerivAccountDiscoveryResult {
+  accounts: DerivAccountInfo[];
+  identity: {
+    fullName?: string;
+    email?: string;
+    country?: string;
+  };
+}
+
+function decodeJwtPayloadUnsafe(token?: string): Record<string, unknown> | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const parsed = JSON.parse(json) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function pickNonEmptyString(...candidates: unknown[]): string | undefined {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractIdentityFromRecord(record: Record<string, unknown> | null | undefined): {
+  fullName?: string;
+  email?: string;
+  country?: string;
+} {
+  if (!record) return {};
+  const firstName = pickNonEmptyString(record.first_name, record.given_name);
+  const lastName = pickNonEmptyString(record.last_name, record.family_name);
+  const combinedName = firstName && lastName ? `${firstName} ${lastName}` : firstName || lastName;
+  const fullName = pickNonEmptyString(
+    record.fullname,
+    record.full_name,
+    record.name,
+    combinedName,
+    record.nickname,
+    record.account_nickname,
+    record.preferred_username
+  );
+  const email = pickNonEmptyString(record.email);
+  const country = pickNonEmptyString(record.country, record.residence, record.country_code);
+  return {
+    ...(fullName ? { fullName } : {}),
+    ...(email && email.includes('@') ? { email: email.toLowerCase() } : {}),
+    ...(country ? { country: country.toUpperCase().slice(0, 6) } : {}),
+  };
+}
+
+export async function fetchDerivAccountsWithIdentityFromApi(
   accessToken: string,
   apiBaseUrl: string
-): Promise<DerivAccountInfo[]> {
+): Promise<DerivAccountDiscoveryResult> {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -384,21 +442,23 @@ export async function fetchDerivAccountsFromApi(
         throw err;
       }
 
-      const json = (await resp.json()) as {
-        data?: Array<{
-          account_id?: string;
-          loginid?: string;
-          account_type?: string;
-          currency?: string;
-          balance?: number | string;
-          landing_company?: string;
-          status?: string;
-          is_virtual?: boolean | number;
-        }>;
+      const json = (await resp.json()) as Record<string, unknown> & {
+        data?: Array<
+          Record<string, unknown> & {
+            account_id?: string;
+            loginid?: string;
+            account_type?: string;
+            currency?: string;
+            balance?: number | string;
+            landing_company?: string;
+            status?: string;
+            is_virtual?: boolean | number;
+          }
+        >;
       };
 
       const rows = Array.isArray(json?.data) ? json.data : [];
-      return rows.map((row, idx) => {
+      const accounts: DerivAccountInfo[] = rows.map((row, idx) => {
         const loginId = String(row.account_id || row.loginid || '');
         const inferredType = row.is_virtual ? 'demo' : classifyDerivAccountType(loginId, row.account_type);
         return {
@@ -412,6 +472,24 @@ export async function fetchDerivAccountsFromApi(
           lastSyncedAt: new Date().toISOString(),
         };
       });
+
+      const rootId = extractIdentityFromRecord(json);
+      let rowId: { fullName?: string; email?: string; country?: string } = {};
+      for (const r of rows) {
+        const candidate = extractIdentityFromRecord(r);
+        if (!rowId.fullName && candidate.fullName) rowId.fullName = candidate.fullName;
+        if (!rowId.email && candidate.email) rowId.email = candidate.email;
+        if (!rowId.country && candidate.country) rowId.country = candidate.country;
+      }
+
+      return {
+        accounts,
+        identity: {
+          fullName: rootId.fullName || rowId.fullName,
+          email: rootId.email || rowId.email,
+          country: rootId.country || rowId.country,
+        },
+      };
     } catch (err: unknown) {
       lastError = err instanceof Error ? err : new Error('Deriv account discovery network error.');
       if (attempt === 0) {
@@ -421,6 +499,41 @@ export async function fetchDerivAccountsFromApi(
     }
   }
   throw lastError || new Error('Deriv account discovery failed.');
+}
+
+export async function fetchDerivAccountsFromApi(
+  accessToken: string,
+  apiBaseUrl: string
+): Promise<DerivAccountInfo[]> {
+  const result = await fetchDerivAccountsWithIdentityFromApi(accessToken, apiBaseUrl);
+  return result.accounts;
+}
+
+async function fetchDerivUserInfoBestEffort(
+  accessToken: string,
+  authUrl: string
+): Promise<{ fullName?: string; email?: string; country?: string }> {
+  if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+    return {};
+  }
+  try {
+    const userinfoUrl = new URL('/oauth2/userinfo', authUrl).toString();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1800);
+    const resp = await fetch(userinfoUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
+    if (!resp.ok) return {};
+    const payload = (await resp.json()) as Record<string, unknown>;
+    return extractIdentityFromRecord(payload);
+  } catch {
+    return {};
+  }
 }
 
 export async function mintDerivOtpWebSocketUrl(params: {
@@ -588,6 +701,7 @@ export async function exchangeDerivAuthorizationCode(params: {
 
   const tokenJson = (await tokenResp.json()) as {
     access_token?: string;
+    id_token?: string;
     expires_in?: number;
     token_type?: string;
     scope?: string;
@@ -608,9 +722,9 @@ export async function exchangeDerivAuthorizationCode(params: {
     throw new Error(`Deriv OAuth token response missing access_token. [Ref: ${tx.correlationId}]`);
   }
 
-  let accounts: DerivAccountInfo[];
+  let discovery: DerivAccountDiscoveryResult;
   try {
-    accounts = await fetchDerivAccountsFromApi(tokenJson.access_token, cfg.apiBaseUrl);
+    discovery = await fetchDerivAccountsWithIdentityFromApi(tokenJson.access_token, cfg.apiBaseUrl);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Account discovery failed.';
     store.addOAuthAttempt({
@@ -627,8 +741,27 @@ export async function exchangeDerivAuthorizationCode(params: {
     throw new Error(`${msg} [Ref: ${tx.correlationId}]`);
   }
 
+  const accounts = discovery.accounts;
   if (accounts.length === 0) {
     throw new Error(`Deriv returned zero trading accounts for this authorization. [Ref: ${tx.correlationId}]`);
+  }
+
+  const jwtIdentity = {
+    ...extractIdentityFromRecord(decodeJwtPayloadUnsafe(tokenJson.access_token)),
+    ...extractIdentityFromRecord(decodeJwtPayloadUnsafe(tokenJson.id_token)),
+  };
+  let resolvedIdentity = {
+    fullName: discovery.identity.fullName || jwtIdentity.fullName,
+    email: discovery.identity.email || jwtIdentity.email,
+    country: discovery.identity.country || jwtIdentity.country,
+  };
+  if (!resolvedIdentity.fullName) {
+    const userInfo = await fetchDerivUserInfoBestEffort(tokenJson.access_token, cfg.authUrl);
+    resolvedIdentity = {
+      fullName: resolvedIdentity.fullName || userInfo.fullName,
+      email: resolvedIdentity.email || userInfo.email,
+      country: resolvedIdentity.country || userInfo.country,
+    };
   }
 
   const preferred = accounts.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') || accounts[0];
@@ -652,22 +785,22 @@ export async function exchangeDerivAuthorizationCode(params: {
     const now = new Date().toISOString();
     const newId = generateId('usr');
     const normalizedLogin = preferred.loginId.toLowerCase().replace(/[^a-z0-9_-]/g, '');
-    const syntheticEmail = `deriv_${normalizedLogin || newId}@deriv.quantis.app`;
+    const accountEmail = resolvedIdentity.email || `deriv_${normalizedLogin || newId}@deriv.quantis.app`;
     const adminAllowList = (process.env.ADMIN_EMAILS || '')
       .split(',')
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
-    const role: UserRole = adminAllowList.includes(syntheticEmail) ? 'SUPER_ADMIN' : 'USER';
+    const role: UserRole = adminAllowList.includes(accountEmail) ? 'SUPER_ADMIN' : 'USER';
 
     user = store.upsertUser({
       id: newId,
-      email: syntheticEmail,
-      fullName: `Deriv Trader (${preferred.loginId})`,
+      email: accountEmail,
+      fullName: resolvedIdentity.fullName || 'Trader',
       role,
       status: 'ACTIVE',
       emailVerified: true,
       mfaEnabled: false,
-      country: 'GLOBAL',
+      country: resolvedIdentity.country || 'GLOBAL',
       passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
       createdAt: now,
       updatedAt: now,
@@ -685,8 +818,12 @@ export async function exchangeDerivAuthorizationCode(params: {
     });
   } else {
     targetUserId = user.id;
-    store.upsertUser({
+    const isGenericFallback =
+      user.fullName === 'Trader' || user.fullName.startsWith('Deriv Trader (');
+    user = store.upsertUser({
       ...user,
+      fullName: isGenericFallback && resolvedIdentity.fullName ? resolvedIdentity.fullName : user.fullName,
+      country: user.country === 'GLOBAL' && resolvedIdentity.country ? resolvedIdentity.country : user.country,
       lastLoginAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });

@@ -13,6 +13,7 @@ import {
 } from '../src/server/deriv/oauth.ts';
 import { derivGateway } from '../src/server/deriv/gateway.ts';
 import { resolveDerivOAuthScopes } from '../src/server/deriv/scopes.ts';
+import { generateId, signSessionToken } from '../src/server/services/crypto.ts';
 import streamHandler from '../api/deriv/stream.ts';
 import { evaluateMarketAlertsForUser, evaluateSignalsLifecycle, isWithinQuietHours } from '../src/server/services/marketIntelligence.ts';
 
@@ -565,5 +566,241 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     rpcSpy.mockRestore();
     (derivGateway as unknown as { ws: unknown }).ws = prevWs;
   });
+
+  it('uses Deriv Options WS v1 schemas (underlying_symbol, no product_type=basic), exposes /api/market/config, and strictly bounds serverless SSE streams', async () => {
+    const sentPayloads: Record<string, unknown>[] = [];
+    const prevWs = (derivGateway as unknown as { ws: unknown }).ws;
+    (derivGateway as unknown as { ws: { readyState: number } }).ws = { readyState: 1 };
+    const rpcSpy = vi
+      .spyOn(derivGateway as unknown as { sendRpc: (p: Record<string, unknown>) => Promise<Record<string, unknown>> }, 'sendRpc')
+      .mockImplementation(async (payload) => {
+        sentPayloads.push(payload);
+        if (payload.active_symbols) {
+          return {
+            active_symbols: [
+              {
+                underlying_symbol: 'frxEURUSD',
+                underlying_symbol_name: 'EUR/USD',
+                market: 'forex',
+                submarket: 'major_pairs',
+                pip_size: 0.0001,
+                exchange_is_open: 1,
+              },
+              {
+                underlying_symbol: 'cryBTCUSD',
+                underlying_symbol_name: 'BTC/USD',
+                market: 'cryptocurrency',
+                submarket: 'non_stable_coin',
+                pip_size: 0.01,
+                exchange_is_open: 1,
+              },
+            ],
+          };
+        }
+        if (payload.contracts_for) {
+          return { contracts_for: { available: [{ contract_type: 'CALL' }] } };
+        }
+        if (payload.proposal) {
+          return { proposal: { id: 'prop_v1_1', ask_price: 10, payout: 19.5 } };
+        }
+        return { subscription: { id: 'sub_mock' } };
+      });
+
+    await (derivGateway as unknown as { bootstrapFeed: () => Promise<void> }).bootstrapFeed();
+    const activeCall = sentPayloads.find((p) => p.active_symbols !== undefined);
+    expect(activeCall).toEqual({ active_symbols: 'brief' });
+    expect(activeCall?.product_type).toBeUndefined();
+
+    const parsedSymbols = derivGateway.getActiveSymbols();
+    expect(parsedSymbols.some((s) => s.symbol === 'frxEURUSD' && s.displayName === 'EUR/USD' && s.pip === 0.0001)).toBe(true);
+    expect(parsedSymbols.some((s) => s.symbol === 'cryBTCUSD' && s.marketDisplayName === 'Cryptocurrencies')).toBe(true);
+
+    const contracts = await derivGateway.getContractsFor('R_100', 'USD');
+    expect(contracts).toHaveLength(1);
+    const cfCall = sentPayloads.find((p) => p.contracts_for !== undefined);
+    expect(cfCall).toEqual({ contracts_for: 'R_100' });
+
+    const proposal = await derivGateway.getPriceProposal({
+      symbol: 'R_100',
+      contractType: 'CALL',
+      stake: 10,
+      duration: 5,
+      durationUnit: 't',
+      currency: 'USD',
+    });
+    expect(proposal.id).toBe('prop_v1_1');
+    const propCall = sentPayloads.find((p) => p.proposal === 1);
+    expect(propCall?.underlying_symbol).toBe('R_100');
+    expect(propCall?.symbol).toBeUndefined();
+
+    rpcSpy.mockRestore();
+    (derivGateway as unknown as { ws: unknown }).ws = prevWs;
+
+    // Market config endpoint provides public browser WS URL
+    const cfgRes = await reqJson('/api/market/config');
+    expect(cfgRes.status).toBe(200);
+    expect(cfgRes.json.publicWsUrl).toBe('wss://api.derivws.com/trading/v1/options/ws/public');
+
+    // Bounded SSE on Express /api/deriv/stream terminates cleanly well before 30s
+    const sseStart = Date.now();
+    const sseRes = await originalFetch(`${baseUrl}/api/deriv/stream?format=sse&bounded=1&windowMs=250&symbol=R_100`);
+    const sseBody = await sseRes.text();
+    const elapsedMs = Date.now() - sseStart;
+    expect(sseRes.status).toBe(200);
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(sseBody).toContain('event: reconnect');
+    expect(sseBody).toContain('bounded_serverless_window');
+
+    // Vercel WS upgrade rejection returns 426 with direct publicWsUrl
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    let upgradeStatus = 0;
+    let upgradePayload: Record<string, unknown> = {};
+    await streamHandler(
+      { headers: { upgrade: 'websocket', connection: 'Upgrade' }, query: {}, on: vi.fn() } as any,
+      {
+        status: (code: number) => {
+          upgradeStatus = code;
+          return {
+            json: (obj: Record<string, unknown>) => {
+              upgradePayload = obj;
+            },
+          };
+        },
+        setHeader: vi.fn(),
+        headersSent: false,
+      } as any
+    );
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+
+    expect(upgradeStatus).toBe(426);
+    expect(upgradePayload.publicWsUrl).toBe('wss://api.derivws.com/trading/v1/options/ws/public');
+  });
+
+  it('allows public unauthenticated access to intelligence scanner & daily briefing, extracts real Deriv identity without placeholder names, and provides direct Deriv Cashier links', async () => {
+    // Public intelligence endpoints succeed with 200 without auth headers/cookies
+    const scannerRes = await reqJson('/api/intelligence/scanner?timeframe=60&limit=5');
+    expect(scannerRes.status).toBe(200);
+    expect(Array.isArray(scannerRes.json.results)).toBe(true);
+
+    const smartScanRes = await reqJson('/api/intelligence/smart-scan', {
+      method: 'POST',
+      body: { symbols: ['R_100'], granularity: 60 },
+    });
+    expect(smartScanRes.status).toBe(200);
+    expect(Array.isArray(smartScanRes.json.results)).toBe(true);
+
+    const briefingRes = await reqJson('/api/intelligence/briefing');
+    expect(briefingRes.status).toBe(200);
+    expect(briefingRes.json.briefing).toBeTruthy();
+
+    // Real identity extraction from Deriv JWT / accounts payload (no fabricated "Deriv Trader (CR...)")
+    const jwtPayload = Buffer.from(
+      JSON.stringify({
+        sub: 'deriv_user_99',
+        email: 'amara.osei@example.com',
+        name: 'Amara Osei',
+        country: 'GH',
+      })
+    ).toString('base64url');
+    const mockJwt = `eyJhbGciOiJub25lIn0.${jwtPayload}.sig`;
+
+    const initNamed = initiateDerivOAuth({
+      origin: 'https://ais-pre-example.run.app',
+      action: 'connect',
+      destination: '/app',
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/oauth2/token')) {
+        return new Response(
+          JSON.stringify({
+            access_token: mockJwt,
+            expires_in: 3600,
+            token_type: 'Bearer',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ account_id: 'CR99881', account_type: 'real', currency: 'USD', balance: 250, status: 'ACTIVE' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input);
+    }) as typeof fetch;
+
+    const namedExchange = await exchangeDerivAuthorizationCode({
+      code: 'named_code',
+      state: initNamed.state!,
+      origin: 'https://ais-pre-example.run.app',
+    });
+    expect(namedExchange.user.fullName).toBe('Amara Osei');
+    expect(namedExchange.user.email).toBe('amara.osei@example.com');
+    expect(namedExchange.user.country).toBe('GH');
+    expect(namedExchange.user.fullName).not.toContain('Deriv Trader');
+
+    // Without identity claims, fallback stays neutral 'Trader' (never 'Deriv Trader (CR...)')
+    const initAnon = initiateDerivOAuth({
+      origin: 'https://ais-pre-example.run.app',
+      action: 'connect',
+      destination: '/app',
+    });
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/oauth2/token')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'opaque_deriv_token_no_claims',
+            expires_in: 3600,
+            token_type: 'Bearer',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ account_id: 'CR77661', account_type: 'real', currency: 'USD', balance: 100, status: 'ACTIVE' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input);
+    }) as typeof fetch;
+
+    const anonExchange = await exchangeDerivAuthorizationCode({
+      code: 'anon_code',
+      state: initAnon.state!,
+      origin: 'https://ais-pre-example.run.app',
+    });
+    expect(anonExchange.user.fullName).toBe('Trader');
+    expect(anonExchange.user.fullName).not.toContain('Deriv Trader');
+
+    // Wallet summary returns official direct Deriv Cashier handoff URLs
+    const walletSessionToken = signSessionToken({
+      sid: generateId('sid'),
+      userId: namedExchange.userId,
+      email: namedExchange.user.email,
+      role: namedExchange.user.role,
+      mfaVerified: true,
+      csrfToken: generateId('csrf'),
+      iat: Date.now(),
+      exp: Date.now() + 60_000,
+    });
+    const walletRes = await reqJson('/api/wallet/summary', { token: walletSessionToken });
+    expect(walletRes.status).toBe(200);
+    const cashierMap = walletRes.json.cashierUrls as Record<string, { deposit: string; withdrawal: string; transfer: string }>;
+    const cashierUrls = cashierMap['CR99881'];
+    expect(cashierUrls.deposit).toContain('https://app.deriv.com/cashier/deposit?account=CR99881');
+    expect(cashierUrls.withdrawal).toContain('https://app.deriv.com/cashier/withdrawal?account=CR99881');
+    expect(cashierUrls.transfer).toContain('https://app.deriv.com/cashier/account-transfer?account=CR99881');
+  });
 });
+
 

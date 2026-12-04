@@ -358,9 +358,7 @@ export function AppLayout() {
               )}
             </Link>
 
-            <div className="hidden sm:block">
-              <ThemeSelector syncBackend />
-            </div>
+            <ThemeSelector syncBackend />
           </div>
         </header>
 

@@ -106,9 +106,21 @@ export function getEligibleFundingMethods(countryCode: string, currency = 'USD')
 }
 
 export function resolveCashierHandoffUrl(accountLoginId: string, action: 'deposit' | 'withdrawal' | 'transfer'): string {
-  const base = (process.env.VITE_DERIV_DEPOSIT_URL || 'https://home.deriv.com').replace(/\/+$/, '');
   const pathSegment = action === 'withdrawal' ? 'cashier/withdrawal' : action === 'transfer' ? 'cashier/account-transfer' : 'cashier/deposit';
-  return `${base}/${pathSegment}?account=${encodeURIComponent(accountLoginId)}`;
+  const configuredOverride =
+    action === 'withdrawal'
+      ? process.env.VITE_DERIV_WITHDRAW_URL?.trim()
+      : action === 'transfer'
+        ? process.env.VITE_DERIV_TRANSFER_URL?.trim()
+        : process.env.VITE_DERIV_DEPOSIT_URL?.trim();
+
+  if (configuredOverride) {
+    const clean = configuredOverride.replace(/\/+$/, '');
+    const url = clean.includes('cashier') ? clean : `${clean}/${pathSegment}`;
+    return `${url}${url.includes('?') ? '&' : '?'}account=${encodeURIComponent(accountLoginId)}`;
+  }
+
+  return `https://app.deriv.com/${pathSegment}?account=${encodeURIComponent(accountLoginId)}`;
 }
 
 export function getWalletSummaryForUser(userId: string): WalletAccountSummary[] {

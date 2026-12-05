@@ -960,6 +960,31 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     }
   });
 
+  it('never sends manual buys or sales when durable trade storage is unavailable', async () => {
+    const reg = await reqJson('/api/auth/register', {
+      method: 'POST', body: { email: 'trade-safety@quantis.test', password: 'Password123', fullName: 'Safety Test' },
+    });
+    const userId = String((reg.json.user as { id: string }).id);
+    const token = String(reg.json.accessToken);
+    store.setDerivConnection({
+      userId, primaryLoginId: 'VRTC_TEST', activeLoginId: 'VRTC_TEST', accessToken: 'test-token', scopes: ['trade'],
+      status: 'CONNECTED', expiresAt: new Date(Date.now() + 3600_000).toISOString(), lastSyncedAt: new Date().toISOString(),
+      accounts: [{ loginId: 'VRTC_TEST', accountType: 'demo', currency: 'USD', balance: 500, landingCompany: 'virtual', status: 'ACTIVE', isActive: true, lastSyncedAt: new Date().toISOString() }],
+    });
+    vi.spyOn(dbClient, 'getPrismaClient').mockReturnValue(null);
+    const buy = vi.spyOn(derivGateway, 'executeContractOrder');
+    const sell = vi.spyOn(derivGateway, 'sellOpenContract');
+    const result = await reqJson('/api/trade/execute', { method: 'POST', token, body: {
+      symbol: 'R_100', contractType: 'CALL', stake: 10, duration: 5, durationUnit: 't', accountLoginId: 'VRTC_TEST', idempotencyKey: 'test-order-key-12345',
+    } });
+    expect(result.json.code).toBe('TRADE_STORAGE_UNAVAILABLE');
+    expect(buy).not.toHaveBeenCalled();
+    store.cacheTrade({ id: 'sale-test', userId, accountLoginId: 'VRTC_TEST', accountMode: 'demo', symbol: 'R_100', contractType: 'CALL', contractId: '123', stake: 10, payout: 19, profit: 0, status: 'OPEN', executionSource: 'MANUAL', openedAt: new Date().toISOString() });
+    const sale = await reqJson('/api/trade/sell', { method: 'POST', token, body: { tradeId: 'sale-test' } });
+    expect(sale.json.code).toBe('TRADE_STORAGE_UNAVAILABLE');
+    expect(sell).not.toHaveBeenCalled();
+  });
+
   it('settles OPEN manual trades via server-only proposal_open_contract OTP socket', async () => {
     const reg = await reqJson('/api/auth/register', {
       method: 'POST',
@@ -1035,6 +1060,11 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     const mintSpy = vi
       .spyOn(derivGateway, 'mintAuthenticatedWsUrl')
       .mockResolvedValue(`ws://127.0.0.1:${wssAddr.port}`);
+
+    const tx = { trade: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) } };
+    vi.spyOn(dbClient, 'getPrismaClient').mockReturnValue({
+      $transaction: async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
+    } as never);
 
     try {
       const settled = await settleOpenTradesOnce();

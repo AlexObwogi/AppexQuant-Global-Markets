@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: quantis-backend
+    runtime: node
+    plan: 0.5c-512mb
+    numInstances: 1
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    # A disk forces Render to stop the old instance before starting the new one,
+    # preserving the exclusive PostgreSQL worker lock during deploys.
+    disk:
+      name: deploy-serialization
+      mountPath: /var/quantis-deploy-serialization
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: 24.11.1
+      - key: NODE_ENV
+        value: production
+      - key: APP_URL
+        value: https://appex-quant-global-markets.vercel.app
+      - key: FRONTEND_ORIGIN
+        value: https://appex-quant-global-markets.vercel.app
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: DERIV_CLIENT_ID
+        sync: false
+      - key: DERIV_REDIRECT_URI
+        sync: false

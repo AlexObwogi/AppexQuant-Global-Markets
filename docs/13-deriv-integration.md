@@ -11,6 +11,14 @@ AppExQuant integrates natively with Deriv via OAuth 2.0 PKCE and WebSocket marke
 > **Canonical Deriv Registration**: Register `https://<MY_PRODUCTION_DOMAIN>/api/auth/deriv/callback` in the Deriv Developer Portal with exact path parity (no trailing `/`) and set `DERIV_REDIRECT_URI=https://<MY_PRODUCTION_DOMAIN>/api/auth/deriv/callback` on the backend.
 > **Proxy Configuration**: Set `TRUST_PROXY_HOPS=2` (default) when deploying Express behind Vercel rewrites plus a managed Node host proxy so `req.ip` resolves the real client IP for anonymous rate limits.
 
+## Render backend deployment
+
+The root `render.yaml` prepares a paid, single-instance Render web service. Connect this repository in Render using a Blueprint and select the branch containing the Blueprint. Supply the requested environment variables in Render's setup screen; Vercel environment variables are not automatically copied to Render. Use the existing production `DATABASE_URL`, `SESSION_SECRET`, `DERIV_CLIENT_ID`, and `DERIV_REDIRECT_URI` values. The same `SESSION_SECRET` is required to decrypt existing data and preserve sessions. `DIRECT_URL` must be a direct or session-pooled PostgreSQL connection to the same database, not a transaction pooler. Ensure the database schema is already provisioned and the database is reachable from Render before deploying.
+
+The Blueprint includes a 1 GB paid disk solely to make Render stop the old instance before starting a replacement. Render's normal zero-downtime deploys overlap instances, which conflicts with the backend's exclusive worker lock. This causes downtime during deploys and restarts; the disk does not replace PostgreSQL. Automatic deploys are disabled. Do not scale this service to multiple instances or run another production worker against the same database.
+
+After Render reports the service healthy, replace the example backend origin in all four `vercel.json` rewrites with the service's actual HTTPS origin and deploy the Vercel frontend. Keep paths unchanged. Verify `/api/health`, `/api/auth/session`, and the OAuth start and callback routes through the public frontend domain, then test a real Deriv sign-in. Register the exact frontend callback URI with Deriv; the Render hostname is not the callback domain. Configure any needed optional settings, such as `DERIV_OAUTH_SCOPES` and partner attribution variables, separately in Render.
+
 ```mermaid
 sequenceDiagram
     participant User

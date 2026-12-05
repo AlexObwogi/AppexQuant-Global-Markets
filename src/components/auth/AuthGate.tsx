@@ -397,7 +397,12 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
     [apiFetch, dispatch]
   );
 
-  const handleSignOut = useCallback(() => {
+  const handleSignOut = useCallback(async () => {
+    const response = await apiFetch('/api/auth/logout', { method: 'POST' });
+    if (!response.ok) {
+      setErrorMessage('Unable to sign out. Please try again.');
+      return;
+    }
     localStorage.removeItem('deriv_access_token');
     localStorage.removeItem('deriv_oauth_token');
     localStorage.removeItem('deriv_session');
@@ -405,7 +410,7 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
     derivAuthService.logout();
     dispatch({ type: 'SET_USER_PROFILE', payload: null });
     dispatch({ type: 'SET_ROUTE', payload: 'landing' });
-  }, [dispatch]);
+  }, [apiFetch, dispatch]);
 
   // Active milestone and radiant sun-burst tracking at 30%, 60%, 90%, 100%
   const [activeMilestoneStage, setActiveMilestoneStage] = useState(0);
@@ -428,7 +433,7 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
       accountType?: string;
     }) => {
       const accountId = userData.accountId || userData.id;
-      const role = userData.role || (userData.email === 'obwogialex728@gmail.com' ? 'SUPER_ADMIN' : 'USER');
+      const role = userData.role || 'USER';
       const currency = userData.currency || 'USD';
       const balanceAmount = typeof userData.balance === 'number' ? userData.balance : 0;
       const displayName = userData.fullName || userData.displayName || accountId;
@@ -454,10 +459,6 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
         sessionStorage.setItem('deriv_user_balance', String(balanceAmount));
         sessionStorage.setItem('deriv_session', sessionJson);
         localStorage.setItem('deriv_session', sessionJson);
-        if (userData.token) {
-          localStorage.setItem('deriv_access_token', userData.token);
-          localStorage.setItem('deriv_oauth_token', userData.token);
-        }
       }
 
       dispatch({
@@ -574,52 +575,15 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
       return;
     }
 
-    if (token1) {
+    if (token1 || acct1) {
       callbackHandledRef.current = true;
-      setIsAuthorizing(true);
-      setAuthStatusMessage('Verifying account credentials...');
       window.history.replaceState({}, document.title, window.location.pathname);
-
-      (async () => {
-        try {
-          const profile = await derivAuthService.authorize(token1);
-          if (profile) {
-            const targetAccountId = profile.loginid || acct1;
-            if (!targetAccountId) {
-              throw new Error('No valid account identifier returned from broker authorization.');
-            }
-
-            localStorage.setItem('deriv_access_token', token1);
-            if (acct1) localStorage.setItem('deriv_account_id', acct1);
-
-            await apiFetch('/api/auth/deriv/token-login', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ apiToken: token1 }),
-            }).catch(() => null);
-
-            establishUserSession({
-              id: targetAccountId,
-              accountId: targetAccountId,
-              token: token1,
-              email: profile.email,
-              fullName: profile.fullname,
-              balance: profile.balance,
-              currency: profile.currency || 'USD',
-              accountType: profile.is_virtual ? 'demo' : (targetAccountId.startsWith('VR') ? 'demo' : 'real'),
-            });
-            setIsAuthorizing(false);
-            return;
-          }
-        } catch (e: any) {
-          setErrorMessage(e?.message || 'Deriv OAuth token authorization failed.');
-          setIsAuthorizing(false);
-        }
-      })();
+      setErrorMessage('Please sign in again using the secure Deriv login.');
+      setIsAuthorizing(false);
       return;
     }
 
-    if (connection === 'success') {
+    if (connection === 'success' || searchParams.get('oauth') === 'success') {
       callbackHandledRef.current = true;
       setIsAuthorizing(true);
       setAuthStatusMessage('Setting up your trading connection...');
@@ -667,37 +631,9 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
         }
       }
 
-      // Rehydrate ONLY if a valid, verified token exists in storage
-      if (typeof window !== 'undefined' && !isCancelled) {
-        const savedToken = localStorage.getItem('deriv_access_token') || localStorage.getItem('deriv_oauth_token');
-        if (savedToken) {
-          try {
-            const profile = await derivAuthService.authorize(savedToken);
-            if (profile && !isCancelled) {
-              await apiFetch('/api/auth/deriv/token-login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ apiToken: savedToken }),
-              }).catch(() => null);
-
-              establishUserSession({
-                id: profile.loginid,
-                accountId: profile.loginid,
-                token: savedToken,
-                email: profile.email,
-                fullName: profile.fullname,
-                balance: profile.balance,
-                currency: profile.currency || 'USD',
-                accountType: profile.is_virtual ? 'demo' : (profile.loginid.startsWith('VR') ? 'demo' : 'real'),
-              });
-              if (!isCancelled) setIsAuthorizing(false);
-              return;
-            }
-          } catch {
-            localStorage.removeItem('deriv_access_token');
-            localStorage.removeItem('deriv_oauth_token');
-          }
-        }
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('deriv_access_token');
+        localStorage.removeItem('deriv_oauth_token');
       }
 
       if (!isCancelled) setIsAuthorizing(false);

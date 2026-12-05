@@ -3,7 +3,7 @@
  * Validates Security Controls, Role RBAC, MFA, Encryption, Session Tokens, and Privilege Boundaries
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   createSessionToken,
   verifySessionToken,
@@ -22,6 +22,12 @@ import { hasPermission, isHighRiskPermission } from '../src/utils/auth';
 import { UserRole, UserPermission } from '../src/types/user';
 
 describe('Security Hardening & Privilege Boundaries Test Suite', () => {
+  beforeEach(() => {
+    vi.stubEnv('SESSION_SECRET', 'test-only-session-secret-not-for-production');
+    vi.stubEnv('JWT_SECRET', 'test-only-jwt-secret-not-for-production');
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
   const defaultPolicy = {
     maxDailyDrawdownPct: 5.0,
     maxPositionSizeLots: 5.0,

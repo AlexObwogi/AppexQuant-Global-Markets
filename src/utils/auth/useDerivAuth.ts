@@ -3,10 +3,9 @@
  * Manages high-entropy PKCE state, gateway redirection, and authorization token exchange.
  */
 
-import { useState, useCallback, useEffect } from 'react';
-import { generateCodeVerifier, deriveCodeChallenge, setEncryptedCookie, getEncryptedCookie, removeCookie } from './pkce.ts';
+import { useState, useCallback } from 'react';
+import { removeCookie } from './pkce.ts';
 import { derivAuthService } from '../../services/deriv/authService.ts';
-import { buildAuthUrl, buildLoginGatewayUrl, DERIV_OAUTH_SCOPE } from '../../services/oauthService.ts';
 
 export interface DerivAuthResult {
   token: string;
@@ -27,15 +26,6 @@ export function useDerivAuth() {
   const [authStatusMessage, setAuthStatusMessage] = useState<string | null>(null);
   const [storedToken, setStoredToken] = useState<string | null>(null);
 
-  // Check existing encrypted cookie on mount
-  useEffect(() => {
-    getEncryptedCookie('deriv_oauth_token').then((token) => {
-      if (token) {
-        setStoredToken(token);
-      }
-    });
-  }, []);
-
   const clearError = useCallback(() => {
     setAuthError(null);
   }, []);
@@ -53,20 +43,7 @@ export function useDerivAuth() {
     );
 
     try {
-      const verifier = await generateCodeVerifier(64);
-      const challenge = await deriveCodeChallenge(verifier);
-
-      // Persist verifier in session and local storage for retrieval during callback
-      try {
-        sessionStorage.setItem('deriv_pkce_verifier', verifier);
-        localStorage.setItem('deriv_pkce_verifier', verifier);
-      } catch (err) {
-        console.warn('Storage warning for PKCE verifier:', err);
-      }
-
-      const redirectUrl = `/api/auth/deriv/login?action=${action}&code_challenge=${encodeURIComponent(
-        challenge
-      )}&code_verifier=${encodeURIComponent(verifier)}&destination=${encodeURIComponent(destination)}`;
+      const redirectUrl = `/api/auth/deriv/login?action=${action}&destination=${encodeURIComponent(destination)}`;
 
       // Allow UI status indicator to display briefly before browser navigation
       setTimeout(() => {
@@ -87,13 +64,7 @@ export function useDerivAuth() {
     setAuthStatusMessage('Retrieving code verifier and exchanging authorization code...');
 
     try {
-      // Retrieve locally stored code verifier
-      const storedVerifier = 
-        sessionStorage.getItem('deriv_pkce_verifier') || 
-        localStorage.getItem('deriv_pkce_verifier') || 
-        '';
-
-      const response = await fetch(`/api/auth/deriv/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state || '')}&verifier=${encodeURIComponent(storedVerifier)}`, {
+      const response = await fetch(`/api/auth/deriv/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state || '')}`, {
         headers: { 'Accept': 'application/json' }
       });
 
@@ -132,7 +103,7 @@ export function useDerivAuth() {
         const statusJson = await statusRes.json();
         if (statusJson.success && statusJson.data?.connected) {
           accountId = statusJson.data.derivAccountId;
-          token = statusJson.data.token || localStorage.getItem('deriv_access_token');
+          token = '';
           currency = statusJson.data.currency || 'USD';
           balance = statusJson.data.balance ?? 0;
           accountType = statusJson.data.accountType || (accountId.startsWith('VR') ? 'demo' : 'real');
@@ -141,22 +112,6 @@ export function useDerivAuth() {
 
       if (!accountId) {
         throw new Error(backendErrorMessage || 'Could not retrieve authorized Deriv account credentials.');
-      }
-
-      // Persist in encrypted cookie (30 days expiration)
-      if (token) {
-        await setEncryptedCookie('deriv_oauth_token', token, 86400 * 30);
-        await setEncryptedCookie('deriv_account_id', accountId, 86400 * 30);
-        setStoredToken(token);
-      }
-
-      // Authorize with WebSocket engine
-      if (token) {
-        try {
-          await derivAuthService.authorize(token);
-        } catch (wsErr) {
-          console.warn('WebSocket authorization warning:', wsErr);
-        }
       }
 
       // Persist user profile attributes in sessionStorage

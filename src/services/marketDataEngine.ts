@@ -12,7 +12,7 @@ import {
   DataQualityState,
   MarketMessageMetadata,
 } from '../types/marketData.ts';
-import { DerivWebSocketManager } from './deriv/DerivWebSocketManager.ts';
+import { DerivWebSocketManager, derivWs } from './deriv/DerivWebSocketManager.ts';
 
 export class MarketDataEngine implements MarketDataProvider {
   readonly providerName = 'AppexQuant-MultiSource-Engine';
@@ -27,7 +27,7 @@ export class MarketDataEngine implements MarketDataProvider {
   private staledetectThresholdMs = 10000; // 10 seconds without tick = STALE
 
   constructor(derivWsInstance?: DerivWebSocketManager) {
-    this.derivWs = derivWsInstance || new DerivWebSocketManager();
+    this.derivWs = derivWsInstance || derivWs;
     this.startStaleMonitor();
   }
 
@@ -183,54 +183,11 @@ export class MarketDataEngine implements MarketDataProvider {
       return existing;
     }
 
-    // Generate or fetch fresh quote
-    const base = normSymbol.includes('XAU') ? 2338.20 : normSymbol.includes('EUR') ? 1.08450 : 1.27500;
-    const quote = this.validateAndNormalizeQuote(normSymbol, base, base + 0.0002);
-    if (!quote) {
-      throw new Error(`Unable to obtain valid quote for ${normSymbol}`);
-    }
-    return quote;
+    throw new Error(`A live quote for ${normSymbol} is not available yet.`);
   }
 
   async getHistoricalBars(symbol: string, timeframe: string, count = 50): Promise<MarketBar[]> {
-    const normSymbol = symbol.toUpperCase();
-    const now = Date.now();
-    const tfMs = timeframe === '1M' ? 60000 : timeframe === '5M' ? 300000 : timeframe === '15M' ? 900000 : 3600000;
-    
-    const bars: MarketBar[] = [];
-    let basePrice = normSymbol.includes('XAU') ? 2330.00 : normSymbol.includes('EUR') ? 1.08200 : 1.27000;
-
-    for (let i = count; i >= 0; i--) {
-      const time = now - i * tfMs;
-      const variation = (Math.random() - 0.48) * (normSymbol.includes('XAU') ? 4 : 0.001);
-      const open = basePrice;
-      const close = open + variation;
-      const high = Math.max(open, close) + Math.random() * (normSymbol.includes('XAU') ? 2 : 0.0005);
-      const low = Math.min(open, close) - Math.random() * (normSymbol.includes('XAU') ? 2 : 0.0005);
-      basePrice = close;
-
-      bars.push({
-        time,
-        open: Number(open.toFixed(5)),
-        high: Number(high.toFixed(5)),
-        low: Number(low.toFixed(5)),
-        close: Number(close.toFixed(5)),
-        volume: Math.floor(Math.random() * 1000 + 100),
-        symbol: normSymbol,
-        timeframe,
-        metadata: {
-          timestamp: new Date(time).toISOString(),
-          provider: this.providerName,
-          symbol: normSymbol,
-          source: 'Deriv-History',
-          sequence: i,
-          receivedAt: new Date().toISOString(),
-          qualityState: 'FRESH',
-        },
-      });
-    }
-
-    return bars;
+    throw new Error(`Live historical data for ${symbol} (${timeframe}) is not available.`);
   }
 
   async getLatestBar(symbol: string, timeframe: string): Promise<MarketBar> {
@@ -251,7 +208,7 @@ export class MarketDataEngine implements MarketDataProvider {
 
   getDataQualityState(symbol: string): DataQualityState {
     const normSymbol = symbol.toUpperCase();
-    return this.qualityStates.get(normSymbol) || 'FRESH';
+    return this.qualityStates.get(normSymbol) || 'DISCONNECTED';
   }
 }
 

@@ -101,18 +101,23 @@ export class DerivWebSocketManager {
       try {
         this.ws = new WebSocket(this.endpoint);
 
+        const socket = this.ws;
+        let timedOut = false;
         const openTimeout = setTimeout(() => {
-          if (this.ws?.readyState !== WebSocket.OPEN) {
-            console.error('[DerivWS] Connection timeout.');
-            this.ws?.close();
-            this.connectPromise = null;
+          if (socket.readyState !== WebSocket.OPEN) {
+            timedOut = true;
             this.setConnectionState('DISCONNECTED');
             reject(new Error('Connection timeout'));
           }
         }, 10000);
 
-        this.ws.onopen = () => {
+        socket.onopen = () => {
           clearTimeout(openTimeout);
+          if (timedOut || this.isExplicitDisconnect) {
+            socket.close();
+            reject(new Error('Connection cancelled'));
+            return;
+          }
           this.reconnectAttempts = 0;
           this.connectPromise = null;
           this.setConnectionState('CONNECTED');
@@ -126,8 +131,7 @@ export class DerivWebSocketManager {
         this.ws.onerror = (error) => {
           console.warn(`[DerivWS] Connection error on ${this.endpoint}. Re-initiating connection fallback...`);
           clearTimeout(openTimeout);
-          this.ws?.close();
-          this.connectPromise = null;
+          if (socket.readyState === WebSocket.OPEN) socket.close();
           this.setConnectionState('DISCONNECTED');
           reject(new Error('WebSocket connection error'));
         };
@@ -135,7 +139,9 @@ export class DerivWebSocketManager {
         this.ws.onclose = () => {
           clearTimeout(openTimeout);
           this.connectPromise = null;
+          if (this.ws === socket) this.ws = null;
           this.stopPing();
+          reject(new Error('WebSocket connection closed'));
           if (!this.isExplicitDisconnect) {
             this.setConnectionState('DISCONNECTED');
             this.scheduleReconnect();
@@ -159,9 +165,8 @@ export class DerivWebSocketManager {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.ws) {
+    if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.close();
-      this.ws = null;
     }
     this.setConnectionState('DISCONNECTED');
   }
@@ -193,7 +198,8 @@ export class DerivWebSocketManager {
       return;
     }
 
-    const delay = Math.min(this.baseReconnectDelayMs * Math.pow(2, this.reconnectAttempts), this.maxReconnectDelayMs);
+    const maximumDelay = Math.min(this.baseReconnectDelayMs * Math.pow(2, this.reconnectAttempts), this.maxReconnectDelayMs);
+    const delay = Math.round(maximumDelay * (0.5 + Math.random() * 0.5));
     console.log(`[DerivWS] Reconnecting in ${delay}ms (Attempt ${this.reconnectAttempts + 1}/${this.maxReconnectAttempts})`);
     
     this.reconnectTimer = setTimeout(() => {
@@ -215,7 +221,7 @@ export class DerivWebSocketManager {
 
       const timer = setTimeout(() => {
         this.pendingRequests.delete(reqId);
-        reject(new Error(`Deriv API Request Timeout: ${JSON.stringify(request)}`));
+        reject(new Error('Deriv API request timed out'));
       }, timeoutMs);
 
       this.pendingRequests.set(reqId, { resolve, reject, timer });
@@ -248,7 +254,8 @@ export class DerivWebSocketManager {
         } else {
           req.resolve(data);
         }
-      } else if (data.msg_type === 'tick' && data.tick) {
+      }
+      if (data.msg_type === 'tick' && data.tick) {
         this.processIncomingTick(data.tick, data.subscription?.id);
       }
     } catch (err) {
@@ -372,7 +379,7 @@ export class DerivWebSocketManager {
       this.tickSubscriptions.set(symbol, sub);
 
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.sendRequest({ ticks: symbol })
+        this.sendRequest({ ticks: symbol, subscribe: 1 })
           .then((res) => {
             if (res.subscription?.id && sub) {
               sub.subId = res.subscription.id;
@@ -410,7 +417,7 @@ export class DerivWebSocketManager {
   private resubscribeAll(): void {
     this.tickSubscriptions.forEach((sub, symbol) => {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.sendRequest({ ticks: symbol })
+        this.sendRequest({ ticks: symbol, subscribe: 1 })
           .then((res) => {
             if (res.subscription?.id) {
               sub.subId = res.subscription.id;

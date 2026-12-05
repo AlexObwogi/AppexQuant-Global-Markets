@@ -203,7 +203,8 @@ function attemptFetchProfile(token: string, appId: string): Promise<DerivAccount
 }
 
 function getStateSecret(): string {
-  const secret = process.env.SESSION_SECRET || process.env.JWT_SECRET || 'appexquant_default_state_secret_2026_key_9988';
+  const secret = process.env.SESSION_SECRET || process.env.JWT_SECRET;
+  if (!secret) throw new Error('SESSION_SECRET is required');
   return secret;
 }
 
@@ -413,8 +414,8 @@ export async function handleDerivOAuthCallback(params: {
 
   if (error) {
     const detailMsg = errorDescription || error || 'Deriv returned an authorization error.';
-    console.error('[DERIV_OAUTH_CALLBACK_ERROR]', { error, errorDescription, state, timestamp: new Date().toISOString() });
-    logger.warn('[DerivOAuth] Callback received error from Deriv', { error, errorDescription, state });
+    console.error('[DERIV_OAUTH_CALLBACK_ERROR]', { error, timestamp: new Date().toISOString() });
+    logger.warn('[DerivOAuth] Callback received error from Deriv', { error });
     return {
       success: false,
       destination: `/?auth_error=deriv_error&message=${encodeURIComponent(detailMsg)}`,
@@ -423,6 +424,15 @@ export async function handleDerivOAuthCallback(params: {
   }
 
   const oauthConfig = getDerivOAuthConfig(params.requestHost, params.requestProtocol);
+
+  // Legacy token callbacks do not prove the browser initiated the authorization.
+  if (token1 || acct1 || cur1 || verifier) {
+    return {
+      success: false,
+      destination: '/?auth_error=invalid_state',
+      errorMessage: 'Please sign in again using the secure Deriv login.',
+    };
+  }
 
   // Scenario A: Direct token callback (token1 & acct1 present in query params from legacy redirect)
   if (token1 && acct1) {
@@ -494,32 +504,13 @@ export async function handleDerivOAuthCallback(params: {
     };
   }
 
-  // Retrieve transaction from memory store OR decode from secure cookie OR fallback with client verifier
-  let transaction = state ? oauthTransactionsStore.get(state) : undefined;
-  if (!transaction && cookieState) {
-    const decodedTx = decodeOAuthStateCookie(cookieState);
-    if (decodedTx && (!state || decodedTx.state === state)) {
-      transaction = decodedTx;
-    }
-  }
-
-  // Fallback: If cookie/state was lost in cross-domain redirect, but frontend provided code_verifier
-  if (!transaction && verifier) {
-    transaction = {
-      state: state || 'pkce-direct-verifier',
-      codeVerifier: verifier,
-      userId: 'usr-deriv-pkce',
-      action: 'connect',
-      destination: '/',
-      redirectUri: params.redirectUri || oauthConfig.redirectUri,
-      createdAt: Date.now(),
-    };
-  }
+  const cookieTransaction = decodeOAuthStateCookie(cookieState);
+  const transaction = state && cookieTransaction?.state === state ? cookieTransaction : undefined;
 
   if (!transaction) {
     const errDetail = 'OAuth transaction state expired or could not be verified from cookie/memory.';
-    console.error('[DERIV_OAUTH_STATE_MISMATCH]', { stateReceived: state, hasCookieState: Boolean(cookieState), timestamp: new Date().toISOString() });
-    logger.warn('[DerivOAuth] State mismatch or expired transaction', { stateReceived: state, hasCookieState: Boolean(cookieState) });
+    console.error('[DERIV_OAUTH_STATE_MISMATCH]', { hasCookieState: Boolean(cookieState), timestamp: new Date().toISOString() });
+    logger.warn('[DerivOAuth] State mismatch or expired transaction', { hasCookieState: Boolean(cookieState) });
     return {
       success: false,
       destination: '/?auth_error=invalid_state&message=OAuth%20session%20expired%20or%20state%20mismatch',
@@ -533,7 +524,7 @@ export async function handleDerivOAuthCallback(params: {
   }
 
   if (!code) {
-    console.error('[DERIV_OAUTH_MISSING_CODE]', { state, destination: transaction.destination });
+    console.error('[DERIV_OAUTH_MISSING_CODE]');
     return {
       success: false,
       destination: transaction.destination || '/?auth_error=missing_code',
@@ -617,8 +608,8 @@ export async function handleDerivOAuthCallback(params: {
     // Immediately fetch authentic Deriv account profile details using fetchDerivAccountProfile
     const profile = await fetchDerivAccountProfile(resolvedAccessToken, oauthConfig.clientId).catch(() => null);
 
-    const rawAccountId = profile?.loginid || tokenData.account_id || tokenData.acct1 || tokenData.acct || tokenData.loginid || tokenData.accounts?.[0]?.loginid || transaction.userId;
-    if (!rawAccountId) {
+    const rawAccountId = profile?.loginid;
+    if (!rawAccountId || (profile?.is_virtual !== 0 && profile?.is_virtual !== 1)) {
       return {
         success: false,
         destination: '/?auth_error=profile_failed&message=Could%20not%20retrieve%20Deriv%20account%20profile',
@@ -626,9 +617,9 @@ export async function handleDerivOAuthCallback(params: {
       };
     }
 
-    const isVirtual = profile ? Boolean(profile.is_virtual) : rawAccountId.startsWith('VR');
+    const isVirtual = profile.is_virtual === 1;
     const accountType: 'demo' | 'real' = isVirtual ? 'demo' : 'real';
-    const currency = profile?.currency || tokenData.currency || tokenData.cur1 || tokenData.accounts?.[0]?.currency || 'USD';
+    const currency = profile.currency;
     const balance = typeof profile?.balance === 'number' ? profile.balance : 0;
     const email = profile?.email || '';
     const fullName = profile?.fullname || '';

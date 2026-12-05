@@ -8,7 +8,6 @@ import { useGlobalState } from '../state/GlobalStateContext.tsx';
 import { derivAuthService, DerivAccountProfile } from '../services/deriv/authService.ts';
 import { useApiFetch } from '../utils/apiFetch.ts';
 import { Card } from '../components/ui/Card.tsx';
-import { setEncryptedCookie } from "../utils/auth/pkce.ts";
 import { Button } from '../components/ui/Button.tsx';
 import { Input, Select } from '../components/ui/Input.tsx';
 import { Badge } from '../components/ui/Badge.tsx';
@@ -205,24 +204,7 @@ export const AccountView: React.FC = () => {
 
   // Handle environment toggling
   const handleEnvToggle = async (targetEnv: 'demo' | 'real') => {
-    // Determine the expected token key based on environment
-    const tokenKey = targetEnv === 'demo' ? 'deriv_demo_token' : 'deriv_real_token';
-    const savedToken = localStorage.getItem(tokenKey);
-    
-    // Update global state immediately for UI consistency
-    dispatch({ type: 'SET_EXECUTION_ENVIRONMENT', payload: targetEnv === 'demo' ? 'DEMO' : 'LIVE' });
-
-    if (savedToken) {
-       // Silently switch using the stored token for this environment
-       setApiTokenInput(savedToken);
-       await performTokenLogin(savedToken);
-    } else {
-       // Ask user to provide token if we don't have it
-       setMeta(null);
-       setShowTokenInput(true);
-       setApiTokenInput('');
-       setMessage(`Please provide your Deriv ${targetEnv.toUpperCase()} API token to switch environments.`);
-    }
+    setErrorMessage(`Switching to a ${targetEnv} account is currently unavailable. Please reconnect through Deriv.`);
   };
 
   const performTokenLogin = async (tokenStr: string) => {
@@ -239,13 +221,6 @@ export const AccountView: React.FC = () => {
         const json = await res.json();
         if (json.success && json.data) {
           const accType = json.data.accountType || 'demo';
-          // Save tokens for active WebSocket and persistence
-          localStorage.setItem('deriv_oauth_token', tokenStr);
-          localStorage.setItem('deriv_access_token', tokenStr);
-          localStorage.setItem(accType === 'demo' ? 'deriv_demo_token' : 'deriv_real_token', tokenStr);
-          await setEncryptedCookie('deriv_oauth_token', tokenStr);
-          await setEncryptedCookie('deriv_account_id', json.data.derivAccountId || 'unknown');
-          
           setMeta(json.data);
           dispatch({ type: 'SET_CONNECTION_STATUS', payload: 'ONLINE' });
           dispatch({ type: 'SET_EXECUTION_ENVIRONMENT', payload: accType === 'demo' ? 'DEMO' : 'LIVE' });

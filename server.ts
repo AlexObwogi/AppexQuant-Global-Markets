@@ -111,12 +111,11 @@ export async function createApp() {
   // Server-Side Authorization Middleware Builder (Enforces least-privilege, server session verification & MFA checks)
   const requirePermission = (permission: UserPermission) => {
     return (req: Request, res: Response, next: NextFunction) => {
-      // Server-side authorization check: NEVER trust unauthenticated x-user-role headers if a session exists
       const sessionUser = req.sessionUser;
-      const role = sessionUser ? sessionUser.role : ((req.headers['x-user-role'] as UserRole) || 'USER');
-      const userId = sessionUser ? sessionUser.userId : ((req.headers['x-user-id'] as string) || 'usr-default-001');
-      const email = sessionUser ? sessionUser.email : ((req.headers['x-user-email'] as string) || 'trader@appexquant.global');
-      const isElevated = sessionUser ? sessionUser.isElevated : req.headers['x-session-elevated'] === 'true';
+      if (!sessionUser) {
+        return res.status(401).json(createErrorResponse('Please sign in to continue.', 'UNAUTHENTICATED'));
+      }
+      const { role, userId, email, isElevated } = sessionUser;
 
       if (!hasPermission(role, permission)) {
         logSecurityEvent(req, 'AUTHORIZATION_DENIED', 'WARNING', { role, permission, path: req.path });
@@ -151,6 +150,10 @@ export async function createApp() {
       next();
     };
   };
+
+  app.post(['/api/auth/login', '/api/auth/register'], (_req: Request, res: Response) => {
+    res.status(503).json(createErrorResponse('Password authentication is unavailable until credential verification is configured.', 'AUTH_UNAVAILABLE'));
+  });
 
   // API Endpoints
   // 1. Health Check with Edge Caching
@@ -226,7 +229,7 @@ export async function createApp() {
   });
 
   // 3. Audit Logs Stream (Authenticated / Protected Endpoint)
-  app.get('/api/audit', (req: Request, res: Response) => {
+  app.get('/api/audit', requirePermission(UserPermission.VIEW_AUDIT_LOG), (req: Request, res: Response) => {
     const logs = getAuditLogs();
     res.json(createSuccessResponse(logs));
   });
@@ -1206,7 +1209,7 @@ export async function createApp() {
       const requestHost = req.headers.host || 'localhost:3000';
       const requestProtocol = (req.headers['x-forwarded-proto'] as string) || (req.secure ? 'https' : 'http');
 
-      console.log('[DERIV_OAUTH_CALLBACK_RECEIVED]', { hasCode: Boolean(code), hasToken1: Boolean(token1), state, host: requestHost });
+      console.log('[DERIV_OAUTH_CALLBACK_RECEIVED]', { hasCode: Boolean(code), hasToken1: Boolean(token1), host: requestHost });
 
       const result = await handleDerivOAuthCallback({
         code,
@@ -1228,7 +1231,7 @@ export async function createApp() {
         if (req.headers.accept?.includes('application/json')) {
           return res.status(400).json(createErrorResponse(result.errorMessage || 'Unable to complete authentication. Please try again.', 'AUTH_FAILED'));
         }
-        const errorDest = result.destination && result.destination.startsWith('/') ? result.destination : `/?auth_error=1&message=${encodeURIComponent(result.errorMessage || 'Authentication failed')}`;
+        const errorDest = result.destination && result.destination.startsWith('/') && !result.destination.startsWith('//') ? result.destination : `/?auth_error=1&message=${encodeURIComponent(result.errorMessage || 'Authentication failed')}`;
         return res.redirect(errorDest);
       }
 
@@ -1252,7 +1255,7 @@ export async function createApp() {
         derivAccountId: rawAcct,
         accountType,
         currency,
-        role: (realEmail === 'obwogialex728@gmail.com' || rawAcct.toLowerCase().includes('admin')) ? UserRole.ADMIN : UserRole.USER,
+        role: UserRole.USER,
         isElevated: false,
         elevatedUntil: null,
         csrfToken,
@@ -1272,7 +1275,6 @@ export async function createApp() {
 
       if (req.headers.accept?.includes('application/json')) {
         return res.json(createSuccessResponse({
-          sessionToken,
           user: {
             userId: rawAcct,
             loginid: rawAcct,
@@ -1286,17 +1288,18 @@ export async function createApp() {
             role: sessionPayload.role,
           },
           csrfToken,
-          destination: (result.destination && result.destination.startsWith('/') && result.destination !== '/' && result.destination !== '/login') ? result.destination : '/',
+          destination: (result.destination && result.destination.startsWith('/') && !result.destination.startsWith('//') && result.destination !== '/' && result.destination !== '/login') ? result.destination : '/',
           accountList: result.rawAccountDetails?.accountList,
         }));
       }
 
       const rawDest = result.destination;
-      const safeDestination = (rawDest && rawDest.startsWith('/') && rawDest !== '/' && rawDest !== '/login' && rawDest !== '/auth')
+      const safeDestination = (rawDest && rawDest.startsWith('/') && !rawDest.startsWith('//') && rawDest !== '/' && rawDest !== '/login' && rawDest !== '/auth')
         ? rawDest
         : '/';
-      console.log('[DERIV_OAUTH_REDIRECT_ISSUED]', { safeDestination });
-      res.redirect(safeDestination);
+      const destinationUrl = new URL(safeDestination, 'https://localhost');
+      destinationUrl.searchParams.set('oauth', 'success');
+      res.redirect(`${destinationUrl.pathname}${destinationUrl.search}${destinationUrl.hash}`);
     } catch (err: any) {
       const errMsg = err?.message || 'Unknown OAuth callback error';
       logger.error('Deriv OAuth callback server error:', { error: errMsg, stack: err?.stack });
@@ -1311,7 +1314,7 @@ export async function createApp() {
   // Get current user's safe Deriv connection metadata (No secret tokens returned to normal users)
   app.get('/api/auth/deriv/status', async (req: Request, res: Response) => {
     try {
-      const userId = req.sessionUser?.userId || (req.headers['x-user-id'] as string);
+      const userId = req.sessionUser?.userId;
       if (!userId) {
         return res.json(createSuccessResponse({ connected: false, connectionStatus: 'DISCONNECTED' }));
       }
@@ -1325,7 +1328,7 @@ export async function createApp() {
   // Switch active Deriv account from authorized account list
   app.post('/api/auth/deriv/switch-account', async (req: Request, res: Response) => {
     try {
-      const userId = req.sessionUser?.userId || (req.headers['x-user-id'] as string);
+      const userId = req.sessionUser?.userId;
       const { loginid } = req.body;
       if (!userId || !loginid) {
         return res.status(400).json(createErrorResponse('User ID and loginid required', 'BAD_REQUEST'));
@@ -1341,7 +1344,7 @@ export async function createApp() {
   // Disconnect Deriv connection (User action or Admin)
   app.post('/api/auth/deriv/disconnect', (req: Request, res: Response) => {
     try {
-      const userId = req.sessionUser?.userId || (req.headers['x-user-id'] as string);
+      const userId = req.sessionUser?.userId;
       if (!userId) {
         return res.status(401).json(createErrorResponse('Authentication required', 'UNAUTHENTICATED'));
       }
@@ -1356,12 +1359,7 @@ export async function createApp() {
   // Trigger manual Deriv account metadata & balance sync with authoritative reconciliation
   app.all(['/api/auth/deriv/sync', '/api/deriv/sync'], async (req: Request, res: Response) => {
     try {
-      const cookieUserId = req.cookies?.deriv_session_user_id;
-      const bodyUserId = req.body?.userId || req.body?.loginid || req.body?.accountId;
-      const headerUserId = req.headers['x-user-id'] as string;
-      const sessionUserId = req.sessionUser?.userId;
-
-      const userId = sessionUserId || headerUserId || bodyUserId || cookieUserId;
+      const userId = req.sessionUser?.userId;
       if (!userId) {
         return res.status(401).json(createErrorResponse('Authentication required for Deriv synchronization', 'UNAUTHENTICATED'));
       }
@@ -1381,26 +1379,14 @@ export async function createApp() {
     }
   });
 
-  // Login using Deriv API Token
-  app.post('/api/auth/deriv/token-login', async (req: Request, res: Response) => {
-    try {
-      const { apiToken } = req.body;
-      if (!apiToken || typeof apiToken !== 'string' || apiToken.trim().length < 5) {
-        return res.status(400).json(createErrorResponse('Invalid Deriv API token provided', 'INVALID_API_TOKEN'));
-      }
-      const userId = req.sessionUser?.userId || (req.headers['x-user-id'] as string) || `usr-${crypto.randomBytes(6).toString('hex')}`;
-      const metadata = await connectUserWithApiTokenAsync(userId, apiToken);
-      logAuditEvent('ACCOUNT_CONNECTED', userId, { event: 'DERIV_API_TOKEN_CONNECTED' });
-      res.json(createSuccessResponse(metadata));
-    } catch (err: any) {
-      res.status(500).json(createErrorResponse('Failed to authenticate with Deriv API token', 'TOKEN_LOGIN_ERROR'));
-    }
+  app.post('/api/auth/deriv/token-login', (_req: Request, res: Response) => {
+    res.status(410).json(createErrorResponse('Please connect using Deriv sign in.', 'TOKEN_LOGIN_UNAVAILABLE'));
   });
 
   // --- ADMIN-ONLY DERIV GATEWAY CONTROL & DIAGNOSTICS ENDPOINTS ---
   // Server-side RBAC guard helper
   const requireAdminRole = (req: Request, res: Response): boolean => {
-    const userRole = req.sessionUser?.role || (req.headers['x-user-role'] as string);
+    const userRole = req.sessionUser?.role;
     if (userRole !== 'ADMIN' && userRole !== 'SUPER_ADMIN' && userRole !== 'RISK_MANAGER') {
       res.status(403).json(createErrorResponse('Forbidden: Administrator privileges required', 'FORBIDDEN_ADMIN_ONLY'));
       return false;
@@ -1685,7 +1671,7 @@ export async function createApp() {
   // 1. Get Trader Profiles
   app.get('/api/community/profiles', (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const profiles = getTraderProfiles(currentUserId);
       res.json(createSuccessResponse(profiles));
     } catch (err: any) {
@@ -1696,7 +1682,7 @@ export async function createApp() {
   // 2. Get Single Profile
   app.get('/api/community/profiles/:id', (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const profile = getTraderProfileByUserId(req.params.id, currentUserId);
       if (!profile) {
         return res.status(404).json(createErrorResponse('Trader profile not found', 'NOT_FOUND'));
@@ -1710,7 +1696,7 @@ export async function createApp() {
   // 3. Update Current User Profile
   app.put('/api/community/profiles/me', (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const updated = updateTraderProfile(currentUserId, req.body);
       if (!updated) {
         return res.status(404).json(createErrorResponse('User profile not found', 'NOT_FOUND'));
@@ -1724,7 +1710,7 @@ export async function createApp() {
   // 4. Toggle Follow/Unfollow
   app.post('/api/community/follow', (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const { targetTraderId } = req.body;
       if (!targetTraderId) {
         return res.status(400).json(createErrorResponse('targetTraderId is required', 'INVALID_PAYLOAD'));
@@ -1739,7 +1725,7 @@ export async function createApp() {
   // 5. Get Posts (Edge Cached)
   app.get('/api/community/posts', edgeCache({ ttlSeconds: 20, swrSeconds: 60, tags: ['community'], isPublic: true }), (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const category = req.query.category as string | undefined;
       const search = req.query.search as string | undefined;
       const posts = getCommunityPosts(category, search, currentUserId);
@@ -1752,7 +1738,7 @@ export async function createApp() {
   // 6. Create Post (Invalidates Community Cache)
   app.post('/api/community/posts', (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const newPost = createCommunityPost({
         ...req.body,
         authorId: currentUserId,
@@ -1768,7 +1754,7 @@ export async function createApp() {
   // 7. Toggle Like Post (Invalidates Community Cache)
   app.post('/api/community/posts/:id/like', (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const result = toggleLikePost(req.params.id, currentUserId);
       edgeCacheStore.invalidateTag('community');
       res.json(createSuccessResponse(result));
@@ -1780,7 +1766,7 @@ export async function createApp() {
   // 8. Add Comment
   app.post('/api/community/posts/:id/comments', (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const comment = addPostComment(req.params.id, {
         ...req.body,
         authorId: currentUserId,
@@ -1799,7 +1785,7 @@ export async function createApp() {
   // 9. Submit Report (Protected with Ingestion Rate Limiter)
   app.post('/api/community/report', ingestionRateLimiterMiddleware, (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const report = submitCommunityReport({
         ...req.body,
         reporterId: currentUserId,
@@ -1814,7 +1800,7 @@ export async function createApp() {
   // 10. Toggle Block User
   app.post('/api/community/block', (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const { targetUserId } = req.body;
       if (!targetUserId) {
         return res.status(400).json(createErrorResponse('targetUserId is required', 'INVALID_PAYLOAD'));
@@ -1829,7 +1815,7 @@ export async function createApp() {
   // 11. Submit Verification Request (Protected with Ingestion Rate Limiter)
   app.post('/api/community/verification/request', ingestionRateLimiterMiddleware, (req: Request, res: Response) => {
     try {
-      const currentUserId = (req.headers['x-user-id'] as string) || req.sessionUser?.userId || '';
+      const currentUserId = req.sessionUser?.userId || '';
       const reqPayload = submitVerificationRequest({
         ...req.body,
         userId: currentUserId,

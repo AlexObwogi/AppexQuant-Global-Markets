@@ -78,7 +78,7 @@ const FRESHNESS_RECENT_THRESHOLD_MS = 10000;
 const MarketDataContext = createContext<MarketDataContextType | undefined>(undefined);
 
 export const MarketDataProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const [instruments, setInstruments] = useState<MarketInstrument[]>(FALLBACK_INSTRUMENTS);
+  const [instruments, setInstruments] = useState<MarketInstrument[]>([]);
   const [selectedSymbol, setSelectedSymbolState] = useState<string>('frxEURUSD');
   const [selectedCategory, setSelectedCategory] = useState<InstrumentCategory | 'ALL'>('ALL');
   const [selectedTimeframe, setSelectedTimeframe] = useState<string>('1h');
@@ -395,7 +395,7 @@ export const MarketDataProvider: React.FC<{ children: ReactNode }> = ({ children
     if (diffMs <= FRESHNESS_LIVE_THRESHOLD_MS) return 'LIVE';
     if (diffMs <= FRESHNESS_RECENT_THRESHOLD_MS) return 'RECENT';
     return 'STALE';
-  }, [connectionState, ticks, selectedSymbol]);
+  }, [connectionState, ticks, selectedSymbol, feedStatus]);
 
   const isSymbolStale = useCallback((symbol: string): boolean => {
     if (connectionState !== 'CONNECTED') return true;

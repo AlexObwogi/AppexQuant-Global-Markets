@@ -41,12 +41,8 @@ describe('MarketDataEngine & Data Quality Controls', () => {
     expect(engine.getDataQualityState('GBPUSD')).toBe('ANOMALY');
   });
 
-  it('should fetch historical bars correctly', async () => {
-    const bars = await engine.getHistoricalBars('XAUUSD', '15M', 10);
-    expect(bars.length).toBe(11);
-    expect(bars[0].symbol).toBe('XAUUSD');
-    expect(bars[0].open).toBeGreaterThan(0);
-    expect(bars[0].metadata.qualityState).toBe('FRESH');
+  it('does not fabricate historical bars when live history is unavailable', async () => {
+    await expect(engine.getHistoricalBars('XAUUSD', '15M', 10)).rejects.toThrow('Live historical data');
   });
 
   it('should fetch market status', async () => {

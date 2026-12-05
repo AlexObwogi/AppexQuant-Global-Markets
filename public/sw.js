@@ -3,7 +3,7 @@
  * Caches static application shell assets, bypassing sensitive API routes and credentials.
  */
 
-const CACHE_NAME = 'appexquant-shell-v1';
+const CACHE_NAME = 'appexquant-shell-v2';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -38,7 +38,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
   // NEVER cache API endpoints or sensitive network requests
-  if (url.pathname.startsWith('/api')) {
+  if (url.origin !== self.location.origin || event.request.method !== 'GET' || url.pathname.startsWith('/api') || url.pathname.startsWith('/auth') || url.search) {
     return;
   }
 

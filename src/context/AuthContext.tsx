@@ -6,7 +6,7 @@ import type {
   UserPreferences,
   UserProfile,
 } from '../shared/types.ts';
-import { apiFetch, setAuthTokens } from '../lib/api.ts';
+import { apiFetch, setAuthTokens, setCsrfToken } from '../lib/api.ts';
 import { getFirstTouchAttribution } from '../lib/attribution.ts';
 import { useTheme } from './ThemeContext.tsx';
 
@@ -16,10 +16,13 @@ interface AuthState {
   subscription: { planId: PlanId; status: string; entitlements: PlanEntitlements } | null;
   deriv: SafeDerivConnection;
   loading: boolean;
+  oauthRecoveryError: string | null;
 }
 
 interface AuthContextValue extends AuthState {
   refreshMe: () => Promise<UserProfile | null>;
+  clearOAuthRecoveryError: () => void;
+  setOAuthRecoveryError: (message: string | null) => void;
   login: (email: string, password: string, mfaCode?: string) => Promise<{ requiresMfa?: boolean }>;
   register: (payload: { email: string; password: string; fullName: string; country?: string }) => Promise<{ verificationToken?: string }>;
   logout: () => Promise<void>;
@@ -47,34 +50,50 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     subscription: null,
     deriv: EMPTY_DERIV,
     loading: true,
+    oauthRecoveryError: null,
   });
+
+  const setOAuthRecoveryError = useCallback((message: string | null) => {
+    setState((prev) => ({ ...prev, oauthRecoveryError: message }));
+  }, []);
+
+  const clearOAuthRecoveryError = useCallback(() => {
+    setState((prev) => ({ ...prev, oauthRecoveryError: null }));
+  }, []);
 
   const refreshMe = useCallback(async (): Promise<UserProfile | null> => {
     try {
       const data = await apiFetch<{
         authenticated?: boolean;
+        csrfToken?: string;
         user: UserProfile | null;
         preferences?: UserPreferences;
         subscription?: { planId: PlanId; status: string; entitlements: PlanEntitlements };
         deriv?: SafeDerivConnection;
       }>('/api/auth/session');
       if (!data.authenticated || !data.user) {
-        setState({
+        setCsrfToken(null);
+        setState((prev) => ({
           user: null,
           preferences: null,
           subscription: null,
           deriv: EMPTY_DERIV,
           loading: false,
-        });
+          oauthRecoveryError: prev.oauthRecoveryError,
+        }));
         return null;
       }
-      setState({
+      if (data.csrfToken) {
+        setCsrfToken(data.csrfToken);
+      }
+      setState((prev) => ({
         user: data.user,
         preferences: data.preferences || null,
         subscription: data.subscription || null,
         deriv: data.deriv || EMPTY_DERIV,
         loading: false,
-      });
+        oauthRecoveryError: null,
+      }));
       if (data.preferences?.theme) {
         setMode(data.preferences.theme);
       }
@@ -88,13 +107,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       return data.user;
     } catch {
-      setState({
+      setState((prev) => ({
         user: null,
         preferences: null,
         subscription: null,
         deriv: EMPTY_DERIV,
         loading: false,
-      });
+        oauthRecoveryError: prev.oauthRecoveryError,
+      }));
       return null;
     }
   }, [setMode]);
@@ -102,6 +122,82 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     refreshMe();
   }, [refreshMe]);
+
+  useEffect(() => {
+    if (!state.user || !state.deriv.connected) return;
+    let active = true;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const pollBalance = async () => {
+      if (!active || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return;
+      try {
+        const res = await apiFetch<{
+          balance?: number;
+          currency?: string;
+          activeLoginId?: string;
+          accountType?: 'demo' | 'real';
+          accounts?: SafeDerivConnection['accounts'];
+          lastSyncedAt?: string;
+        }>('/api/deriv/balance');
+        if (!active) return;
+        setState((prev) => {
+          if (!prev.deriv.connected) return prev;
+          return {
+            ...prev,
+            deriv: {
+              ...prev.deriv,
+              balance: res.balance ?? prev.deriv.balance,
+              currency: res.currency ?? prev.deriv.currency,
+              activeLoginId: res.activeLoginId ?? prev.deriv.activeLoginId,
+              accountType: res.accountType ?? prev.deriv.accountType,
+              accounts: Array.isArray(res.accounts) && res.accounts.length > 0 ? res.accounts : prev.deriv.accounts,
+              lastSyncedAt: res.lastSyncedAt ?? prev.deriv.lastSyncedAt,
+            },
+          };
+        });
+      } catch {
+        // Ignore transient polling failures
+      }
+    };
+
+    const startPolling = () => {
+      if (timer) return;
+      timer = setInterval(() => {
+        void pollBalance();
+      }, 8_000);
+    };
+
+    const stopPolling = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void pollBalance();
+        startPolling();
+      } else {
+        stopPolling();
+      }
+    };
+
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      startPolling();
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    return () => {
+      active = false;
+      stopPolling();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [state.user?.id, state.deriv.connected]);
 
   const login = async (email: string, password: string, mfaCode?: string) => {
     const res = await apiFetch<{
@@ -155,6 +251,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         subscription: null,
         deriv: EMPTY_DERIV,
         loading: false,
+        oauthRecoveryError: null,
       });
     }
   };
@@ -221,7 +318,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const msg = event.data as { type?: string; message?: string };
         if (msg?.type === 'OAUTH_AUTH_SUCCESS') {
           cleanup();
-          refreshMe().then(() => resolve()).catch(reject);
+          refreshMe()
+            .then((restoredUser) => {
+              if (!restoredUser) {
+                const errMsg = 'Deriv authorization succeeded, but session restoration failed. Retry session sync or reconnect Deriv.';
+                setOAuthRecoveryError(errMsg);
+                reject(new Error(errMsg));
+                return;
+              }
+              resolve();
+            })
+            .catch(reject);
         } else if (msg?.type === 'OAUTH_AUTH_ERROR') {
           cleanup();
           refreshMe().catch(() => {});
@@ -232,7 +339,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const pollTimer = setInterval(() => {
         if (popup?.closed) {
           cleanup();
-          refreshMe().then(() => resolve()).catch(() => resolve());
+          refreshMe()
+            .then((restoredUser) => {
+              if (!restoredUser) {
+                const errMsg = 'OAuth window closed before session restoration completed. Retry session sync or reconnect Deriv.';
+                setOAuthRecoveryError(errMsg);
+                reject(new Error(errMsg));
+                return;
+              }
+              resolve();
+            })
+            .catch(reject);
         }
       }, 600);
 
@@ -249,6 +366,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       value={{
         ...state,
         refreshMe,
+        clearOAuthRecoveryError,
+        setOAuthRecoveryError,
         login,
         register,
         logout,

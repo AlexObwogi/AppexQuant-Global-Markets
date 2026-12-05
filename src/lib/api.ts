@@ -8,6 +8,10 @@ export function setAuthTokens(accessToken: string | null, csrfToken?: string | n
   }
 }
 
+export function setCsrfToken(csrfToken: string | null): void {
+  inMemoryCsrfToken = csrfToken;
+}
+
 export function getAccessToken(): string | null {
   return inMemoryAccessToken;
 }

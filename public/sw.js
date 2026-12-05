@@ -1,9 +1,9 @@
 /**
- * QUANTIS - Service Worker
- * Caches static application shell assets while strictly bypassing API and auth routes.
+ * QUANTIS - Service Worker (v2)
+ * Caches static application shell assets while strictly bypassing all API, auth, OAuth, and callback routes.
  */
 
-const CACHE_NAME = 'quantis-shell-v1';
+const CACHE_NAME = 'quantis-shell-v2';
 const STATIC_ASSETS = ['/', '/index.html', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -24,11 +24,18 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
+
+  // Strictly bypass Service Worker caching for dynamic, authenticated, and OAuth endpoints
   if (
     event.request.method !== 'GET' ||
     url.pathname.startsWith('/api') ||
     url.pathname.startsWith('/auth') ||
-    url.pathname.startsWith('/callback')
+    url.pathname.startsWith('/callback') ||
+    url.pathname.includes('/callback') ||
+    url.searchParams.has('oauth') ||
+    url.search.includes('oauth=') ||
+    url.searchParams.has('code') ||
+    url.searchParams.has('state')
   ) {
     return;
   }

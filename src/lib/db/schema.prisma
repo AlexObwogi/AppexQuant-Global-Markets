@@ -41,18 +41,20 @@ enum BotLifecycleState {
 }
 
 model Profile {
-  id                  String   @id @default(uuid()) @db.VarChar(64)
-  email               String   @unique @db.VarChar(255)
-  fullName            String?  @map("full_name") @db.VarChar(150)
-  role                Role     @default(USER)
-  status              UserStatus @default(PENDING_VERIFICATION)
-  emailVerified       Boolean  @default(false) @map("email_verified")
-  mfaEnabled          Boolean  @default(false) @map("mfa_enabled")
-  country             String?  @db.VarChar(4)
-  passwordHash        String?  @map("password_hash") @db.Text
-  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
-  lastLoginAt         DateTime? @map("last_login_at") @db.Timestamptz(6)
+  id                         String    @id @default(uuid()) @db.VarChar(64)
+  email                      String?   @unique @db.VarChar(255)
+  fullName                   String?   @map("full_name") @db.VarChar(150)
+  role                       Role      @default(USER)
+  status                     UserStatus @default(PENDING_VERIFICATION)
+  emailVerified              Boolean   @default(false) @map("email_verified")
+  mfaEnabled                 Boolean   @default(false) @map("mfa_enabled")
+  mfaSecretEncrypted         String?   @map("mfa_secret_encrypted") @db.Text
+  emailVerificationTokenHash String?   @map("email_verification_token_hash") @db.VarChar(128)
+  country                    String?   @db.VarChar(8)
+  passwordHash               String?   @map("password_hash") @db.Text
+  createdAt                  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                  DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  lastLoginAt                DateTime? @map("last_login_at") @db.Timestamptz(6)
 
   preferences         UserPreference?
   derivConnections    DerivConnection[]
@@ -72,18 +74,26 @@ model Profile {
 }
 
 model UserPreference {
-  userId              String   @id @map("user_id") @db.VarChar(64)
-  theme               String   @default("system") @db.VarChar(16)
-  defaultSymbol       String   @default("R_100") @map("default_symbol") @db.VarChar(40)
-  defaultTimeframe    String   @default("60") @map("default_timeframe") @db.VarChar(16)
-  notifyTrades        Boolean  @default(true) @map("notify_trades")
-  notifyBots          Boolean  @default(true) @map("notify_bots")
-  notifyRisk          Boolean  @default(true) @map("notify_risk")
-  notifyFinancial     Boolean  @default(true) @map("notify_financial")
-  notifySecurity      Boolean  @default(true) @map("notify_security")
-  emailNotifications  Boolean  @default(true) @map("email_notifications")
-  telegramChatId      String?  @map("telegram_chat_id") @db.VarChar(64)
-  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  userId                   String   @id @map("user_id") @db.VarChar(64)
+  theme                    String   @default("system") @db.VarChar(16)
+  defaultSymbol            String   @default("R_100") @map("default_symbol") @db.VarChar(40)
+  defaultTimeframe         String   @default("60") @map("default_timeframe") @db.VarChar(16)
+  notifyTrades             Boolean  @default(true) @map("notify_trades")
+  notifyBots               Boolean  @default(true) @map("notify_bots")
+  notifyRisk               Boolean  @default(true) @map("notify_risk")
+  notifyFinancial          Boolean  @default(true) @map("notify_financial")
+  notifySecurity           Boolean  @default(true) @map("notify_security")
+  notifySignals            Boolean  @default(true) @map("notify_signals")
+  emailNotifications       Boolean  @default(true) @map("email_notifications")
+  telegramChatId           String?  @map("telegram_chat_id") @db.VarChar(64)
+  quietHoursEnabled        Boolean  @default(false) @map("quiet_hours_enabled")
+  quietStartUtc            Int?     @map("quiet_start_utc")
+  quietEndUtc              Int?     @map("quiet_end_utc")
+  digestFrequency          String?  @map("digest_frequency") @db.VarChar(16)
+  dashboardWidgets         Json?    @map("dashboard_widgets")
+  onboardingCompletedSteps Json?    @map("onboarding_completed_steps")
+  onboardingDismissed      Boolean  @default(false) @map("onboarding_dismissed")
+  updatedAt                DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -91,17 +101,21 @@ model UserPreference {
 }
 
 model DerivConnection {
-  id                  String   @id @default(uuid()) @db.VarChar(64)
-  userId              String   @map("user_id") @db.VarChar(64)
-  primaryLoginId      String   @map("primary_login_id") @db.VarChar(64)
-  encryptedToken      String   @map("encrypted_token") @db.Text
-  encryptedRefresh    String?  @map("encrypted_refresh") @db.Text
-  scopes              String[] @default([])
-  status              String   @default("CONNECTED") @db.VarChar(32)
+  id                  String    @id @default(uuid()) @db.VarChar(64)
+  userId              String    @map("user_id") @db.VarChar(64)
+  primaryLoginId      String    @map("primary_login_id") @db.VarChar(64)
+  activeLoginId       String?   @map("active_login_id") @db.VarChar(64)
+  encryptedToken      String    @map("encrypted_token") @db.Text
+  encryptedRefresh    String?   @map("encrypted_refresh") @db.Text
+  scopes              String[]  @default([])
+  status              String    @default("CONNECTED") @db.VarChar(32)
   expiresAt           DateTime? @map("expires_at") @db.Timestamptz(6)
   lastSyncedAt        DateTime? @map("last_synced_at") @db.Timestamptz(6)
-  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  lastError           String?   @map("last_error") @db.Text
+  lastCorrelationId   String?   @map("last_correlation_id") @db.VarChar(80)
+  redirectUri         String?   @map("redirect_uri") @db.VarChar(500)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -111,15 +125,15 @@ model DerivConnection {
 }
 
 model DerivAccount {
-  id                  String   @id @default(uuid()) @db.VarChar(64)
-  userId              String   @map("user_id") @db.VarChar(64)
-  loginId             String   @map("login_id") @db.VarChar(64)
-  accountType         String   @map("account_type") @db.VarChar(16)
-  currency            String   @default("USD") @db.VarChar(16)
-  balance             Decimal  @default(0) @db.Decimal(18, 6)
-  isActive            Boolean  @default(false) @map("is_active")
-  status              String   @default("ACTIVE") @db.VarChar(24)
-  landingCompany      String?  @map("landing_company") @db.VarChar(64)
+  id                  String    @id @default(uuid()) @db.VarChar(64)
+  userId              String    @map("user_id") @db.VarChar(64)
+  loginId             String    @map("login_id") @db.VarChar(64)
+  accountType         String    @map("account_type") @db.VarChar(16)
+  currency            String    @default("USD") @db.VarChar(16)
+  balance             Decimal   @default(0) @db.Decimal(18, 6)
+  isActive            Boolean   @default(false) @map("is_active")
+  status              String    @default("ACTIVE") @db.VarChar(24)
+  landingCompany      String?   @map("landing_company") @db.VarChar(64)
   lastSyncedAt        DateTime? @map("last_synced_at") @db.Timestamptz(6)
 
   profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -130,15 +144,15 @@ model DerivAccount {
 }
 
 model Subscription {
-  id                  String   @id @default(uuid()) @db.VarChar(64)
-  userId              String   @map("user_id") @db.VarChar(64)
-  planId              String   @default("free") @map("plan_id") @db.VarChar(32)
-  status              String   @default("ACTIVE") @db.VarChar(24)
-  providerRef         String?  @map("provider_ref") @db.VarChar(128)
-  currentPeriodStart  DateTime @default(now()) @map("current_period_start") @db.Timestamptz(6)
+  id                  String    @id @default(uuid()) @db.VarChar(64)
+  userId              String    @map("user_id") @db.VarChar(64)
+  planId              String    @default("free") @map("plan_id") @db.VarChar(32)
+  status              String    @default("ACTIVE") @db.VarChar(24)
+  providerRef         String?   @map("provider_ref") @db.VarChar(128)
+  currentPeriodStart  DateTime  @default(now()) @map("current_period_start") @db.Timestamptz(6)
   currentPeriodEnd    DateTime? @map("current_period_end") @db.Timestamptz(6)
-  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -153,6 +167,8 @@ model Strategy {
   templateKey         String   @map("template_key") @db.VarChar(64)
   description         String   @db.Text
   dslDefinition       Json     @map("dsl_definition")
+  version             Int      @default(1)
+  parentStrategyId    String?  @map("parent_strategy_id") @db.VarChar(64)
   createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -163,19 +179,27 @@ model Strategy {
 }
 
 model Bot {
-  id                  String   @id @default(uuid()) @db.VarChar(64)
-  userId              String   @map("user_id") @db.VarChar(64)
-  name                String   @db.VarChar(140)
-  strategyId          String?  @map("strategy_id") @db.VarChar(64)
-  symbol              String   @db.VarChar(48)
-  accountLoginId      String   @map("account_login_id") @db.VarChar(64)
-  accountMode         String   @default("demo") @map("account_mode") @db.VarChar(16)
-  contractType        String   @default("CALL") @map("contract_type") @db.VarChar(32)
-  stake               Decimal  @db.Decimal(18, 6)
+  id                  String            @id @default(uuid()) @db.VarChar(64)
+  userId              String            @map("user_id") @db.VarChar(64)
+  name                String            @db.VarChar(140)
+  strategyId          String?           @map("strategy_id") @db.VarChar(64)
+  symbol              String            @db.VarChar(48)
+  accountLoginId      String            @map("account_login_id") @db.VarChar(64)
+  accountMode         String            @default("demo") @map("account_mode") @db.VarChar(16)
+  contractType        String            @default("CALL") @map("contract_type") @db.VarChar(32)
+  stake               Decimal           @db.Decimal(18, 6)
   state               BotLifecycleState @default(DRAFT)
+  haltReason          String?           @map("halt_reason") @db.Text
+  tradesCount         Int               @default(0) @map("trades_count")
+  paperTradesCount    Int               @default(0) @map("paper_trades_count")
+  winsCount           Int               @default(0) @map("wins_count")
+  lossesCount         Int               @default(0) @map("losses_count")
+  consecutiveLosses   Int               @default(0) @map("consecutive_losses")
+  realizedPnl         Decimal           @default(0) @map("realized_pnl") @db.Decimal(18, 6)
+  lastExecutionAt     DateTime?         @map("last_execution_at") @db.Timestamptz(6)
   config              Json
-  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -184,17 +208,19 @@ model Bot {
 }
 
 model RiskLimit {
-  userId              String   @id @map("user_id") @db.VarChar(64)
-  maxStakePerTrade    Decimal  @default(25) @map("max_stake_per_trade") @db.Decimal(18, 6)
-  maxDailyLoss        Decimal  @default(100) @map("max_daily_loss") @db.Decimal(18, 6)
-  maxDrawdownPct      Decimal  @default(10) @map("max_drawdown_pct") @db.Decimal(6, 2)
-  maxOpenExposure     Decimal  @default(150) @map("max_open_exposure") @db.Decimal(18, 6)
-  maxConcurrentTrades Int      @default(3) @map("max_concurrent_trades")
-  maxConsecutiveLoss  Int      @default(4) @map("max_consecutive_loss")
-  cooldownSeconds     Int      @default(60) @map("cooldown_seconds")
-  realAutomationEnabled Boolean @default(false) @map("real_automation_enabled")
-  emergencyStopActive Boolean  @default(false) @map("emergency_stop_active")
-  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  userId                String   @id @map("user_id") @db.VarChar(64)
+  maxStakePerTrade      Decimal  @default(25) @map("max_stake_per_trade") @db.Decimal(18, 6)
+  maxDailyLoss          Decimal  @default(100) @map("max_daily_loss") @db.Decimal(18, 6)
+  maxDrawdownPct        Decimal  @default(10) @map("max_drawdown_pct") @db.Decimal(6, 2)
+  maxOpenExposure       Decimal  @default(150) @map("max_open_exposure") @db.Decimal(18, 6)
+  maxConcurrentTrades   Int      @default(3) @map("max_concurrent_trades")
+  maxConsecutiveLoss    Int      @default(4) @map("max_consecutive_loss")
+  cooldownSeconds       Int      @default(60) @map("cooldown_seconds")
+  scheduleStartUtc      Int      @default(0) @map("schedule_start_utc")
+  scheduleEndUtc        Int      @default(23) @map("schedule_end_utc")
+  realAutomationEnabled Boolean  @default(false) @map("real_automation_enabled")
+  emergencyStopActive   Boolean  @default(false) @map("emergency_stop_active")
+  updatedAt             DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -266,4 +292,205 @@ model SupportTicket {
 
   @@index([userId, status])
   @@map("support_tickets")
+}
+
+model RevokedSession {
+  sid                 String   @id @db.VarChar(96)
+  revokedAt           DateTime @default(now()) @map("revoked_at") @db.Timestamptz(6)
+
+  @@index([revokedAt])
+  @@map("revoked_sessions")
+}
+
+model OAuthTransaction {
+  state               String   @id @db.VarChar(128)
+  correlationId       String   @map("correlation_id") @db.VarChar(80)
+  codeVerifier        String   @map("code_verifier") @db.Text
+  redirectUri         String   @map("redirect_uri") @db.VarChar(500)
+  origin              String?  @db.VarChar(255)
+  action              String   @db.VarChar(16)
+  destination         String   @db.VarChar(255)
+  userId              String?  @map("user_id") @db.VarChar(64)
+  attribution         Json?
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt           DateTime @map("expires_at") @db.Timestamptz(6)
+
+  @@index([expiresAt])
+  @@map("oauth_transactions")
+}
+
+model ConsumedOAuthNonce {
+  nonce               String   @id @db.VarChar(128)
+  expiresAt           DateTime @map("expires_at") @db.Timestamptz(6)
+
+  @@index([expiresAt])
+  @@map("consumed_oauth_nonces")
+}
+
+model OAuthAttempt {
+  id                  String   @id @default(uuid()) @db.VarChar(64)
+  correlationId       String   @map("correlation_id") @db.VarChar(80)
+  userId              String?  @map("user_id") @db.VarChar(64)
+  action              String   @db.VarChar(16)
+  stage               String   @db.VarChar(32)
+  success             Boolean
+  errorCode           String?  @map("error_code") @db.VarChar(80)
+  errorMessage        String?  @map("error_message") @db.Text
+  redirectUri         String   @map("redirect_uri") @db.VarChar(500)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId, createdAt])
+  @@map("oauth_attempts")
+}
+
+model UserAttribution {
+  userId               String   @id @map("user_id") @db.VarChar(64)
+  firstTouch           Json     @map("first_touch")
+  referralCode         String   @map("referral_code") @db.VarChar(48)
+  referredByCode       String?  @map("referred_by_code") @db.VarChar(120)
+  derivPartnerReferral Json?    @map("deriv_partner_referral")
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("user_attributions")
+}
+
+model Watchlist {
+  userId              String   @id @map("user_id") @db.VarChar(64)
+  symbols             Json     @default("[]")
+  groups              Json     @default("[]")
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("watchlists")
+}
+
+model MarketAlertRule {
+  id                  String    @id @db.VarChar(64)
+  userId              String    @map("user_id") @db.VarChar(64)
+  symbol              String    @db.VarChar(48)
+  conditionType       String    @map("condition_type") @db.VarChar(32)
+  threshold           Decimal   @db.Decimal(18, 6)
+  active              Boolean   @default(true)
+  lastTriggeredAt     DateTime? @map("last_triggered_at") @db.Timestamptz(6)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId, active])
+  @@map("market_alert_rules")
+}
+
+model SignalRecord {
+  id                  String   @id @db.VarChar(80)
+  symbol              String   @db.VarChar(48)
+  displayName         String   @map("display_name") @db.VarChar(120)
+  timeframe           String   @db.VarChar(16)
+  direction           String   @db.VarChar(16)
+  classification      String   @db.VarChar(32)
+  state               String   @db.VarChar(24)
+  ruleName            String   @map("rule_name") @db.VarChar(120)
+  rationale           String   @db.Text
+  entryPrice          Decimal? @map("entry_price") @db.Decimal(18, 6)
+  invalidationLevel   Decimal? @map("invalidation_level") @db.Decimal(18, 6)
+  indicators          Json
+  detectedAt          DateTime @map("detected_at") @db.Timestamptz(6)
+  updatedAt           DateTime @map("updated_at") @db.Timestamptz(6)
+  expiresAt           DateTime @map("expires_at") @db.Timestamptz(6)
+
+  @@index([symbol, updatedAt])
+  @@map("signals")
+}
+
+model Trade {
+  id                  String    @id @db.VarChar(64)
+  userId              String    @map("user_id") @db.VarChar(64)
+  botId               String?   @map("bot_id") @db.VarChar(64)
+  accountLoginId      String    @map("account_login_id") @db.VarChar(64)
+  accountMode         String    @map("account_mode") @db.VarChar(16)
+  symbol              String    @db.VarChar(48)
+  contractType        String    @map("contract_type") @db.VarChar(32)
+  contractId          String?   @map("contract_id") @db.VarChar(64)
+  transactionRef      String?   @map("transaction_ref") @db.VarChar(64)
+  stake               Decimal   @db.Decimal(18, 6)
+  payout              Decimal   @db.Decimal(18, 6)
+  profit              Decimal   @db.Decimal(18, 6)
+  entrySpot           Decimal?  @map("entry_spot") @db.Decimal(18, 6)
+  exitSpot            Decimal?  @map("exit_spot") @db.Decimal(18, 6)
+  status              String    @db.VarChar(24)
+  executionSource     String    @map("execution_source") @db.VarChar(24)
+  openedAt            DateTime  @map("opened_at") @db.Timestamptz(6)
+  settledAt           DateTime? @map("settled_at") @db.Timestamptz(6)
+
+  @@index([userId, openedAt])
+  @@map("trades")
+}
+
+model FinancialTransaction {
+  id                  String    @id @db.VarChar(64)
+  userId              String    @map("user_id") @db.VarChar(64)
+  accountLoginId      String    @map("account_login_id") @db.VarChar(64)
+  idempotencyKey      String    @map("idempotency_key") @db.VarChar(128)
+  txType              String    @map("tx_type") @db.VarChar(24)
+  method              String    @db.VarChar(64)
+  currency            String    @db.VarChar(16)
+  amount              Decimal   @db.Decimal(18, 6)
+  fee                 Decimal   @db.Decimal(18, 6)
+  status              String    @db.VarChar(24)
+  providerReference   String    @map("provider_reference") @db.VarChar(128)
+  cashierUrl          String?   @map("cashier_url") @db.VarChar(500)
+  note                String?   @db.Text
+  createdAt           DateTime  @map("created_at") @db.Timestamptz(6)
+  finalizedAt         DateTime? @map("finalized_at") @db.Timestamptz(6)
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@map("financial_transactions")
+}
+
+model JournalEntry {
+  id                  String   @id @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  tradeId             String?  @map("trade_id") @db.VarChar(64)
+  title               String   @db.VarChar(180)
+  notes               String   @db.Text
+  strategyTag         String   @map("strategy_tag") @db.VarChar(64)
+  marketObservation   String   @map("market_observation") @db.Text
+  reflection          String   @db.Text
+  createdAt           DateTime @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @map("updated_at") @db.Timestamptz(6)
+
+  @@index([userId, updatedAt])
+  @@map("journal_entries")
+}
+
+model RiskEvent {
+  id                  String   @id @db.VarChar(64)
+  userId              String   @map("user_id") @db.VarChar(64)
+  botId               String?  @map("bot_id") @db.VarChar(64)
+  decision            String   @db.VarChar(16)
+  ruleCode            String   @map("rule_code") @db.VarChar(64)
+  reason              String   @db.Text
+  symbol              String?  @db.VarChar(48)
+  stake               Decimal? @db.Decimal(18, 6)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId, createdAt])
+  @@map("risk_events")
+}
+
+model AiUsageDaily {
+  id                  String   @id @db.VarChar(96)
+  userId              String   @map("user_id") @db.VarChar(64)
+  day                 String   @db.VarChar(16)
+  count               Int      @default(0)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([userId, day])
+  @@map("ai_usage_daily")
+}
+
+model RateLimitBucket {
+  key                 String   @id @db.VarChar(255)
+  count               Int      @default(1)
+  resetAt             DateTime @map("reset_at") @db.Timestamptz(6)
+
+  @@index([resetAt])
+  @@map("rate_limit_buckets")
 }

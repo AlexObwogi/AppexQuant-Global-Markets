@@ -65,7 +65,7 @@ export async function runQuantisAiQuery(params: {
   const wins = closedTrades.filter((t) => t.profit > 0).length;
 
   const contextSnapshot = {
-    traderName: user?.fullName || 'Trader',
+    traderName: user?.fullName || conn.activeLoginId || user?.email || 'Account',
     plan: entitlements.name,
     currentWorkspaceRoute: params.context?.route || '/app',
     currentWorkspacePage: params.context?.pageTitle || 'Workspace',

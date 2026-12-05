@@ -8,8 +8,14 @@ function getSecretKey(envVar: string): string {
   if (configured && configured.trim().length >= 32) {
     return configured.trim();
   }
+  const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  if (isProduction) {
+    throw new Error(
+      `[QUANTIS Crypto] Fatal configuration error: ${envVar} must be set and at least 32 characters in production.`
+    );
+  }
   if (!ephemeralSigningSecret) {
-    // Ephemeral process secret fallback in development/test when SESSION_SECRET is unset
+    // Ephemeral process secret fallback strictly for local development/test when SESSION_SECRET is unset
     const seed = process.env.SESSION_SECRET || process.env.JWT_SECRET;
     if (seed && seed.trim().length >= 16) {
       ephemeralSigningSecret = crypto.createHash('sha256').update(seed.trim()).digest('hex');
@@ -101,7 +107,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 export interface SessionClaims {
   sid: string;
   userId: string;
-  email: string;
+  email: string | null;
   role: UserRole;
   mfaVerified: boolean;
   csrfToken: string;

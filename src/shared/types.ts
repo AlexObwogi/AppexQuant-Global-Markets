@@ -20,7 +20,7 @@ export interface PlanEntitlements {
 
 export interface UserProfile {
   id: string;
-  email: string;
+  email: string | null;
   fullName: string;
   role: UserRole;
   status: UserStatus;

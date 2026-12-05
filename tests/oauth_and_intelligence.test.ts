@@ -4,17 +4,24 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createApp } from '../server.ts';
 import { store } from '../src/server/store/persistence.ts';
 import {
+  ensureValidDerivAccessToken,
   exchangeDerivAuthorizationCode,
   getSafeDerivConnection,
+  hydrateUserFromPrisma,
   initiateDerivOAuth,
   isAllowedRedirectUri,
+  renderOAuthPopupHtml,
   switchDerivActiveAccount,
   syncDerivConnectionAccounts,
+  syncDerivToPrisma,
 } from '../src/server/deriv/oauth.ts';
 import { derivGateway } from '../src/server/deriv/gateway.ts';
+import { invalidateDerivBalanceCache } from '../src/server/deriv/balanceCache.ts';
+import { settleOpenTradesOnce } from '../src/server/workers/tradeSettler.ts';
+import { recordExecutionSocketResult, updateMarketFeedTelemetry } from '../src/server/deriv/statusRegistry.ts';
 import { resolveDerivOAuthScopes } from '../src/server/deriv/scopes.ts';
 import { generateId, signSessionToken } from '../src/server/services/crypto.ts';
-import streamHandler from '../api/deriv/stream.ts';
+import * as dbClient from '../src/lib/db/client.ts';
 import { evaluateMarketAlertsForUser, evaluateSignalsLifecycle, isWithinQuietHours } from '../src/server/services/marketIntelligence.ts';
 
 let server: http.Server;
@@ -514,28 +521,6 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
 
     // Public gateway status points to documented options public endpoint
     expect(derivGateway.getStatus().source).toBe('DERIV_PUBLIC_WS_OPTIONS');
-
-    // Stream handler executes cleanly without ERR_MODULE_NOT_FOUND
-    let streamStatus = 0;
-    let streamPayload: Record<string, unknown> = {};
-    await streamHandler(
-      { headers: {}, query: { symbol: 'R_100' }, on: vi.fn() } as any,
-      {
-        status: (code: number) => {
-          streamStatus = code;
-          return {
-            json: (obj: Record<string, unknown>) => {
-              streamPayload = obj;
-            },
-          };
-        },
-        setHeader: vi.fn(),
-        headersSent: false,
-      } as any
-    );
-    expect(streamStatus).toBe(200);
-    expect(streamPayload.gateway).toBe('QUANTIS-Deriv-Gateway');
-    expect(streamPayload.source).toBe('DERIV_PUBLIC_WS_OPTIONS');
   });
 
   it('deduplicates concurrent upstream symbol subscriptions and sends forget on unsubscribe', async () => {
@@ -650,32 +635,6 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     expect(elapsedMs).toBeLessThan(2000);
     expect(sseBody).toContain('event: reconnect');
     expect(sseBody).toContain('bounded_serverless_window');
-
-    // Vercel WS upgrade rejection returns 426 with direct publicWsUrl
-    const prevVercel = process.env.VERCEL;
-    process.env.VERCEL = '1';
-    let upgradeStatus = 0;
-    let upgradePayload: Record<string, unknown> = {};
-    await streamHandler(
-      { headers: { upgrade: 'websocket', connection: 'Upgrade' }, query: {}, on: vi.fn() } as any,
-      {
-        status: (code: number) => {
-          upgradeStatus = code;
-          return {
-            json: (obj: Record<string, unknown>) => {
-              upgradePayload = obj;
-            },
-          };
-        },
-        setHeader: vi.fn(),
-        headersSent: false,
-      } as any
-    );
-    if (prevVercel === undefined) delete process.env.VERCEL;
-    else process.env.VERCEL = prevVercel;
-
-    expect(upgradeStatus).toBe(426);
-    expect(upgradePayload.publicWsUrl).toBe('wss://api.derivws.com/trading/v1/options/ws/public');
   });
 
   it('allows public unauthenticated access to intelligence scanner & daily briefing, extracts real Deriv identity without placeholder names, and provides direct Deriv Cashier links', async () => {
@@ -779,7 +738,8 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
       state: initAnon.state!,
       origin: 'https://ais-pre-example.run.app',
     });
-    expect(anonExchange.user.fullName).toBe('Trader');
+    expect(anonExchange.user.fullName).toBe('CR77661');
+    expect(anonExchange.user.email).toBeNull();
     expect(anonExchange.user.fullName).not.toContain('Deriv Trader');
 
     // Wallet summary returns official direct Deriv Cashier handoff URLs
@@ -837,7 +797,421 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
 
     expect(exchanged.connection.activeLoginId).toBe('CR_REAL_SECOND');
     expect(exchanged.connection.accountType).toBe('real');
+
+    // Regression: renderOAuthPopupHtml must never duplicate oauth=success query parameters
+    const popupHtml = renderOAuthPopupHtml({
+      success: true,
+      message: 'Connected',
+      destination: '/app/trade?oauth=success',
+      activeLoginId: 'CR_REAL_SECOND',
+    });
+    expect(popupHtml).toContain('"/app/trade?oauth=success"');
+    expect(popupHtml).not.toContain('oauth=success&oauth=success');
+
+    // /api/deriv/otp route MUST NOT exist (browser-side auth socket removed)
+    const deletedOtpRes = await reqJson('/api/deriv/otp', {
+      method: 'POST',
+      token: String(reg.json.accessToken),
+      body: { loginId: 'CR_REAL_SECOND' },
+    });
+    expect(deletedOtpRes.status).toBe(404);
+
+    // GET /api/deriv/balance returns active balance and uses 5s server cache
+    invalidateDerivBalanceCache(userId);
+    let accountFetchCount = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/accounts')) {
+        accountFetchCount += 1;
+        return new Response(
+          JSON.stringify({
+            data: [
+              { account_id: 'VRTC_DEMO_FIRST', account_type: 'demo', currency: 'USD', balance: 5000, status: 'ACTIVE' },
+              { account_id: 'CR_REAL_SECOND', account_type: 'real', currency: 'USD', balance: 1245.5, status: 'ACTIVE' },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return originalFetch(input);
+    }) as typeof fetch;
+
+    const firstBalanceRes = await reqJson('/api/deriv/balance', { token: String(reg.json.accessToken) });
+    expect(firstBalanceRes.status).toBe(200);
+    expect(firstBalanceRes.json.balance).toBe(1245.5);
+    expect(firstBalanceRes.json.activeLoginId).toBe('CR_REAL_SECOND');
+    expect(firstBalanceRes.json.cached).toBe(false);
+
+    const secondBalanceRes = await reqJson('/api/deriv/balance', { token: String(reg.json.accessToken) });
+    expect(secondBalanceRes.status).toBe(200);
+    expect(secondBalanceRes.json.cached).toBe(true);
+    expect(accountFetchCount).toBe(1);
+  });
+
+  it('aborts executeContractOrder when proposal ask_price exceeds stake tolerance, computes real telemetry health, and proactively refreshes expiring OAuth tokens', async () => {
+    const reg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'refresh.slip@quantis.test', password: 'Password123', fullName: 'Slippage Guard' },
+    });
+    const userId = String((reg.json.user as { id: string }).id);
+
+    // Real telemetry reports DISCONNECTED/DEGRADED/HEALTHY instead of hardcoded HEALTHY
+    updateMarketFeedTelemetry({ state: 'DISCONNECTED', lastTickAt: null, lastError: 'Socket closed' });
+    store.setDerivConnection({
+      userId,
+      primaryLoginId: 'CR11223',
+      activeLoginId: 'CR11223',
+      accessToken: 'initial_access_tok',
+      refreshToken: 'valid_refresh_tok_1',
+      scopes: ['trade'],
+      status: 'CONNECTED',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), // within 5-minute refresh window
+      lastSyncedAt: new Date().toISOString(),
+      accounts: [
+        {
+          loginId: 'CR11223',
+          accountType: 'real',
+          currency: 'USD',
+          balance: 300,
+          landingCompany: 'svg',
+          status: 'ACTIVE',
+          isActive: true,
+          lastSyncedAt: new Date().toISOString(),
+        },
+      ],
+    });
+
+    const disconnectedConn = getSafeDerivConnection(userId);
+    expect(disconnectedConn.subsystems?.marketFeed).toBe('DISCONNECTED');
+
+    updateMarketFeedTelemetry({ state: 'CONNECTED', lastTickAt: Date.now(), lastError: null });
+    recordExecutionSocketResult(true);
+    const healthyConn = getSafeDerivConnection(userId);
+    expect(healthyConn.subsystems?.marketFeed).toBe('HEALTHY');
+    expect(healthyConn.subsystems?.executionSocket).toBe('HEALTHY');
+
+    // Proactive refresh_token renewal when token is within 5 minutes of expiry
+    let refreshCalled = false;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/oauth2/token')) {
+        const bodyParams = new URLSearchParams(String(init?.body || ''));
+        if (bodyParams.get('grant_type') === 'refresh_token') {
+          refreshCalled = true;
+          expect(bodyParams.get('refresh_token')).toBe('valid_refresh_tok_1');
+          return new Response(
+            JSON.stringify({
+              access_token: 'refreshed_access_tok_2',
+              refresh_token: 'rotated_refresh_tok_2',
+              expires_in: 7200,
+            }),
+            { status: 200 }
+          );
+        }
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    const refreshedAccess = await ensureValidDerivAccessToken(userId);
+    expect(refreshCalled).toBe(true);
+    expect(refreshedAccess).toBe('refreshed_access_tok_2');
+    const updatedConn = store.getDerivConnection(userId)!;
+    expect(updatedConn.accessToken).toBe('refreshed_access_tok_2');
+    expect(updatedConn.refreshToken).toBe('rotated_refresh_tok_2');
+
+    // Slippage check: abort over WebSocket and never transmit `buy` when proposal.ask_price > stake * 1.01
+    const { WebSocketServer } = await import('ws');
+    const mockWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((resolve) => mockWss.once('listening', () => resolve()));
+    const receivedFrames: Array<Record<string, unknown>> = [];
+    mockWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+        receivedFrames.push(msg);
+        if (msg.proposal === 1) {
+          ws.send(JSON.stringify({ proposal: { id: 'prop_slip_1', ask_price: 12.5, payout: 19.5 } }));
+        }
+      });
+    });
+    const wssAddr = mockWss.address() as { port: number };
+    const mintSpy = vi
+      .spyOn(derivGateway, 'mintAuthenticatedWsUrl')
+      .mockResolvedValue(`ws://127.0.0.1:${wssAddr.port}`);
+
+    try {
+      await expect(
+        derivGateway.executeContractOrder({
+          userId,
+          accountLoginId: 'CR11223',
+          symbol: 'R_100',
+          contractType: 'CALL',
+          stake: 10,
+          duration: 5,
+          durationUnit: 't',
+          currency: 'USD',
+        })
+      ).rejects.toThrow(/exceeds permitted stake limit/i);
+
+      expect(receivedFrames.some((f) => f.proposal === 1)).toBe(true);
+      expect(receivedFrames.some((f) => f.buy !== undefined)).toBe(false);
+    } finally {
+      mintSpy.mockRestore();
+      await new Promise<void>((resolve) => mockWss.close(() => resolve()));
+    }
+  });
+
+  it('settles OPEN manual trades via server-only proposal_open_contract OTP socket', async () => {
+    const reg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'settler@quantis.test', password: 'Password123', fullName: 'Trade Settler' },
+    });
+    const userId = String((reg.json.user as { id: string }).id);
+    store.setDerivConnection({
+      userId,
+      primaryLoginId: 'CR_SETTLE_1',
+      activeLoginId: 'CR_SETTLE_1',
+      accessToken: 'tok_settle',
+      scopes: ['trade'],
+      status: 'CONNECTED',
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      lastSyncedAt: new Date().toISOString(),
+      accounts: [
+        {
+          loginId: 'CR_SETTLE_1',
+          accountType: 'real',
+          currency: 'USD',
+          balance: 500,
+          landingCompany: 'svg',
+          status: 'ACTIVE',
+          isActive: true,
+          lastSyncedAt: new Date().toISOString(),
+        },
+      ],
+    });
+
+    const openTrade = store.saveTrade({
+      id: generateId('trd'),
+      userId,
+      accountLoginId: 'CR_SETTLE_1',
+      accountMode: 'real',
+      symbol: 'R_100',
+      contractType: 'CALL',
+      contractId: '9001001',
+      transactionRef: 'txn_9001',
+      stake: 10,
+      payout: 19.5,
+      profit: 0,
+      status: 'OPEN',
+      executionSource: 'MANUAL',
+      openedAt: new Date().toISOString(),
+    });
+
+    const { WebSocketServer } = await import('ws');
+    const mockWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((resolve) => mockWss.once('listening', () => resolve()));
+    mockWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { req_id?: number; proposal_open_contract?: number; contract_id?: number };
+        if (msg.proposal_open_contract === 1) {
+          ws.send(
+            JSON.stringify({
+              req_id: msg.req_id,
+              proposal_open_contract: {
+                contract_id: 9001001,
+                is_sold: 1,
+                status: 'won',
+                sell_price: 19.5,
+                payout: 19.5,
+                profit: 9.5,
+                exit_tick: 1045.25,
+              },
+            })
+          );
+        }
+      });
+    });
+
+    const wssAddr = mockWss.address() as { port: number };
+    const mintSpy = vi
+      .spyOn(derivGateway, 'mintAuthenticatedWsUrl')
+      .mockResolvedValue(`ws://127.0.0.1:${wssAddr.port}`);
+
+    try {
+      const settled = await settleOpenTradesOnce();
+      expect(settled).toBe(1);
+      const updated = store.listTrades(userId).find((t) => t.id === openTrade.id)!;
+      expect(updated.status).toBe('WON');
+      expect(updated.profit).toBe(9.5);
+      expect(updated.payout).toBe(19.5);
+      expect(updated.exitSpot).toBe(1045.25);
+      expect(updated.settledAt).toBeTruthy();
+      expect(store.listNotifications(userId).some((n) => n.category === 'TRADE_SETTLEMENT')).toBe(true);
+    } finally {
+      mintSpy.mockRestore();
+      await new Promise<void>((resolve) => mockWss.close(() => resolve()));
+    }
+  });
+
+  it('cleans up stale Deriv connections/accounts inside Prisma $transaction and hydrates newest connection when primaryLoginId changes', async () => {
+    const reg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'prisma.sync@quantis.test', password: 'Password123', fullName: 'Prisma Sync' },
+    });
+    const userId = String((reg.json.user as { id: string }).id);
+    const user = store.findUserById(userId)!;
+
+    // Seed updated connection with NEW primaryLoginId CR_NEW_REAL and single NEW account list
+    const now = new Date().toISOString();
+    store.setDerivConnection({
+      userId,
+      primaryLoginId: 'CR_NEW_REAL',
+      activeLoginId: 'CR_NEW_REAL',
+      accessToken: 'tok_new_primary',
+      scopes: ['trade'],
+      status: 'CONNECTED',
+      lastSyncedAt: now,
+      accounts: [
+        {
+          loginId: 'CR_NEW_REAL',
+          accountType: 'real',
+          currency: 'USD',
+          balance: 777,
+          landingCompany: 'svg',
+          status: 'ACTIVE',
+          isActive: true,
+          lastSyncedAt: now,
+        },
+      ],
+    });
+
+    const savedEncryptedToken = store.getDerivConnection(userId)!.encryptedAccessToken;
+    const deletedConnections: Array<Record<string, unknown>> = [];
+    const deletedAccounts: Array<Record<string, unknown>> = [];
+    const upsertedConnections: Array<Record<string, unknown>> = [];
+    const upsertedAccounts: Array<Record<string, unknown>> = [];
+    let findUniqueInclude: Record<string, unknown> | undefined;
+
+    const fakePrisma = {
+      profile: {
+        upsert: vi.fn(async () => ({})),
+        findUnique: vi.fn(async (args: { include?: Record<string, unknown> }) => {
+          findUniqueInclude = args.include;
+          return {
+            id: user.id,
+            email: user.email,
+            fullName: user.fullName,
+            role: user.role,
+            status: user.status,
+            emailVerified: user.emailVerified,
+            mfaEnabled: user.mfaEnabled,
+            mfaSecretEncrypted: null,
+            emailVerificationTokenHash: null,
+            country: user.country,
+            passwordHash: user.passwordHash,
+            createdAt: new Date(user.createdAt),
+            updatedAt: new Date(user.updatedAt),
+            lastLoginAt: null,
+            preferences: null,
+            subscriptions: [],
+            riskLimit: null,
+            strategies: [],
+            bots: [],
+            notifications: [],
+            supportTickets: [],
+            // Simulate Prisma returning newest connection per orderBy: { lastSyncedAt: 'desc' }, take: 1
+            derivConnections: [
+              {
+                userId: user.id,
+                primaryLoginId: 'CR_NEW_REAL',
+                activeLoginId: 'CR_NEW_REAL',
+                encryptedToken: savedEncryptedToken,
+                encryptedRefresh: null,
+                scopes: ['trade'],
+                status: 'CONNECTED',
+                expiresAt: null,
+                lastSyncedAt: new Date(now),
+                lastError: null,
+                lastCorrelationId: null,
+                redirectUri: null,
+              },
+            ],
+            derivAccounts: [
+              {
+                userId: user.id,
+                loginId: 'CR_NEW_REAL',
+                accountType: 'real',
+                currency: 'USD',
+                balance: 777,
+                isActive: true,
+                status: 'ACTIVE',
+                landingCompany: 'svg',
+                lastSyncedAt: new Date(now),
+              },
+            ],
+          };
+        }),
+      },
+      derivConnection: {
+        upsert: vi.fn(async (args: Record<string, unknown>) => {
+          upsertedConnections.push(args);
+          return {};
+        }),
+        deleteMany: vi.fn(async (args: Record<string, unknown>) => {
+          deletedConnections.push(args);
+          return { count: 1 };
+        }),
+      },
+      derivAccount: {
+        upsert: vi.fn(async (args: Record<string, unknown>) => {
+          upsertedAccounts.push(args);
+          return {};
+        }),
+        deleteMany: vi.fn(async (args: Record<string, unknown>) => {
+          deletedAccounts.push(args);
+          return { count: 1 };
+        }),
+      },
+      trade: { findMany: vi.fn(async () => []) },
+      financialTransaction: { findMany: vi.fn(async () => []) },
+      journalEntry: { findMany: vi.fn(async () => []) },
+      riskEvent: { findMany: vi.fn(async () => []) },
+      marketAlertRule: { findMany: vi.fn(async () => []) },
+      watchlist: { findUnique: vi.fn(async () => null) },
+      userAttribution: { findUnique: vi.fn(async () => null), upsert: vi.fn(async () => ({})) },
+      $transaction: vi.fn(async (cb: (trx: unknown) => Promise<unknown>) => cb(fakePrisma)),
+    };
+
+    const prismaSpy = vi.spyOn(dbClient, 'getPrismaClient').mockReturnValue(fakePrisma as never);
+    try {
+      await syncDerivToPrisma(userId);
+      expect(fakePrisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(upsertedConnections).toHaveLength(1);
+      expect(deletedConnections[0]).toEqual({
+        where: { userId, primaryLoginId: { not: 'CR_NEW_REAL' } },
+      });
+      expect(deletedAccounts[0]).toEqual({
+        where: { userId, loginId: { notIn: ['CR_NEW_REAL'] } },
+      });
+      expect(upsertedAccounts).toHaveLength(1);
+
+      // Wipe in-memory store and re-hydrate from Prisma; assert ordering & clean new primaryLoginId/accounts
+      store.resetForTests();
+      const ok = await hydrateUserFromPrisma(userId);
+      expect(ok).toBe(true);
+      expect(findUniqueInclude?.derivConnections).toEqual({
+        orderBy: { lastSyncedAt: 'desc' },
+        take: 1,
+      });
+      const hydratedConn = getSafeDerivConnection(userId);
+      expect(hydratedConn.primaryLoginId).toBe('CR_NEW_REAL');
+      expect(hydratedConn.activeLoginId).toBe('CR_NEW_REAL');
+      expect(hydratedConn.accounts.map((a) => a.loginId)).toEqual(['CR_NEW_REAL']);
+    } finally {
+      prismaSpy.mockRestore();
+    }
   });
 });
+
+
 
 

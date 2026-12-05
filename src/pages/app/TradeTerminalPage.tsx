@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowDownRight, ArrowUpRight, RefreshCw } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
@@ -57,14 +57,21 @@ export function TradeTerminalPage() {
     }
   }, [symbol, granularity]);
 
+  const prevOpenCountRef = useRef(0);
+
   const loadTrades = useCallback(async () => {
     try {
       const res = await apiFetch<{ trades: TradeRecord[] }>('/api/trade/history');
       setTrades(res.trades);
+      const nextOpenCount = res.trades.filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN').length;
+      if (prevOpenCountRef.current > 0 && nextOpenCount < prevOpenCountRef.current) {
+        syncDeriv().catch(() => {});
+      }
+      prevOpenCountRef.current = nextOpenCount;
     } catch {
       // ignore
     }
-  }, []);
+  }, [syncDeriv]);
 
   useEffect(() => {
     subscribeSymbol(symbol);
@@ -79,6 +86,53 @@ export function TradeTerminalPage() {
   useEffect(() => {
     loadTrades();
   }, [loadTrades]);
+
+  const hasOpenTrades = trades.some((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN');
+
+  useEffect(() => {
+    if (!hasOpenTrades) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const tickPoll = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      void loadTrades();
+    };
+
+    const start = () => {
+      if (timer) return;
+      timer = setInterval(tickPoll, 5_000);
+    };
+
+    const stop = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        tickPoll();
+        start();
+      } else {
+        stop();
+      }
+    };
+
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      start();
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+
+    return () => {
+      stop();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [hasOpenTrades, loadTrades]);
 
   const fetchProposal = async (direction: 'CALL' | 'PUT') => {
     try {

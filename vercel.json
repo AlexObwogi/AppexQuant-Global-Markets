@@ -1,25 +1,27 @@
 {
   "version": 2,
-  "buildCommand": "npm run build",
+  "buildCommand": "npm run build:vercel",
   "outputDirectory": "dist",
-  "functions": {
-    "api/index.ts": {
-      "includeFiles": "dist/server.cjs",
-      "maxDuration": 30,
-      "memory": 1024
-    },
-    "api/deriv/stream.ts": {
-      "includeFiles": "dist/server.cjs",
-      "maxDuration": 30,
-      "memory": 1024
-    }
-  },
   "rewrites": [
-    { "source": "/api/deriv/stream", "destination": "/api/deriv/stream.ts" },
-    { "source": "/api/(.*)", "destination": "/api/index.ts" },
-    { "source": "/auth/deriv/(.*)", "destination": "/api/index.ts" },
-    { "source": "/auth/callback", "destination": "/api/index.ts" },
-    { "source": "/callback", "destination": "/api/index.ts" },
-    { "source": "/((?!api/|auth/deriv/|auth/callback|callback).*)", "destination": "/index.html" }
+    {
+      "source": "/api/(.*)",
+      "destination": "https://api.your-quantis-backend.example.com/api/$1"
+    },
+    {
+      "source": "/auth/deriv/(.*)",
+      "destination": "https://api.your-quantis-backend.example.com/auth/deriv/$1"
+    },
+    {
+      "source": "/auth/callback",
+      "destination": "https://api.your-quantis-backend.example.com/auth/callback"
+    },
+    {
+      "source": "/callback",
+      "destination": "https://api.your-quantis-backend.example.com/callback"
+    },
+    {
+      "source": "/((?!api/|auth/deriv/|auth/callback|callback).*)",
+      "destination": "/index.html"
+    }
   ]
 }

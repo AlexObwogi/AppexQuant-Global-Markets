@@ -26,6 +26,42 @@ import type {
   WatchlistGroup,
 } from '../../shared/types.ts';
 import { decryptSensitive, encryptSensitive, generateId } from '../services/crypto.ts';
+import {
+  consumeOAuthTransactionInPrisma,
+  deleteAllUserDataFromPrisma,
+  deleteBotFromPrisma,
+  deleteJournalEntryFromPrisma,
+  deleteMarketAlertFromPrisma,
+  deleteStrategyFromPrisma,
+  fetchFullWorkspaceFromPrisma,
+  fetchSignalsFromPrisma,
+  findUserIdByEmailInPrisma,
+  incrementAiUsageInPrisma,
+  isOAuthNonceConsumedInPrisma,
+  isSessionRevokedInPrisma,
+  markNotificationReadInPrisma,
+  markOAuthNonceConsumedInPrisma,
+  revokeSessionInPrisma,
+  saveAttributionToPrisma,
+  saveAuditLogToPrisma,
+  saveBotToPrisma,
+  saveFinancialTxToPrisma,
+  saveJournalEntryToPrisma,
+  saveMarketAlertToPrisma,
+  saveNotificationToPrisma,
+  saveOAuthAttemptInPrisma,
+  saveOAuthTransactionInPrisma,
+  savePreferencesToPrisma,
+  saveRiskEventToPrisma,
+  saveRiskLimitToPrisma,
+  saveSignalToPrisma,
+  saveStrategyToPrisma,
+  saveSubscriptionToPrisma,
+  saveSupportTicketToPrisma,
+  saveTradeToPrisma,
+  saveWatchlistToPrisma,
+  syncUserToPrisma,
+} from '../../lib/db/prismaRepo.ts';
 
 export interface StoredAuthUser extends UserProfile {
   passwordHash: string;
@@ -40,6 +76,7 @@ export interface StoredDerivConnection {
   primaryLoginId: string;
   activeLoginId: string;
   encryptedAccessToken: string;
+  encryptedRefreshToken?: string | null;
   scopes: string[];
   status: DerivConnectionStatus;
   expiresAt?: string | null;
@@ -268,11 +305,61 @@ class PersistenceStore {
 
   public findUserByEmail(email: string): StoredAuthUser | undefined {
     const normalized = email.trim().toLowerCase();
-    return this.data.users.find((u) => u.email.toLowerCase() === normalized && u.status !== 'DELETED');
+    return this.data.users.find((u) => Boolean(u.email) && u.email!.toLowerCase() === normalized && u.status !== 'DELETED');
+  }
+
+  public async findUserByEmailAsync(email: string): Promise<StoredAuthUser | undefined> {
+    const local = this.findUserByEmail(email);
+    if (local) return local;
+    const foundId = await findUserIdByEmailInPrisma(email);
+    if (!foundId) return undefined;
+    await this.hydrateWorkspaceFromPrisma(foundId);
+    return this.findUserById(foundId);
   }
 
   public findUserById(userId: string): StoredAuthUser | undefined {
     return this.data.users.find((u) => u.id === userId && u.status !== 'DELETED');
+  }
+
+  public async hydrateWorkspaceFromPrisma(userId: string): Promise<boolean> {
+    if (!userId) return false;
+    const payload = await fetchFullWorkspaceFromPrisma(userId);
+    if (!payload) return false;
+
+    const uIdx = this.data.users.findIndex((u) => u.id === payload.user.id);
+    if (uIdx >= 0) this.data.users[uIdx] = payload.user;
+    else this.data.users.push(payload.user);
+
+    if (payload.preferences) this.data.preferences[userId] = payload.preferences;
+    if (payload.subscription) this.data.subscriptions[userId] = payload.subscription;
+    if (payload.riskLimit) this.data.riskLimits[userId] = payload.riskLimit;
+    if (payload.attribution) this.data.userAttributions[userId] = payload.attribution;
+    if (payload.watchlistSymbols) this.data.watchlists[userId] = payload.watchlistSymbols;
+    if (payload.watchlistGroups && payload.watchlistGroups.length > 0) {
+      this.data.watchlistGroups[userId] = payload.watchlistGroups;
+    }
+
+    const mergeById = <T extends { id: string }>(target: T[], incoming: T[], userIdField?: keyof T) => {
+      const filtered = userIdField ? target.filter((item) => String(item[userIdField]) !== userId) : target;
+      return [...incoming, ...filtered];
+    };
+    this.data.strategies = mergeById(this.data.strategies, payload.strategies, 'userId');
+    this.data.bots = mergeById(this.data.bots, payload.bots, 'userId');
+    this.data.trades = mergeById(this.data.trades, payload.trades, 'userId');
+    this.data.financialTransactions = mergeById(this.data.financialTransactions, payload.financialTransactions, 'userId');
+    this.data.notifications = mergeById(this.data.notifications, payload.notifications, 'userId');
+    this.data.journalEntries = mergeById(this.data.journalEntries, payload.journalEntries, 'userId');
+    this.data.supportTickets = mergeById(this.data.supportTickets, payload.supportTickets, 'userId');
+    this.data.riskEvents = mergeById(this.data.riskEvents, payload.riskEvents, 'userId');
+    this.data.marketAlerts = mergeById(this.data.marketAlerts, payload.marketAlerts, 'userId');
+    return true;
+  }
+
+  public async hydrateSignalsFromPrisma(): Promise<void> {
+    const signals = await fetchSignalsFromPrisma();
+    if (signals.length > 0) {
+      this.data.signals = signals;
+    }
   }
 
   public upsertUser(user: StoredAuthUser): StoredAuthUser {
@@ -325,6 +412,21 @@ class PersistenceStore {
       this.data.watchlists[user.id] = ['R_100', 'R_75', '1HZ100V', 'frxEURUSD', 'frxXAUUSD', 'cryBTCUSD'];
     }
     this.scheduleSave();
+    void syncUserToPrisma(user);
+    void savePreferencesToPrisma(this.data.preferences[user.id]);
+    void saveRiskLimitToPrisma(this.data.riskLimits[user.id]);
+    void saveSubscriptionToPrisma(this.data.subscriptions[user.id]);
+    return user;
+  }
+
+  public async upsertUserAsync(user: StoredAuthUser): Promise<StoredAuthUser> {
+    this.upsertUser(user);
+    await syncUserToPrisma(user);
+    await Promise.all([
+      savePreferencesToPrisma(this.data.preferences[user.id]),
+      saveRiskLimitToPrisma(this.data.riskLimits[user.id]),
+      saveSubscriptionToPrisma(this.data.subscriptions[user.id]),
+    ]);
     return user;
   }
 
@@ -349,6 +451,7 @@ class PersistenceStore {
     const next: UserPreferences = { ...this.getPreferences(userId), ...patch, userId };
     this.data.preferences[userId] = next;
     this.scheduleSave();
+    void savePreferencesToPrisma(next);
     return next;
   }
 
@@ -360,10 +463,20 @@ class PersistenceStore {
       }
       this.scheduleSave();
     }
+    void revokeSessionInPrisma(sid);
   }
 
   public isSessionRevoked(sid: string): boolean {
     return this.data.revokedSessionIds.includes(sid);
+  }
+
+  public async isSessionRevokedAsync(sid: string): Promise<boolean> {
+    if (this.data.revokedSessionIds.includes(sid)) return true;
+    const remote = await isSessionRevokedInPrisma(sid);
+    if (remote && !this.data.revokedSessionIds.includes(sid)) {
+      this.data.revokedSessionIds.push(sid);
+    }
+    return remote;
   }
 
   // --- OAuth Transactions ---
@@ -374,6 +487,19 @@ class PersistenceStore {
     }
     this.data.oauthTransactions[tx.state] = tx;
     this.scheduleSave();
+    void saveOAuthTransactionInPrisma(tx);
+  }
+
+  public async saveOAuthTransactionAsync(tx: StoredOAuthTransaction): Promise<void> {
+    this.saveOAuthTransaction(tx);
+    await saveOAuthTransactionInPrisma(tx);
+  }
+
+  public peekOAuthTransaction(state: string): StoredOAuthTransaction | null {
+    const tx = this.data.oauthTransactions[state];
+    if (!tx) return null;
+    if (Date.now() - tx.createdAt > 10 * 60 * 1000) return null;
+    return tx;
   }
 
   public consumeOAuthTransaction(state: string): StoredOAuthTransaction | null {
@@ -383,6 +509,16 @@ class PersistenceStore {
     this.scheduleSave();
     if (Date.now() - tx.createdAt > 10 * 60 * 1000) return null;
     return tx;
+  }
+
+  public async consumeOAuthTransactionAsync(state: string): Promise<StoredOAuthTransaction | null> {
+    const remote = await consumeOAuthTransactionInPrisma(state);
+    if (remote) {
+      delete this.data.oauthTransactions[state];
+      this.scheduleSave();
+      return remote;
+    }
+    return this.consumeOAuthTransaction(state);
   }
 
   public isOAuthNonceConsumed(nonce: string): boolean {
@@ -395,6 +531,11 @@ class PersistenceStore {
     return true;
   }
 
+  public async isOAuthNonceConsumedAsync(nonce: string): Promise<boolean> {
+    if (this.isOAuthNonceConsumed(nonce)) return true;
+    return isOAuthNonceConsumedInPrisma(nonce);
+  }
+
   public markOAuthNonceConsumed(nonce: string, ttlMs = 15 * 60 * 1000): boolean {
     const now = Date.now();
     for (const [k, exp] of Object.entries(this.data.consumedOAuthNonces)) {
@@ -405,18 +546,37 @@ class PersistenceStore {
     }
     this.data.consumedOAuthNonces[nonce] = now + ttlMs;
     this.scheduleSave();
+    void markOAuthNonceConsumedInPrisma(nonce, ttlMs);
     return true;
   }
 
+  public async markOAuthNonceConsumedAsync(nonce: string, ttlMs = 15 * 60 * 1000): Promise<boolean> {
+    const localOk = this.markOAuthNonceConsumed(nonce, ttlMs);
+    if (!localOk) return false;
+    return markOAuthNonceConsumedInPrisma(nonce, ttlMs);
+  }
+
   // --- Deriv Connections ---
-  public setDerivConnection(conn: Omit<StoredDerivConnection, 'encryptedAccessToken'> & {
-    accessToken: string;
-  }): StoredDerivConnection {
+  public setDerivConnection(
+    conn: Omit<StoredDerivConnection, 'encryptedAccessToken' | 'encryptedRefreshToken'> & {
+      accessToken: string;
+      refreshToken?: string | null;
+      encryptedRefreshToken?: string | null;
+    }
+  ): StoredDerivConnection {
+    const encryptedRefreshToken =
+      conn.refreshToken !== undefined
+        ? conn.refreshToken
+          ? encryptSensitive(conn.refreshToken)
+          : null
+        : conn.encryptedRefreshToken ?? null;
+
     const stored: StoredDerivConnection = {
       userId: conn.userId,
       primaryLoginId: conn.primaryLoginId,
       activeLoginId: conn.activeLoginId,
       encryptedAccessToken: encryptSensitive(conn.accessToken),
+      encryptedRefreshToken,
       scopes: conn.scopes,
       status: conn.status,
       expiresAt: conn.expiresAt ?? null,
@@ -431,16 +591,28 @@ class PersistenceStore {
     return stored;
   }
 
-  public getDerivConnection(userId: string): (StoredDerivConnection & { accessToken?: string }) | null {
+  public hydrateDerivConnection(stored: StoredDerivConnection): void {
+    this.data.derivConnections[stored.userId] = stored;
+  }
+
+  public getDerivConnection(userId: string): (StoredDerivConnection & { accessToken?: string; refreshToken?: string }) | null {
     const stored = this.data.derivConnections[userId];
     if (!stored) return null;
     let accessToken: string | undefined;
+    let refreshToken: string | undefined;
     try {
       accessToken = decryptSensitive(stored.encryptedAccessToken);
     } catch {
       accessToken = undefined;
     }
-    return { ...stored, accessToken };
+    if (stored.encryptedRefreshToken) {
+      try {
+        refreshToken = decryptSensitive(stored.encryptedRefreshToken);
+      } catch {
+        refreshToken = undefined;
+      }
+    }
+    return { ...stored, accessToken, refreshToken };
   }
 
   public updateDerivAccounts(userId: string, accounts: DerivAccountInfo[], activeLoginId?: string): StoredDerivConnection | null {
@@ -501,6 +673,7 @@ class PersistenceStore {
       this.data.oauthAttempts = this.data.oauthAttempts.slice(0, 800);
     }
     this.scheduleSave();
+    void saveOAuthAttemptInPrisma(attempt);
   }
 
   public listOAuthAttempts(userId?: string): OAuthAttemptLog[] {
@@ -537,6 +710,7 @@ class PersistenceStore {
     };
     this.data.userAttributions[userId] = record;
     this.scheduleSave();
+    void saveAttributionToPrisma(record);
     return record;
   }
 
@@ -551,6 +725,7 @@ class PersistenceStore {
     };
     this.data.userAttributions[userId] = updated;
     this.scheduleSave();
+    void saveAttributionToPrisma(updated);
     return updated;
   }
 
@@ -567,21 +742,25 @@ class PersistenceStore {
     const clean = Array.from(new Set(symbols.map((s) => s.trim()).filter(Boolean))).slice(0, 50);
     this.data.watchlists[userId] = clean;
     this.scheduleSave();
+    void saveWatchlistToPrisma(userId, clean, this.data.watchlistGroups[userId] || []);
     return clean;
   }
 
   public getWatchlistGroups(userId: string): WatchlistGroup[] {
     const existing = this.data.watchlistGroups[userId];
     if (existing && existing.length > 0) return existing;
+    const defaultSymbols = this.getWatchlist(userId);
     const defaultList: WatchlistGroup[] = [
       {
         id: 'wl_default',
         name: 'Core Watchlist',
-        symbols: this.getWatchlist(userId),
+        symbols: defaultSymbols,
         updatedAt: new Date().toISOString(),
       },
     ];
     this.data.watchlistGroups[userId] = defaultList;
+    this.scheduleSave();
+    void saveWatchlistToPrisma(userId, defaultSymbols, defaultList);
     return defaultList;
   }
 
@@ -597,6 +776,7 @@ class PersistenceStore {
       this.data.watchlists[userId] = sanitized[0].symbols;
     }
     this.scheduleSave();
+    void saveWatchlistToPrisma(userId, this.getWatchlist(userId), sanitized);
     return sanitized;
   }
 
@@ -611,6 +791,7 @@ class PersistenceStore {
     if (idx >= 0) this.data.marketAlerts[idx] = alert;
     else this.data.marketAlerts.unshift(alert);
     this.scheduleSave();
+    void saveMarketAlertToPrisma(alert);
     return alert;
   }
 
@@ -618,7 +799,10 @@ class PersistenceStore {
     const before = this.data.marketAlerts.length;
     this.data.marketAlerts = this.data.marketAlerts.filter((a) => !(a.id === alertId && a.userId === userId));
     const changed = this.data.marketAlerts.length !== before;
-    if (changed) this.scheduleSave();
+    if (changed) {
+      this.scheduleSave();
+      void deleteMarketAlertFromPrisma(userId, alertId);
+    }
     return changed;
   }
 
@@ -635,6 +819,7 @@ class PersistenceStore {
       this.data.signals = this.data.signals.slice(0, 150);
     }
     this.scheduleSave();
+    void saveSignalToPrisma(sig);
     return sig;
   }
 
@@ -655,6 +840,7 @@ class PersistenceStore {
       this.data.strategies.unshift(strategy);
     }
     this.scheduleSave();
+    void saveStrategyToPrisma(strategy);
     return strategy;
   }
 
@@ -662,7 +848,10 @@ class PersistenceStore {
     const before = this.data.strategies.length;
     this.data.strategies = this.data.strategies.filter((s) => !(s.id === id && s.userId === userId));
     const changed = this.data.strategies.length !== before;
-    if (changed) this.scheduleSave();
+    if (changed) {
+      this.scheduleSave();
+      void deleteStrategyFromPrisma(userId, id);
+    }
     return changed;
   }
 
@@ -684,6 +873,7 @@ class PersistenceStore {
       this.data.bots.unshift(bot);
     }
     this.scheduleSave();
+    void saveBotToPrisma(bot);
     return bot;
   }
 
@@ -691,7 +881,10 @@ class PersistenceStore {
     const before = this.data.bots.length;
     this.data.bots = this.data.bots.filter((b) => !(b.id === botId && b.userId === userId));
     const changed = this.data.bots.length !== before;
-    if (changed) this.scheduleSave();
+    if (changed) {
+      this.scheduleSave();
+      void deleteBotFromPrisma(userId, botId);
+    }
     return changed;
   }
 
@@ -719,6 +912,7 @@ class PersistenceStore {
   public saveRiskLimit(limit: RiskLimitConfig): RiskLimitConfig {
     this.data.riskLimits[limit.userId] = limit;
     this.scheduleSave();
+    void saveRiskLimitToPrisma(limit);
     return limit;
   }
 
@@ -728,6 +922,7 @@ class PersistenceStore {
       this.data.riskEvents = this.data.riskEvents.slice(0, 1500);
     }
     this.scheduleSave();
+    void saveRiskEventToPrisma(ev);
   }
 
   public listRiskEvents(userId: string): RiskEventRecord[] {
@@ -748,6 +943,7 @@ class PersistenceStore {
       this.data.trades.unshift(trade);
     }
     this.scheduleSave();
+    void saveTradeToPrisma(trade);
     return trade;
   }
 
@@ -771,6 +967,7 @@ class PersistenceStore {
       this.data.financialTransactions.unshift(tx);
     }
     this.scheduleSave();
+    void saveFinancialTxToPrisma(tx);
     return tx;
   }
 
@@ -799,6 +996,7 @@ class PersistenceStore {
       this.data.notifications = this.data.notifications.slice(0, 4000);
     }
     this.scheduleSave();
+    void saveNotificationToPrisma(notif);
     return notif;
   }
 
@@ -807,6 +1005,7 @@ class PersistenceStore {
     if (!item) return false;
     item.read = true;
     this.scheduleSave();
+    void markNotificationReadInPrisma(userId, notificationId);
     return true;
   }
 
@@ -815,6 +1014,7 @@ class PersistenceStore {
       if (n.userId === userId) n.read = true;
     });
     this.scheduleSave();
+    void markNotificationReadInPrisma(userId);
   }
 
   // --- Journal ---
@@ -830,6 +1030,7 @@ class PersistenceStore {
       this.data.journalEntries.unshift(entry);
     }
     this.scheduleSave();
+    void saveJournalEntryToPrisma(entry);
     return entry;
   }
 
@@ -837,7 +1038,10 @@ class PersistenceStore {
     const before = this.data.journalEntries.length;
     this.data.journalEntries = this.data.journalEntries.filter((j) => !(j.id === entryId && j.userId === userId));
     const changed = this.data.journalEntries.length !== before;
-    if (changed) this.scheduleSave();
+    if (changed) {
+      this.scheduleSave();
+      void deleteJournalEntryFromPrisma(userId, entryId);
+    }
     return changed;
   }
 
@@ -860,6 +1064,7 @@ class PersistenceStore {
   public setSubscription(sub: StoredSubscription): StoredSubscription {
     this.data.subscriptions[sub.userId] = sub;
     this.scheduleSave();
+    void saveSubscriptionToPrisma(sub);
     return sub;
   }
 
@@ -877,6 +1082,7 @@ class PersistenceStore {
       this.data.supportTickets.unshift(ticket);
     }
     this.scheduleSave();
+    void saveSupportTicketToPrisma(ticket);
     return ticket;
   }
 
@@ -892,6 +1098,7 @@ class PersistenceStore {
       this.data.auditLogs = this.data.auditLogs.slice(0, 4000);
     }
     this.scheduleSave();
+    void saveAuditLogToPrisma(record);
     return record;
   }
 
@@ -907,6 +1114,7 @@ class PersistenceStore {
     const next = (this.data.aiUsageDaily[key] || 0) + 1;
     this.data.aiUsageDaily[key] = next;
     this.scheduleSave();
+    void incrementAiUsageInPrisma(userId, day, next);
     return next;
   }
 
@@ -934,7 +1142,20 @@ class PersistenceStore {
     this.data.notifications = this.data.notifications.filter((n) => n.userId !== userId);
     this.data.journalEntries = this.data.journalEntries.filter((j) => j.userId !== userId);
     this.data.supportTickets = this.data.supportTickets.filter((s) => s.userId !== userId);
+    this.data.oauthAttempts = this.data.oauthAttempts.filter((a) => a.userId !== userId);
+    this.data.auditLogs = this.data.auditLogs.filter((l) => l.userId !== userId && l.actorId !== userId);
+    for (const key of Object.keys(this.data.aiUsageDaily)) {
+      if (key.startsWith(`${userId}:`)) {
+        delete this.data.aiUsageDaily[key];
+      }
+    }
     this.flushSync();
+    void deleteAllUserDataFromPrisma(userId);
+  }
+
+  public async deleteUserDataAsync(userId: string): Promise<void> {
+    this.deleteUserData(userId);
+    await deleteAllUserDataFromPrisma(userId);
   }
 }
 

@@ -75,6 +75,72 @@ function AttributionCaptureEffect() {
   return null;
 }
 
+function OAuthReturnCleanupEffect() {
+  const location = useLocation();
+  const { refreshMe, oauthRecoveryError, setOAuthRecoveryError, clearOAuthRecoveryError, startDerivOAuth } = useAuth();
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get('oauth') === 'success') {
+      let active = true;
+      refreshMe()
+        .then((restoredUser) => {
+          if (!active) return;
+          if (!restoredUser) {
+            setOAuthRecoveryError(
+              'Deriv OAuth completed, but your QUANTIS session cookie could not be restored. Retry session sync or reconnect Deriv.'
+            );
+          } else {
+            params.delete('oauth');
+            const cleanSearch = params.toString() ? `?${params.toString()}` : '';
+            const newUrl = `${location.pathname}${cleanSearch}${location.hash}`;
+            window.history.replaceState({}, document.title, newUrl);
+          }
+        })
+        .catch(() => {
+          if (active) {
+            setOAuthRecoveryError('Session sync failed after Deriv OAuth callback. Retry session sync or reconnect Deriv.');
+          }
+        });
+      return () => {
+        active = false;
+      };
+    }
+  }, [location.search, location.pathname, location.hash, refreshMe, setOAuthRecoveryError]);
+
+  if (!oauthRecoveryError) return null;
+
+  return (
+    <div
+      role="alert"
+      className="bg-[#EF4444]/10 border-b border-[#EF4444]/30 px-4 py-2.5 text-xs text-[#EF4444] flex flex-wrap items-center justify-between gap-3"
+    >
+      <span>{oauthRecoveryError}</span>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            refreshMe().catch(() => {});
+          }}
+          className="rounded border border-[#EF4444]/40 px-2.5 py-1 font-semibold hover:bg-[#EF4444]/10 cursor-pointer"
+        >
+          Retry Session Sync
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            clearOAuthRecoveryError();
+            startDerivOAuth('/app/connections', 'connect').catch(() => {});
+          }}
+          className="rounded bg-[#EF4444] text-white px-2.5 py-1 font-semibold cursor-pointer"
+        >
+          Reconnect Deriv
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function RequireAuth({ children }: { children: React.ReactElement }) {
   const { user, loading } = useAuth();
   const location = useLocation();
@@ -119,6 +185,7 @@ export function App() {
         <MarketProvider>
           <BrowserRouter>
             <AttributionCaptureEffect />
+            <OAuthReturnCleanupEffect />
             <Routes>
               {/* Public Routes (16+ routes) */}
               <Route element={<PublicLayout />}>

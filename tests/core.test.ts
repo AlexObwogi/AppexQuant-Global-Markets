@@ -27,6 +27,8 @@ import { evaluateTradeRisk, validateNoMartingaleConfig } from '../src/server/ser
 import { classifyDerivAccountType, initiateDerivOAuth } from '../src/server/deriv/oauth.ts';
 import { createFinancialRequest } from '../src/server/services/financialLedger.ts';
 import { store } from '../src/server/store/persistence.ts';
+import { PublicDerivSocketManager } from '../src/lib/derivSockets.ts';
+import { getPrismaClient, reportPrismaError, resetPrismaBreakerForTests } from '../src/lib/db/client.ts';
 import type { CandleBar, StrategyDSL } from '../src/shared/types.ts';
 
 function generateSyntheticPriceSeries(len = 120): CandleBar[] {
@@ -283,4 +285,169 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
       })
     ).toThrow(/exceeds available balance/i);
   });
+
+  it('throws on missing or short SESSION_SECRET in production or Vercel environments', () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevVercel = process.env.VERCEL;
+    const prevSecret = process.env.SESSION_SECRET;
+
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.SESSION_SECRET;
+      expect(() => getSessionSigningKey()).toThrow(/Fatal configuration error/i);
+
+      process.env.SESSION_SECRET = 'too-short-secret';
+      expect(() => getSessionSigningKey()).toThrow(/at least 32 characters/i);
+
+      delete process.env.NODE_ENV;
+      process.env.VERCEL = '1';
+      process.env.SESSION_SECRET = 'short';
+      expect(() => getHmacKey()).toThrow(/at least 32 characters/i);
+
+      process.env.SESSION_SECRET = 'a'.repeat(32);
+      expect(getSessionSigningKey().length).toBe(32);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevSecret === undefined) delete process.env.SESSION_SECRET;
+      else process.env.SESSION_SECRET = prevSecret;
+    }
+  });
+
+  it('closes superseded CONNECTING socket cleanly on open when close() is followed immediately by connect()', () => {
+    const prevWs = (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
+    const instances: Array<{
+      readyState: number;
+      closeCalled: boolean;
+      onopen: (() => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      onmessage: ((e: { data: string }) => void) | null;
+      close: () => void;
+      send: () => void;
+    }> = [];
+
+    class MockWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = 0;
+      closeCalled = false;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      constructor(_url: string) {
+        instances.push(this);
+      }
+      close() {
+        this.closeCalled = true;
+        this.readyState = 3;
+        this.onclose?.();
+      }
+      send() {}
+    }
+
+    (globalThis as { WebSocket?: typeof WebSocket }).WebSocket = MockWebSocket as unknown as typeof WebSocket;
+    try {
+      const manager = new PublicDerivSocketManager();
+      const first = manager.connect() as unknown as typeof instances[0];
+      expect(instances).toHaveLength(1);
+      expect(first.readyState).toBe(0);
+
+      // Close while CONNECTING, then immediately reconnect before first.onopen fires
+      manager.close();
+      expect(first.closeCalled).toBe(false);
+
+      const second = manager.connect() as unknown as typeof instances[0];
+      expect(instances).toHaveLength(2);
+      expect(second).not.toBe(first);
+
+      // When first socket finally opens, it MUST immediately close itself without disrupting second socket
+      first.readyState = 1;
+      first.onopen?.();
+      expect(first.closeCalled).toBe(true);
+      expect(second.closeCalled).toBe(false);
+      expect(manager.getState()).toBe('CONNECTING');
+
+      // When second socket opens, manager transitions cleanly to CONNECTED
+      second.readyState = 1;
+      second.onopen?.();
+      expect(manager.getState()).toBe('CONNECTED');
+      expect(second.closeCalled).toBe(false);
+    } finally {
+      if (prevWs === undefined) delete (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
+      else (globalThis as { WebSocket?: typeof WebSocket }).WebSocket = prevWs;
+    }
+  });
+
+  it('persists default watchlist groups on read and cleans up all user-scoped records on deleteUserData', () => {
+    const user = store.upsertUser({
+      id: 'usr_cleanup_1',
+      email: 'cleanup@quantis.test',
+      fullName: 'Cleanup Tester',
+      role: 'USER',
+      status: 'ACTIVE',
+      emailVerified: true,
+      mfaEnabled: false,
+      country: 'KE',
+      passwordHash: hashPassword('Secret123'),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const initialGroups = store.getWatchlistGroups(user.id);
+    expect(initialGroups.length).toBeGreaterThan(0);
+    // Verify default group was persisted cleanly in store across subsequent reads/updates
+    const secondRead = store.getWatchlistGroups(user.id);
+    expect(secondRead[0].id).toBe(initialGroups[0].id);
+
+    store.addOAuthAttempt({
+      correlationId: 'oauth_cleanup_1',
+      userId: user.id,
+      action: 'connect',
+      stage: 'INITIATED',
+      success: false,
+      redirectUri: 'https://quantis.example.com/api/auth/deriv/callback',
+      createdAt: new Date().toISOString(),
+    });
+    store.addAuditLog({
+      actorId: user.id,
+      userId: user.id,
+      action: 'TEST_ACTION',
+      resourceType: 'USER',
+      resourceId: user.id,
+    });
+    store.incrementAiUsage(user.id);
+    expect(store.getAiUsage(user.id)).toBe(1);
+
+    store.deleteUserData(user.id);
+    expect(store.findUserById(user.id)).toBeUndefined();
+    expect(store.listOAuthAttempts(user.id)).toHaveLength(0);
+    expect(store.listAuditLogs(user.id)).toHaveLength(0);
+    expect(store.getAiUsage(user.id)).toBe(0);
+  });
+
+  it('trips Prisma connectivity circuit breaker on unreachable database and suppresses repeat errors', () => {
+    const prevDbUrl = process.env.DATABASE_URL;
+    try {
+      process.env.DATABASE_URL = 'postgresql://postgres:pass@127.0.0.1:59999/postgres';
+      resetPrismaBreakerForTests();
+
+      expect(getPrismaClient()).not.toBeNull();
+      reportPrismaError(
+        'Failed to persist signal to Prisma',
+        new Error("Can't reach database server at `db.example.supabase.co:5432`")
+      );
+      expect(getPrismaClient()).toBeNull();
+    } finally {
+      resetPrismaBreakerForTests();
+      if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDbUrl;
+    }
+  });
 });
+

@@ -56,7 +56,7 @@ export function AdminOverviewPage() {
 export function AdminUsersPage() {
   const [users, setUsers] = useState<Array<{
     id: string;
-    email: string;
+    email: string | null;
     fullName: string;
     role: UserRole;
     status: UserStatus;
@@ -108,7 +108,7 @@ export function AdminUsersPage() {
               <tr key={u.id}>
                 <td className="px-4 py-3">
                   <div className="font-semibold">{u.fullName}</div>
-                  <div className="text-xs font-mono text-[#6B7280]">{u.email}</div>
+                  <div className="text-xs font-mono text-[#6B7280]">{u.email || u.id}</div>
                 </td>
                 <td className="px-4 py-3 font-mono text-xs">{u.role}</td>
                 <td className="px-4 py-3 uppercase text-xs">{u.planId}</td>

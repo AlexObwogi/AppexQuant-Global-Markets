@@ -2,8 +2,9 @@ import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { CandleBar, LiveTick, MarketSymbol } from '../../shared/types.ts';
-import { handleDerivTokenExpired, mintDerivOtpWebSocketUrl } from './oauth.ts';
+import { ensureValidDerivAccessToken, handleDerivTokenExpired, mintDerivOtpWebSocketUrl } from './oauth.ts';
 import { store } from '../store/persistence.ts';
+import { recordExecutionSocketResult, updateMarketFeedTelemetry } from './statusRegistry.ts';
 
 export type GatewayConnectionState = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'DISCONNECTED' | 'ERROR';
 
@@ -67,6 +68,7 @@ class DerivMarketGateway {
   private lastError: string | null = null;
 
   private activeSymbols: MarketSymbol[] = [...DEFAULT_FALLBACK_SYMBOLS];
+  private symbolsFetchedAt: number | null = null;
   private subscribedSymbols = new Set<string>(SERVER_CORE_SYMBOLS);
   private activeUpstreamSubscriptions = new Set<string>();
   private subscriptionIds = new Map<string, string>();
@@ -151,6 +153,11 @@ class DerivMarketGateway {
   }
 
   private emitStatus(): void {
+    updateMarketFeedTelemetry({
+      state: this.state,
+      lastTickAt: this.lastTickAt,
+      lastError: this.lastError,
+    });
     const status = this.getStatus();
     for (const cb of this.statusListeners) {
       try {
@@ -327,6 +334,89 @@ class DerivMarketGateway {
     });
   }
 
+  private async oneShotPublicRpc(payload: Record<string, unknown>, timeoutMs = 10_000): Promise<Record<string, unknown>> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.sendRpc(payload, timeoutMs);
+    }
+    if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+      throw new Error('Deriv market feed is not currently connected.');
+    }
+
+    const wsUrl = this.resolvePublicWsUrl();
+    const reqId = this.reqIdCounter++;
+    const socket = new WebSocket(wsUrl);
+
+    try {
+      return await new Promise<Record<string, unknown>>((resolve, reject) => {
+        let settled = false;
+        const finishResolve = (val: Record<string, unknown>) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(val);
+          }
+        };
+        const finishReject = (err: Error) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        };
+
+        const timer = setTimeout(() => {
+          finishReject(new Error('Deriv one-shot public WebSocket request timed out.'));
+        }, timeoutMs);
+
+        socket.on('open', () => {
+          try {
+            socket.send(JSON.stringify({ ...payload, req_id: reqId }));
+          } catch (err) {
+            finishReject(err instanceof Error ? err : new Error('Failed sending Deriv one-shot request.'));
+          }
+        });
+
+        socket.on('message', (raw) => {
+          try {
+            const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+            if (msg.req_id !== undefined && Number(msg.req_id) !== reqId) return;
+            if (msg.error && typeof msg.error === 'object') {
+              const errObj = msg.error as { message?: string };
+              finishReject(new Error(errObj.message || 'Deriv API returned an error.'));
+              return;
+            }
+            finishResolve(msg);
+          } catch {
+            // ignore non-JSON frame
+          }
+        });
+
+        socket.on('error', (err) => {
+          finishReject(err instanceof Error ? err : new Error('Deriv one-shot socket error.'));
+        });
+
+        socket.on('close', () => {
+          finishReject(new Error('Deriv one-shot socket closed before response.'));
+        });
+      });
+    } finally {
+      try {
+        if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+          socket.close();
+        }
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+
+  private async sendOrOneShotRpc(payload: Record<string, unknown>, timeoutMs = 10_000): Promise<Record<string, unknown>> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.sendRpc(payload, timeoutMs);
+    }
+    return this.oneShotPublicRpc(payload, timeoutMs);
+  }
+
   private handleMessage(raw: string): void {
     let msg: Record<string, unknown>;
     try {
@@ -365,18 +455,20 @@ class DerivMarketGateway {
       const prev = this.latestTicks.get(t.symbol);
       const prevQuote = prev?.quote ?? t.quote;
       const changePct = prevQuote > 0 ? ((t.quote - prevQuote) / prevQuote) * 100 : 0;
+      const now = Date.now();
       const liveTick: LiveTick = {
         symbol: t.symbol,
         quote: t.quote,
         bid: t.bid,
         ask: t.ask,
-        epoch: t.epoch || Math.floor(Date.now() / 1000),
+        epoch: t.epoch || Math.floor(now / 1000),
         changePct,
         prevQuote,
-        receivedAt: Date.now(),
+        receivedAt: now,
       };
-      this.lastTickAt = Date.now();
+      this.lastTickAt = now;
       this.latestTicks.set(t.symbol, liveTick);
+      updateMarketFeedTelemetry({ state: 'CONNECTED', lastTickAt: now, lastError: null });
       this.broadcastTick(liveTick);
     }
   }
@@ -412,37 +504,64 @@ class DerivMarketGateway {
     return map[rawMarket] || rawMarket.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()) || 'Market';
   }
 
+  private parseActiveSymbolsResponse(res: Record<string, unknown>): MarketSymbol[] {
+    if (!Array.isArray(res.active_symbols)) return [];
+    return (res.active_symbols as Array<Record<string, unknown>>)
+      .map((s): MarketSymbol | null => {
+        const sym = typeof s.underlying_symbol === 'string'
+          ? s.underlying_symbol
+          : typeof s.symbol === 'string'
+            ? s.symbol
+            : '';
+        if (!sym) return null;
+        const market = String(s.market || 'synthetic_index');
+        return {
+          symbol: sym,
+          displayName: String(s.underlying_symbol_name || s.display_name || sym),
+          market,
+          submarket: String(s.submarket || ''),
+          pip: Number(s.pip_size ?? s.pip ?? 0.01),
+          marketDisplayName: this.formatMarketDisplayName(market, s.market_display_name),
+          exchangeIsOpen: Boolean(s.exchange_is_open ?? true),
+        };
+      })
+      .filter((item): item is MarketSymbol => item !== null)
+      .slice(0, 250);
+  }
+
+  public async ensureFreshSymbols(force = false): Promise<MarketSymbol[]> {
+    const SYMBOL_CACHE_TTL_MS = 10 * 60 * 1000;
+    if (
+      !force &&
+      this.symbolsFetchedAt &&
+      Date.now() - this.symbolsFetchedAt < SYMBOL_CACHE_TTL_MS &&
+      this.activeSymbols.length > DEFAULT_FALLBACK_SYMBOLS.length
+    ) {
+      return this.activeSymbols;
+    }
+    try {
+      const res = await this.sendOrOneShotRpc({ active_symbols: 'brief' }, 10_000);
+      const parsed = this.parseActiveSymbolsResponse(res);
+      if (parsed.length > 0) {
+        this.activeSymbols = parsed;
+        this.symbolsFetchedAt = Date.now();
+        this.emitStatus();
+      }
+    } catch {
+      // Retain existing catalog cleanly if upstream is temporarily unavailable
+    }
+    return this.activeSymbols;
+  }
+
   private async bootstrapFeed(): Promise<void> {
     try {
       const res = await this.sendRpc({ active_symbols: 'brief' }, 12_000);
-      if (Array.isArray(res.active_symbols)) {
-        const parsed = (res.active_symbols as Array<Record<string, unknown>>)
-          .map((s): MarketSymbol | null => {
-            const sym = typeof s.underlying_symbol === 'string'
-              ? s.underlying_symbol
-              : typeof s.symbol === 'string'
-                ? s.symbol
-                : '';
-            if (!sym) return null;
-            const market = String(s.market || 'synthetic_index');
-            return {
-              symbol: sym,
-              displayName: String(s.underlying_symbol_name || s.display_name || sym),
-              market,
-              submarket: String(s.submarket || ''),
-              pip: Number(s.pip_size ?? s.pip ?? 0.01),
-              marketDisplayName: this.formatMarketDisplayName(market, s.market_display_name),
-              exchangeIsOpen: Boolean(s.exchange_is_open ?? true),
-            };
-          })
-          .filter((item): item is MarketSymbol => item !== null)
-          .slice(0, 250);
-
-        if (parsed.length > 0) {
-          this.activeSymbols = parsed;
-          this.emitStatus();
-          this.hydrateCatalogQuotes(parsed).catch(() => {});
-        }
+      const parsed = this.parseActiveSymbolsResponse(res);
+      if (parsed.length > 0) {
+        this.activeSymbols = parsed;
+        this.symbolsFetchedAt = Date.now();
+        this.emitStatus();
+        this.hydrateCatalogQuotes(parsed).catch(() => {});
       }
     } catch {
       // Keep fallback symbol directory cleanly if upstream is unreachable
@@ -575,33 +694,31 @@ class DerivMarketGateway {
       return { candles: cached.candles, source: 'DERIV_LIVE' };
     }
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      try {
-        const resp = await this.sendRpc(
-          {
-            ticks_history: symbol,
-            adjust_start_time: 1,
-            count,
-            end: 'latest',
-            granularity,
-            style: 'candles',
-          },
-          12_000
-        );
-        if (Array.isArray(resp.candles)) {
-          const candles: CandleBar[] = (resp.candles as Array<Record<string, unknown>>).map((c) => ({
-            time: Number(c.epoch),
-            open: Number(c.open),
-            high: Number(c.high),
-            low: Number(c.low),
-            close: Number(c.close),
-          }));
-          this.candleCache.set(cacheKey, { candles, fetchedAt: Date.now() });
-          return { candles, source: 'DERIV_LIVE' };
-        }
-      } catch {
-        // fall through to cached or unavailable
+    try {
+      const resp = await this.sendOrOneShotRpc(
+        {
+          ticks_history: symbol,
+          adjust_start_time: 1,
+          count,
+          end: 'latest',
+          granularity,
+          style: 'candles',
+        },
+        12_000
+      );
+      if (Array.isArray(resp.candles)) {
+        const candles: CandleBar[] = (resp.candles as Array<Record<string, unknown>>).map((c) => ({
+          time: Number(c.epoch),
+          open: Number(c.open),
+          high: Number(c.high),
+          low: Number(c.low),
+          close: Number(c.close),
+        }));
+        this.candleCache.set(cacheKey, { candles, fetchedAt: Date.now() });
+        return { candles, source: 'DERIV_LIVE' };
       }
+    } catch {
+      // fall through to cached or unavailable
     }
 
     if (cached) {
@@ -612,9 +729,8 @@ class DerivMarketGateway {
   }
 
   public async getContractsFor(symbol: string, _currency = 'USD'): Promise<unknown[]> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return [];
     try {
-      const resp = await this.sendRpc({ contracts_for: symbol }, 10_000);
+      const resp = await this.sendOrOneShotRpc({ contracts_for: symbol }, 10_000);
       const cf = resp.contracts_for as { available?: unknown[] } | unknown[] | undefined;
       if (Array.isArray(cf)) return cf;
       const contracts = cf?.available;
@@ -632,7 +748,7 @@ class DerivMarketGateway {
     durationUnit: 't' | 's' | 'm';
     currency: string;
   }): Promise<Record<string, unknown>> {
-    const resp = await this.sendRpc({
+    const resp = await this.sendOrOneShotRpc({
       proposal: 1,
       amount: params.stake,
       basis: 'stake',
@@ -646,19 +762,16 @@ class DerivMarketGateway {
   }
 
   public async mintAuthenticatedWsUrl(userId: string, accountLoginId: string): Promise<string> {
+    const validAccessToken = await ensureValidDerivAccessToken(userId);
     const conn = store.getDerivConnection(userId);
-    if (!conn || conn.status !== 'CONNECTED' || !conn.accessToken) {
+    if (!conn || conn.status !== 'CONNECTED' || !validAccessToken) {
       throw new Error('Deriv account is not connected or authorization expired.');
-    }
-    if (conn.expiresAt && Date.now() >= new Date(conn.expiresAt).getTime()) {
-      handleDerivTokenExpired(userId, 'Deriv access token expired; reauthorize via Deriv OAuth to trade.');
-      throw new Error('Deriv authorization expired. Please reconnect your Deriv account.');
     }
 
     try {
       // Single-use OTP URL (valid for 120s); never send legacy authorize message over this socket.
       return await mintDerivOtpWebSocketUrl({
-        accessToken: conn.accessToken,
+        accessToken: validAccessToken,
         accountLoginId,
       });
     } catch (err: unknown) {
@@ -696,7 +809,9 @@ class DerivMarketGateway {
         } catch {
           // ignore
         }
-        reject(new Error('Execution socket timed out waiting for Deriv confirmation.'));
+        const err = new Error('Execution socket timed out waiting for Deriv confirmation.');
+        recordExecutionSocketResult(false, err.message);
+        reject(err);
       }, 15_000);
 
       authSocket.on('open', () => {
@@ -731,14 +846,27 @@ class DerivMarketGateway {
           if (msg.error) {
             clearTimeout(timer);
             authSocket.close();
-            reject(new Error(msg.error.message || 'Deriv rejected order execution.'));
+            const err = new Error(msg.error.message || 'Deriv rejected order execution.');
+            recordExecutionSocketResult(false, err.message);
+            reject(err);
             return;
           }
           if (msg.proposal?.id) {
+            const askPrice = Number(msg.proposal.ask_price);
+            if (!Number.isFinite(askPrice) || askPrice <= 0 || askPrice > params.stake * 1.01) {
+              clearTimeout(timer);
+              authSocket.close();
+              const err = new Error(
+                `Order aborted: Deriv proposal ask price (${Number.isFinite(askPrice) ? askPrice : 'invalid'}) exceeds permitted stake limit (${(params.stake * 1.01).toFixed(2)}).`
+              );
+              recordExecutionSocketResult(false, err.message);
+              reject(err);
+              return;
+            }
             authSocket.send(
               JSON.stringify({
                 buy: msg.proposal.id,
-                price: Number(msg.proposal.ask_price ?? params.stake),
+                price: askPrice,
                 req_id: 101,
               })
             );
@@ -747,6 +875,7 @@ class DerivMarketGateway {
           if (msg.buy) {
             clearTimeout(timer);
             authSocket.close();
+            recordExecutionSocketResult(true);
             resolve({
               contractId: String(msg.buy.contract_id || ''),
               transactionRef: String(msg.buy.transaction_id || ''),
@@ -758,13 +887,17 @@ class DerivMarketGateway {
         } catch (err) {
           clearTimeout(timer);
           authSocket.close();
-          reject(err instanceof Error ? err : new Error('Failed parsing Deriv order response.'));
+          const normalized = err instanceof Error ? err : new Error('Failed parsing Deriv order response.');
+          recordExecutionSocketResult(false, normalized.message);
+          reject(normalized);
         }
       });
 
       authSocket.on('error', (err) => {
         clearTimeout(timer);
-        reject(new Error(err.message || 'Deriv execution socket error.'));
+        const normalized = new Error(err.message || 'Deriv execution socket error.');
+        recordExecutionSocketResult(false, normalized.message);
+        reject(normalized);
       });
     });
   }
@@ -830,6 +963,145 @@ class DerivMarketGateway {
         reject(new Error(err.message || 'Deriv sell socket error.'));
       });
     });
+  }
+
+  public async checkOpenContracts(params: {
+    userId: string;
+    accountLoginId: string;
+    contractIds: string[];
+  }): Promise<
+    Record<
+      string,
+      {
+        contractId: string;
+        isSold: boolean;
+        status?: string;
+        sellPrice?: number;
+        payout?: number;
+        profit?: number;
+        exitSpot?: number;
+        currentSpot?: number;
+      }
+    >
+  > {
+    const ids = Array.from(new Set(params.contractIds.map((c) => c.trim()).filter(Boolean)));
+    if (ids.length === 0) return {};
+
+    const otpWsUrl = await this.mintAuthenticatedWsUrl(params.userId, params.accountLoginId);
+    const results: Record<
+      string,
+      {
+        contractId: string;
+        isSold: boolean;
+        status?: string;
+        sellPrice?: number;
+        payout?: number;
+        profit?: number;
+        exitSpot?: number;
+        currentSpot?: number;
+      }
+    > = {};
+
+    const authSocket = new WebSocket(otpWsUrl);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const reqMap = new Map<number, string>();
+        let reqSeq = 3000;
+
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (err && Object.keys(results).length === 0) {
+            reject(err);
+          } else {
+            resolve();
+          }
+        };
+
+        const timer = setTimeout(() => {
+          done();
+        }, 8_000);
+
+        authSocket.on('open', () => {
+          for (const cid of ids) {
+            const reqId = reqSeq++;
+            reqMap.set(reqId, cid);
+            authSocket.send(
+              JSON.stringify({
+                proposal_open_contract: 1,
+                contract_id: Number(cid) || cid,
+                req_id: reqId,
+              })
+            );
+          }
+        });
+
+        authSocket.on('message', (raw) => {
+          try {
+            const msg = JSON.parse(String(raw)) as {
+              req_id?: number;
+              error?: { message?: string };
+              proposal_open_contract?: {
+                contract_id?: string | number;
+                is_sold?: number | boolean;
+                status?: string;
+                sell_price?: number | string;
+                payout?: number | string;
+                profit?: number | string;
+                exit_tick?: number | string;
+                current_spot?: number | string;
+              };
+            };
+            const reqId = typeof msg.req_id === 'number' ? msg.req_id : undefined;
+            if (msg.error && reqId && reqMap.has(reqId)) {
+              reqMap.delete(reqId);
+            } else if (msg.proposal_open_contract) {
+              const poc = msg.proposal_open_contract;
+              const cid = String(poc.contract_id || (reqId ? reqMap.get(reqId) : '') || '');
+              if (cid) {
+                const isSold = poc.is_sold === 1 || poc.is_sold === true || poc.status === 'won' || poc.status === 'lost' || poc.status === 'sold';
+                results[cid] = {
+                  contractId: cid,
+                  isSold,
+                  status: typeof poc.status === 'string' ? poc.status.toLowerCase() : undefined,
+                  sellPrice: poc.sell_price !== undefined ? Number(poc.sell_price) : undefined,
+                  payout: poc.payout !== undefined ? Number(poc.payout) : undefined,
+                  profit: poc.profit !== undefined ? Number(poc.profit) : undefined,
+                  exitSpot: poc.exit_tick !== undefined ? Number(poc.exit_tick) : undefined,
+                  currentSpot: poc.current_spot !== undefined ? Number(poc.current_spot) : undefined,
+                };
+              }
+              if (reqId) reqMap.delete(reqId);
+            }
+            if (reqMap.size === 0) {
+              done();
+            }
+          } catch {
+            // ignore non-JSON frame
+          }
+        });
+
+        authSocket.on('error', (err) => {
+          done(new Error(err.message || 'Deriv settlement check socket error.'));
+        });
+
+        authSocket.on('close', () => {
+          done();
+        });
+      });
+    } finally {
+      try {
+        if (authSocket.readyState === WebSocket.OPEN || authSocket.readyState === WebSocket.CONNECTING) {
+          authSocket.close();
+        }
+      } catch {
+        // ignore close error
+      }
+    }
+
+    return results;
   }
 
   public handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {

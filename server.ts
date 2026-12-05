@@ -4,8 +4,11 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { z } from 'zod';
+import crypto from 'crypto';
 import type { BotLifecycleState, PlanId, UserRole, UserStatus } from './src/shared/types.ts';
 import {
+  decryptSensitive,
+  encryptSensitive,
   generateId,
   generateTotpSecret,
   hashPassword,
@@ -19,18 +22,31 @@ import {
 } from './src/server/services/crypto.ts';
 import { getPlanEntitlements, PLAN_ENTITLEMENTS } from './src/server/services/entitlements.ts';
 import { checkDatabaseReadiness, store, type StoredAuthUser } from './src/server/store/persistence.ts';
+import { probePrismaConnectivity } from './src/lib/db/client.ts';
+import { checkDistributedRateLimitInPrisma, listActiveBootUserIdsFromPrisma } from './src/lib/db/prismaRepo.ts';
 import {
+  deleteDerivFromPrisma,
   disconnectDerivConnection,
   exchangeDerivAuthorizationCode,
   getDerivOAuthConfig,
   getSafeDerivConnection,
+  hydrateUserFromPrisma,
   initiateDerivOAuth,
+  initiateDerivOAuthAsync,
   isDerivOAuthConfigured,
   renderOAuthPopupHtml,
   switchDerivActiveAccount,
   syncDerivConnectionAccounts,
+  syncDerivToPrisma,
 } from './src/server/deriv/oauth.ts';
+import {
+  getCachedDerivBalance,
+  invalidateDerivBalanceCache,
+  setCachedDerivBalance,
+} from './src/server/deriv/balanceCache.ts';
+import { logger, requestLoggingMiddleware } from './src/server/services/logger.ts';
 import { derivGateway } from './src/server/deriv/gateway.ts';
+import { tradeSettler } from './src/server/workers/tradeSettler.ts';
 import {
   computeATR,
   computeBollingerBands,
@@ -74,10 +90,29 @@ const SESSION_COOKIE = 'quantis_session';
 const OAUTH_TX_COOKIE = 'quantis_oauth_tx';
 const RATE_BUCKETS = new Map<string, { count: number; resetAt: number }>();
 
+function getRateLimitKey(req: AuthedRequest): string {
+  const claims = req.auth || extractSession(req);
+  if (claims?.userId) {
+    return `user:${claims.userId}:${req.path}`;
+  }
+  return `ip:${req.ip || 'unknown'}:${req.path}`;
+}
+
 function rateLimit(maxHits: number, windowMs: number) {
-  return (req: Request, res: Response, next: NextFunction) => {
-    if (process.env.VITEST || process.env.NODE_ENV === 'test') return next();
-    const key = `${req.ip || 'unknown'}:${req.path}`;
+  return async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if ((process.env.VITEST || process.env.NODE_ENV === 'test') && process.env.ENABLE_RATE_LIMIT_TEST !== 'true') {
+      return next();
+    }
+    const key = getRateLimitKey(req);
+    const distResult = await checkDistributedRateLimitInPrisma(key, maxHits, windowMs).catch(() => null);
+    if (distResult !== null) {
+      if (!distResult) {
+        res.status(429).json({ error: 'Too many requests. Please wait a moment and retry.', code: 'RATE_LIMITED' });
+        return;
+      }
+      return next();
+    }
+
     const now = Date.now();
     const bucket = RATE_BUCKETS.get(key);
     if (!bucket || now > bucket.resetAt) {
@@ -93,6 +128,27 @@ function rateLimit(maxHits: number, windowMs: number) {
   };
 }
 
+function getAllowedAppOrigins(): string[] {
+  const candidates = [
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_SITE_URL,
+    process.env.FRONTEND_ORIGIN,
+    ...(process.env.ALLOWED_CORS_ORIGINS || '').split(','),
+  ]
+    .map((v) => v?.trim())
+    .filter((v): v is string => Boolean(v));
+
+  const out: string[] = [];
+  for (const c of candidates) {
+    try {
+      out.push(new URL(c).origin);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return Array.from(new Set(out));
+}
+
 function getRequestOrigin(req: Request): string {
   const protoHeader = req.headers['x-forwarded-proto'];
   const proto = typeof protoHeader === 'string' ? protoHeader.split(',')[0].trim() : req.protocol || 'http';
@@ -100,33 +156,32 @@ function getRequestOrigin(req: Request): string {
   const rawHost = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
   const host = rawHost ? rawHost.split(',')[0].trim() : '';
 
-  if (host) {
-    const hostname = host.split(':')[0].toLowerCase();
-    const envHosts = [process.env.APP_URL, process.env.NEXT_PUBLIC_SITE_URL]
-      .filter(Boolean)
-      .map((u) => {
-        try {
-          return new URL(u!).host.toLowerCase();
-        } catch {
-          return '';
-        }
-      });
+  const envOrigins = getAllowedAppOrigins();
+  const envHosts = envOrigins.map((o) => {
+    try {
+      return new URL(o).host.toLowerCase();
+    } catch {
+      return '';
+    }
+  });
 
+  if (host && /^[a-z0-9.-]+(:\d{1,5})?$/i.test(host)) {
+    const hostname = host.split(':')[0].toLowerCase();
     if (
       hostname === 'localhost' ||
       hostname === '127.0.0.1' ||
-      hostname.endsWith('.run.app') ||
       hostname.endsWith('.vercel.app') ||
-      envHosts.includes(host.toLowerCase())
+      envHosts.includes(host.toLowerCase()) ||
+      envHosts.length === 0
     ) {
       return `${proto === 'https' ? 'https' : 'http'}://${host}`;
     }
   }
 
-  if (process.env.APP_URL?.trim()) {
-    return process.env.APP_URL.trim().replace(/\/+$/, '');
+  if (envOrigins[0]) {
+    return envOrigins[0];
   }
-  return `${proto}://${host || 'localhost:3000'}`;
+  return `${proto === 'https' ? 'https' : 'http'}://${host || 'localhost:3000'}`;
 }
 
 function parseCookies(req: Request): Record<string, string> {
@@ -147,13 +202,15 @@ function buildCookieAttrs(req: Request, name: string, value: string, maxAgeSecon
   const isHttps =
     req.secure ||
     (typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].includes('https'));
+  const allowIframeCookies = process.env.ENABLE_IFRAME_COOKIES === 'true' && isHttps;
   return [
     `${name}=${encodeURIComponent(value)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${maxAgeSeconds}`,
-    isHttps ? 'SameSite=None' : 'SameSite=Lax',
-    ...(isHttps ? ['Secure', 'Partitioned'] : []),
+    allowIframeCookies ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isHttps ? ['Secure'] : []),
+    ...(allowIframeCookies ? ['Partitioned'] : []),
   ].join('; ');
 }
 
@@ -253,7 +310,77 @@ function buildUserSessionBundle(user: StoredAuthUser) {
 export async function createApp(): Promise<express.Express> {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  const rawTrustProxy = process.env.TRUST_PROXY_HOPS?.trim();
+  const parsedTrustProxy = rawTrustProxy !== undefined && rawTrustProxy !== '' ? Number(rawTrustProxy) : 2;
+  const trustProxyHops = Number.isInteger(parsedTrustProxy) && parsedTrustProxy >= 0 ? parsedTrustProxy : 2;
+  app.set('trust proxy', trustProxyHops);
+
+  const redactIpValue = (raw?: string) => {
+    if (!raw) return 'none';
+    return raw
+      .split(',')
+      .map((part) => {
+        const trimmed = part.trim();
+        if (!trimmed) return '';
+        if (trimmed.includes('.')) {
+          const segs = trimmed.split('.');
+          return segs.length === 4 ? `${segs[0]}.${segs[1]}.x.x` : 'ipv4:redacted';
+        }
+        if (trimmed.includes(':')) {
+          const segs = trimmed.split(':').filter(Boolean);
+          return `${segs.slice(0, 2).join(':')}::redacted`;
+        }
+        return 'redacted';
+      })
+      .filter(Boolean)
+      .join(', ');
+  };
+
+  let firstProxyDebugLogged = false;
+  app.use((req, _res, next) => {
+    if (!firstProxyDebugLogged && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
+      firstProxyDebugLogged = true;
+      const xffRaw =
+        typeof req.headers['x-forwarded-for'] === 'string'
+          ? req.headers['x-forwarded-for']
+          : Array.isArray(req.headers['x-forwarded-for'])
+            ? req.headers['x-forwarded-for'].join(', ')
+            : '';
+      const xfhRaw =
+        typeof req.headers['x-forwarded-host'] === 'string'
+          ? req.headers['x-forwarded-host']
+          : Array.isArray(req.headers['x-forwarded-host'])
+            ? req.headers['x-forwarded-host'][0] || ''
+            : '';
+      logger.info('First request proxy header inspection (redacted)', {
+        trustProxyHops,
+        reqIp: redactIpValue(req.ip),
+        xForwardedFor: redactIpValue(xffRaw),
+        xForwardedHost: xfhRaw || 'none',
+      });
+    }
+    next();
+  });
+
+  // Split-deployment credentialed CORS for persistent API host behind Vercel SPA
+  app.use((req, res, next) => {
+    const reqOrigin = req.headers.origin;
+    if (reqOrigin) {
+      const allowedOrigins = new Set<string>([getRequestOrigin(req), ...getAllowedAppOrigins()]);
+      if (allowedOrigins.has(reqOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-CSRF-Token');
+      }
+      if (req.method === 'OPTIONS') {
+        res.sendStatus(204);
+        return;
+      }
+    }
+    next();
+  });
 
   // Security headers
   app.use((req, res, next) => {
@@ -265,7 +392,100 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.use(express.json({ limit: '1mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+  app.use(requestLoggingMiddleware);
+
+  // Cold-start serverless session, revocation, and Deriv workspace hydration from PostgreSQL (Prisma)
+  app.use(async (req, _res, next) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const token = authHeader?.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : parseCookies(req)[SESSION_COOKIE] || '';
+      if (token) {
+        const claims = verifySessionToken(token);
+        if (claims) {
+          if (await store.isSessionRevokedAsync(claims.sid)) {
+            store.revokeSession(claims.sid);
+          } else if (!store.findUserById(claims.userId)) {
+            await hydrateUserFromPrisma(claims.userId);
+          }
+        }
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+    next();
+  });
+
+  // CSRF validation on cookie-authenticated state-changing API routes
+  const CSRF_EXEMPT_PATHS = new Set([
+    '/api/auth/login',
+    '/api/auth/register',
+    '/api/auth/verify-email',
+    '/api/auth/forgot-password',
+    '/api/auth/reset-password',
+    '/api/deriv/oauth/start',
+    '/api/auth/deriv/login',
+    '/api/auth/url',
+    '/api/intelligence/smart-scan',
+  ]);
+
+  app.use('/api', (req: AuthedRequest, res, next) => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      return next();
+    }
+    const fullPath = `/api${req.path}`;
+    if (CSRF_EXEMPT_PATHS.has(fullPath)) {
+      return next();
+    }
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      return next();
+    }
+    const cookies = parseCookies(req);
+    const sessionCookie = cookies[SESSION_COOKIE];
+    if (!sessionCookie) {
+      return next();
+    }
+
+    const claims = extractSession(req);
+    if (!claims) {
+      return next();
+    }
+
+    const requestOrigin = getRequestOrigin(req);
+    const allowedOrigins = new Set<string>([requestOrigin, ...getAllowedAppOrigins()]);
+    const originHeader = req.headers.origin;
+    const refererHeader = req.headers.referer;
+
+    if (originHeader && !allowedOrigins.has(originHeader)) {
+      res.status(403).json({ error: 'Cross-site request blocked.', code: 'CSRF_ORIGIN_MISMATCH' });
+      return;
+    }
+    if (!originHeader && refererHeader) {
+      try {
+        const refOrigin = new URL(refererHeader).origin;
+        if (!allowedOrigins.has(refOrigin)) {
+          res.status(403).json({ error: 'Cross-site referer blocked.', code: 'CSRF_REFERER_MISMATCH' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ error: 'Invalid referer header.', code: 'CSRF_REFERER_INVALID' });
+        return;
+      }
+    }
+
+    const csrfHeader = String(req.headers['x-csrf-token'] || '');
+    const a = Buffer.from(csrfHeader);
+    const b = Buffer.from(claims.csrfToken || '');
+    if (!csrfHeader || !claims.csrfToken || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(403).json({ error: 'Invalid or missing CSRF token.', code: 'CSRF_INVALID' });
+      return;
+    }
+
+    next();
+  });
 
   // --- Health & Readiness ---
   app.get('/api/health', async (_req, res) => {
@@ -316,7 +536,7 @@ export async function createApp(): Promise<express.Express> {
     attribution: attributionSchema,
   });
 
-  app.post('/api/auth/register', rateLimit(15, 60_000), (req, res) => {
+  app.post('/api/auth/register', rateLimit(15, 60_000), async (req, res) => {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration payload.' });
@@ -324,7 +544,7 @@ export async function createApp(): Promise<express.Express> {
     }
 
     const email = parsed.data.email.trim().toLowerCase();
-    if (store.findUserByEmail(email)) {
+    if (await store.findUserByEmailAsync(email)) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
@@ -354,7 +574,7 @@ export async function createApp(): Promise<express.Express> {
       lastLoginAt: now,
     };
 
-    store.upsertUser(newUser);
+    await store.upsertUserAsync(newUser);
     store.ensureUserAttribution(userId, parsed.data.attribution);
     store.addAuditLog({
       userId,
@@ -375,8 +595,8 @@ export async function createApp(): Promise<express.Express> {
       verificationRequired: true,
       verificationHint: process.env.RESEND_API_KEY
         ? 'Verification instructions sent to your email.'
-        : 'Email provider not configured; use the verification link or verify inside Account Settings.',
-      verificationToken: process.env.NODE_ENV !== 'production' || !process.env.RESEND_API_KEY ? verificationToken : undefined,
+        : 'Email verification is pending.',
+      verificationToken: process.env.NODE_ENV !== 'production' ? verificationToken : undefined,
     });
   });
 
@@ -386,14 +606,14 @@ export async function createApp(): Promise<express.Express> {
     mfaCode: z.string().optional(),
   });
 
-  app.post('/api/auth/login', rateLimit(20, 60_000), (req, res) => {
+  app.post('/api/auth/login', rateLimit(20, 60_000), async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Valid email and password are required.' });
       return;
     }
 
-    const user = store.findUserByEmail(parsed.data.email);
+    const user = await store.findUserByEmailAsync(parsed.data.email);
     if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
@@ -409,15 +629,22 @@ export async function createApp(): Promise<express.Express> {
         res.status(200).json({ requiresMfa: true, mfaChallengeToken: challengeToken });
         return;
       }
-      // Validate TOTP
-      if (!verifyTotpCode(user.mfaSecretEncrypted, parsed.data.mfaCode)) {
+      let decryptedSecret = '';
+      try {
+        decryptedSecret = user.mfaSecretEncrypted.startsWith('q2:')
+          ? decryptSensitive(user.mfaSecretEncrypted)
+          : user.mfaSecretEncrypted;
+      } catch {
+        decryptedSecret = '';
+      }
+      if (!decryptedSecret || !verifyTotpCode(decryptedSecret, parsed.data.mfaCode)) {
         res.status(401).json({ error: 'Invalid two-factor authentication code.' });
         return;
       }
     }
 
     const updated: StoredAuthUser = { ...user, lastLoginAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-    store.upsertUser(updated);
+    await store.upsertUserAsync(updated);
 
     const { accessToken, claims } = buildUserSessionBundle(updated);
     setSessionCookie(res, req, accessToken);
@@ -470,6 +697,7 @@ export async function createApp(): Promise<express.Express> {
     const deriv = getSafeDerivConnection(user.id, origin);
     res.json({
       authenticated: true,
+      csrfToken: claims.csrfToken,
       user: sanitizeUser(user),
       preferences: prefs,
       subscription: { ...sub, entitlements },
@@ -488,6 +716,7 @@ export async function createApp(): Promise<express.Express> {
     const prefs = store.getPreferences(user.id);
     const deriv = getSafeDerivConnection(user.id, getRequestOrigin(req));
     res.json({
+      csrfToken: req.auth!.csrfToken,
       user: sanitizeUser(user),
       preferences: prefs,
       subscription: { ...sub, entitlements },
@@ -512,9 +741,9 @@ export async function createApp(): Promise<express.Express> {
     res.json({ ok: true, user: sanitizeUser(next) });
   });
 
-  app.post('/api/auth/forgot-password', rateLimit(10, 60_000), (req, res) => {
+  app.post('/api/auth/forgot-password', rateLimit(10, 60_000), async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
-    const user = store.findUserByEmail(email);
+    const user = await store.findUserByEmailAsync(email);
     let devResetToken: string | undefined;
     if (user) {
       devResetToken = signGenericToken({ purpose: 'reset_password', userId: user.id }, 30 * 60 * 1000);
@@ -558,34 +787,55 @@ export async function createApp(): Promise<express.Express> {
     res.json({ ok: true, message: 'Password updated successfully.' });
   });
 
-  app.post('/api/auth/mfa/setup', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/mfa/setup', requireAuth, async (req: AuthedRequest, res) => {
     const user = store.findUserById(req.auth!.userId);
     if (!user) return res.status(404).json({ error: 'Account not found.' });
+    if (user.mfaEnabled) {
+      const password = String(req.body?.password || '');
+      if (!verifyPassword(password, user.passwordHash)) {
+        res.status(401).json({ error: 'Current password confirmation is required to rotate active MFA.' });
+        return;
+      }
+    }
     const secret = generateTotpSecret();
     const issuer = 'QUANTIS';
-    const otpauthUrl = `otpauth://totp/${issuer}:${encodeURIComponent(user.email)}?secret=${secret}&issuer=${issuer}`;
-    store.upsertUser({ ...user, mfaSecretEncrypted: secret, updatedAt: new Date().toISOString() });
+    const accountLabel = user.email || user.id;
+    const otpauthUrl = `otpauth://totp/${issuer}:${encodeURIComponent(accountLabel)}?secret=${secret}&issuer=${issuer}`;
+    await store.upsertUserAsync({
+      ...user,
+      mfaSecretEncrypted: encryptSensitive(secret),
+      updatedAt: new Date().toISOString(),
+    });
     res.json({ secret, otpauthUrl });
   });
 
-  app.post('/api/auth/mfa/enable', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/mfa/enable', requireAuth, async (req: AuthedRequest, res) => {
     const user = store.findUserById(req.auth!.userId);
     const code = String(req.body?.code || '');
     if (!user || !user.mfaSecretEncrypted) {
       res.status(400).json({ error: 'Initialize MFA setup first.' });
       return;
     }
-    if (!verifyTotpCode(user.mfaSecretEncrypted, code)) {
+    let plainSecret = '';
+    try {
+      plainSecret = user.mfaSecretEncrypted.startsWith('q2:')
+        ? decryptSensitive(user.mfaSecretEncrypted)
+        : user.mfaSecretEncrypted;
+    } catch {
+      res.status(400).json({ error: 'MFA setup state could not be decrypted. Please restart MFA setup.' });
+      return;
+    }
+    if (!verifyTotpCode(plainSecret, code)) {
       res.status(400).json({ error: 'Invalid authenticator code.' });
       return;
     }
     const next = { ...user, mfaEnabled: true, updatedAt: new Date().toISOString() };
-    store.upsertUser(next);
+    await store.upsertUserAsync(next);
     store.addNotification(user.id, 'SECURITY_ALERT', 'Two-Factor Authentication Enabled', 'TOTP MFA is now active on your account.');
     res.json({ ok: true, user: sanitizeUser(next) });
   });
 
-  app.post('/api/auth/mfa/disable', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/mfa/disable', requireAuth, async (req: AuthedRequest, res) => {
     const user = store.findUserById(req.auth!.userId);
     const password = String(req.body?.password || '');
     if (!user || !verifyPassword(password, user.passwordHash)) {
@@ -593,7 +843,7 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
     const next = { ...user, mfaEnabled: false, mfaSecretEncrypted: undefined, updatedAt: new Date().toISOString() };
-    store.upsertUser(next);
+    await store.upsertUserAsync(next);
     res.json({ ok: true, user: sanitizeUser(next) });
   });
 
@@ -637,7 +887,7 @@ export async function createApp(): Promise<express.Express> {
     res.json({ preferences: updated });
   });
 
-  app.delete('/api/auth/account', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/auth/account', requireAuth, async (req: AuthedRequest, res) => {
     const user = store.findUserById(req.auth!.userId);
     const password = String(req.body?.password || '');
     if (!user || !verifyPassword(password, user.passwordHash)) {
@@ -645,13 +895,13 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
     store.revokeSession(req.auth!.sid);
-    store.deleteUserData(user.id);
+    await store.deleteUserDataAsync(user.id);
     clearSessionCookie(res, req);
     res.json({ ok: true });
   });
 
   // --- Deriv OAuth 2.0 + Account Management + Partner Attribution ---
-  const handleOAuthStart = (req: AuthedRequest, res: Response) => {
+  const handleOAuthStart = async (req: AuthedRequest, res: Response) => {
     const claims = extractSession(req);
     const origin = getRequestOrigin(req);
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
@@ -715,7 +965,7 @@ export async function createApp(): Promise<express.Express> {
             : undefined,
     };
 
-    const init = initiateDerivOAuth({
+    const init = await initiateDerivOAuthAsync({
       origin,
       userId: claims?.userId,
       action,
@@ -755,6 +1005,9 @@ export async function createApp(): Promise<express.Express> {
 
   app.get('/api/deriv/oauth/start', rateLimit(30, 60_000), handleOAuthStart);
   app.post('/api/deriv/oauth/start', rateLimit(30, 60_000), handleOAuthStart);
+  app.get('/api/auth/deriv/login', rateLimit(30, 60_000), handleOAuthStart);
+  app.post('/api/auth/deriv/login', rateLimit(30, 60_000), handleOAuthStart);
+  app.get('/api/auth/url', rateLimit(30, 60_000), handleOAuthStart);
   app.get('/auth/deriv/start', rateLimit(30, 60_000), handleOAuthStart);
 
   const handleOAuthCallback = async (req: AuthedRequest, res: Response) => {
@@ -816,6 +1069,15 @@ export async function createApp(): Promise<express.Express> {
       const finalDestination =
         result.destination || (result.isNewUser || result.action === 'signup' ? '/app' : '/app/connections');
 
+      logger.info('Deriv OAuth connected successfully', {
+        userId: result.userId,
+        activeLoginId: result.connection.activeLoginId,
+        accountType: result.connection.accountType,
+        accountsCount: result.connection.accounts.length,
+        correlationId: result.correlationId,
+        action: result.action,
+      });
+
       res
         .status(200)
         .type('html')
@@ -830,6 +1092,9 @@ export async function createApp(): Promise<express.Express> {
           })
         );
     } catch (err: unknown) {
+      logger.error('Deriv OAuth callback verification failed', {
+        error: err instanceof Error ? err.message : 'Unknown OAuth error',
+      });
       res
         .status(200)
         .type('html')
@@ -878,6 +1143,7 @@ export async function createApp(): Promise<express.Express> {
 
   app.post('/api/deriv/sync', requireAuth, async (req: AuthedRequest, res) => {
     try {
+      invalidateDerivBalanceCache(req.auth!.userId);
       const connection = await syncDerivConnectionAccounts(req.auth!.userId);
       res.json({ connection });
     } catch (err: unknown) {
@@ -885,22 +1151,70 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.post('/api/deriv/switch-account', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/deriv/balance', requireAuth, rateLimit(60, 60_000), async (req: AuthedRequest, res) => {
+    const userId = req.auth!.userId;
+    const cached = getCachedDerivBalance(userId);
+    if (cached) {
+      res.json({
+        balance: cached.balance,
+        currency: cached.currency,
+        activeLoginId: cached.activeLoginId,
+        accountType: cached.accountType,
+        accounts: cached.accounts,
+        lastSyncedAt: cached.lastSyncedAt,
+        cached: true,
+      });
+      return;
+    }
+
+    const currentConn = getSafeDerivConnection(userId, getRequestOrigin(req));
+    if (!currentConn.connected) {
+      res.status(400).json({ error: 'Deriv account is not connected.', code: 'DERIV_NOT_CONNECTED' });
+      return;
+    }
+
+    try {
+      const fresh = await syncDerivConnectionAccounts(userId);
+      const payload = {
+        balance: Number(fresh.balance ?? 0),
+        currency: fresh.currency || 'USD',
+        activeLoginId: fresh.activeLoginId || fresh.primaryLoginId || '',
+        accountType: fresh.accountType || 'real',
+        accounts: fresh.accounts,
+        lastSyncedAt: fresh.lastSyncedAt || new Date().toISOString(),
+      };
+      setCachedDerivBalance(userId, payload);
+      res.json({ ...payload, cached: false });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to fetch Deriv balance.' });
+    }
+  });
+
+  app.post('/api/deriv/switch-account', requireAuth, async (req: AuthedRequest, res) => {
     const loginId = String(req.body?.loginId || '');
     if (!loginId) {
       res.status(400).json({ error: 'loginId is required.' });
       return;
     }
     try {
+      invalidateDerivBalanceCache(req.auth!.userId);
       const connection = switchDerivActiveAccount(req.auth!.userId, loginId);
+      await syncDerivToPrisma(req.auth!.userId);
+      logger.info('Deriv active account switched', {
+        userId: req.auth!.userId,
+        activeLoginId: connection.activeLoginId,
+        accountType: connection.accountType,
+      });
       res.json({ connection });
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to switch active account.' });
     }
   });
 
-  app.delete('/api/deriv/connection', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/deriv/connection', requireAuth, async (req: AuthedRequest, res) => {
+    invalidateDerivBalanceCache(req.auth!.userId);
     disconnectDerivConnection(req.auth!.userId);
+    await deleteDerivFromPrisma(req.auth!.userId);
     res.json({ ok: true, connection: getSafeDerivConnection(req.auth!.userId, getRequestOrigin(req)) });
   });
 
@@ -943,10 +1257,10 @@ export async function createApp(): Promise<express.Express> {
     });
   });
 
-  app.get('/api/market/symbols', (req, res) => {
+  app.get('/api/market/symbols', async (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const market = String(req.query.market || '').trim().toLowerCase();
-    let list = derivGateway.getActiveSymbols();
+    let list = await derivGateway.ensureFreshSymbols();
     if (market && market !== 'all') {
       list = list.filter((s) => s.market.toLowerCase() === market || s.marketDisplayName.toLowerCase() === market);
     }
@@ -1185,15 +1499,15 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
 
-    const account =
-      (parsed.data.accountLoginId
-        ? conn.accounts.find((a) => a.loginId === parsed.data.accountLoginId)
-        : undefined) ||
-      conn.accounts.find((a) => a.loginId === conn.activeLoginId) ||
-      conn.accounts[0];
+    const account = parsed.data.accountLoginId
+      ? conn.accounts.find((a) => a.loginId === parsed.data.accountLoginId)
+      : conn.accounts.find((a) => a.loginId === conn.activeLoginId);
 
     if (!account) {
-      res.status(400).json({ error: 'Target Deriv account not found on your connection.' });
+      res.status(400).json({
+        error: 'Target Deriv account not found on your authorized connection.',
+        code: 'INVALID_ACCOUNT',
+      });
       return;
     }
 
@@ -1257,6 +1571,7 @@ export async function createApp(): Promise<express.Express> {
         metadata: { symbol: trade.symbol, stake: trade.stake, accountMode: trade.accountMode },
       });
 
+      invalidateDerivBalanceCache(userId);
       syncDerivConnectionAccounts(userId).catch(() => {});
       res.status(201).json({ trade });
     } catch (err: unknown) {
@@ -1286,6 +1601,8 @@ export async function createApp(): Promise<express.Express> {
         status: 'SOLD',
         settledAt: new Date().toISOString(),
       });
+      invalidateDerivBalanceCache(req.auth!.userId);
+      syncDerivConnectionAccounts(req.auth!.userId).catch(() => {});
       res.json({ trade: updated });
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to close contract early.' });
@@ -1835,7 +2152,7 @@ export async function createApp(): Promise<express.Express> {
         {
           id: generateId('msg'),
           senderRole: req.auth!.role,
-          senderEmail: req.auth!.email,
+          senderEmail: req.auth!.email || req.auth!.userId,
           body: parsed.data.message,
           createdAt: now,
         },
@@ -1859,7 +2176,7 @@ export async function createApp(): Promise<express.Express> {
         {
           id: generateId('msg'),
           senderRole: req.auth!.role,
-          senderEmail: req.auth!.email,
+          senderEmail: req.auth!.email || req.auth!.userId,
           body,
           createdAt: now,
         },
@@ -2075,7 +2392,7 @@ export async function createApp(): Promise<express.Express> {
         {
           id: generateId('msg'),
           senderRole: req.auth!.role,
-          senderEmail: req.auth!.email,
+          senderEmail: req.auth!.email || req.auth!.userId,
           body,
           createdAt: now,
         },
@@ -2247,8 +2564,29 @@ export async function createApp(): Promise<express.Express> {
   return app;
 }
 
+async function hydratePersistentRuntimeState() {
+  try {
+    const dbReachable = await probePrismaConnectivity();
+    if (!dbReachable) return;
+
+    await store.hydrateSignalsFromPrisma();
+    const activeUserIds = await listActiveBootUserIdsFromPrisma();
+    for (const userId of activeUserIds) {
+      await hydrateUserFromPrisma(userId);
+    }
+    if (activeUserIds.length > 0) {
+      logger.info('Hydrated active worker workspaces from PostgreSQL', { count: activeUserIds.length });
+    }
+  } catch (err: unknown) {
+    logger.error('Failed to hydrate runtime state on boot', {
+      error: err instanceof Error ? err.message : 'Unknown hydration error',
+    });
+  }
+}
+
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
+  await hydratePersistentRuntimeState();
   const app = await createApp();
   const server = http.createServer(app);
 
@@ -2260,11 +2598,55 @@ async function startServer() {
     }
   });
 
+  let signalEvalRunning = false;
+  let alertEvalRunning = false;
+  let signalTimer: ReturnType<typeof setInterval> | null = null;
+  let alertTimer: ReturnType<typeof setInterval> | null = null;
+
   server.listen(port, '0.0.0.0', () => {
     console.log(`[QUANTIS] Server listening on http://0.0.0.0:${port}`);
     derivGateway.connect().catch(() => {});
     botEngine.startLoop(8000);
+    tradeSettler.startLoop(8000);
+
+    signalTimer = setInterval(async () => {
+      if (signalEvalRunning) return;
+      signalEvalRunning = true;
+      try {
+        await evaluateSignalsLifecycle(60);
+      } catch {
+        // non-blocking worker tick
+      } finally {
+        signalEvalRunning = false;
+      }
+    }, 60_000);
+
+    alertTimer = setInterval(async () => {
+      if (alertEvalRunning) return;
+      alertEvalRunning = true;
+      try {
+        const userIds = Array.from(new Set(store.listMarketAlerts().filter((a) => a.active).map((a) => a.userId)));
+        for (const uid of userIds) {
+          await evaluateMarketAlertsForUser(uid);
+        }
+      } catch {
+        // non-blocking worker tick
+      } finally {
+        alertEvalRunning = false;
+      }
+    }, 30_000);
   });
+
+  const shutdown = () => {
+    if (signalTimer) clearInterval(signalTimer);
+    if (alertTimer) clearInterval(alertTimer);
+    botEngine.stopLoop();
+    tradeSettler.stopLoop();
+    derivGateway.disconnect();
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 const isDirectRun =

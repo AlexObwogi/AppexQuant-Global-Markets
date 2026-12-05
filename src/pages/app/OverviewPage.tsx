@@ -126,7 +126,9 @@ export function OverviewPage() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Welcome, {user?.fullName || 'Trader'}</h1>
+          <h1 className="text-2xl font-bold tracking-tight">
+            Welcome, {user?.fullName || deriv.activeLoginId || user?.email || 'Account'}
+          </h1>
           <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF]">
             {subscription?.entitlements.name || 'Free'} Plan ·{' '}
             {deriv.connected

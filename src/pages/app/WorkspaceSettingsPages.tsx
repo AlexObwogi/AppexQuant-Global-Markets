@@ -181,7 +181,7 @@ export function ConnectionsPage() {
               onClick={() => setShowCallbacks((s) => !s)}
               className="inline-flex items-center gap-1 text-[#00B894] font-semibold hover:underline cursor-pointer"
             >
-              Allowlisted Callback Aliases <ChevronDown className="w-3.5 h-3.5" />
+              Canonical Callback Guidance <ChevronDown className="w-3.5 h-3.5" />
             </button>
           </div>
           {oauthMeta.scopes && (
@@ -200,10 +200,13 @@ export function ConnectionsPage() {
             </div>
           )}
           {showCallbacks && (
-            <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] p-3 font-mono text-[11px] space-y-1">
-              {(deriv.registeredCallbacks || oauthMeta.registeredCallbacks || []).map((cb) => (
-                <div key={cb}>{cb}</div>
-              ))}
+            <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] p-3 text-[11px] space-y-1.5">
+              <div className="text-[#6B7280]">
+                Register your single canonical production callback URL in Deriv App Settings (exact match, no trailing slash):
+              </div>
+              <div className="font-mono font-semibold text-[#111827] dark:text-[#F5F7FA]">
+                {deriv.redirectUri || oauthMeta.activeRedirectUri || `${typeof window !== 'undefined' ? window.location.origin : ''}/api/auth/deriv/callback`}
+              </div>
             </div>
           )}
         </div>
@@ -380,6 +383,13 @@ export function SettingsPage() {
   const [mfaCode, setMfaCode] = useState('');
   const [deletePass, setDeletePass] = useState('');
   const [status, setStatus] = useState('');
+
+  useEffect(() => {
+    if (user) {
+      setFullName(user.fullName || '');
+      setCountry(user.country || 'KE');
+    }
+  }, [user]);
 
   const saveProfile = async (e: React.FormEvent) => {
     e.preventDefault();

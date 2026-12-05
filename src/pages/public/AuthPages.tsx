@@ -104,8 +104,9 @@ export function LoginPage() {
           {showWorkspaceLogin && (
             <form onSubmit={handleSubmit} className="mt-3 space-y-4">
               <div>
-                <label className="block text-xs font-medium mb-1.5">Email Address</label>
+                <label htmlFor="login-email" className="block text-xs font-medium mb-1.5">Email Address</label>
                 <FieldInput
+                  id="login-email"
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -116,12 +117,13 @@ export function LoginPage() {
               </div>
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-medium">Password</label>
+                  <label htmlFor="login-password" className="text-xs font-medium">Password</label>
                   <Link to="/forgot-password" className="text-xs text-[#00B894] hover:underline">
                     Forgot password?
                   </Link>
                 </div>
                 <FieldInput
+                  id="login-password"
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -132,8 +134,9 @@ export function LoginPage() {
 
               {needsMfa && (
                 <div>
-                  <label className="block text-xs font-medium mb-1.5">Authenticator 6-Digit Code</label>
+                  <label htmlFor="login-mfa-code" className="block text-xs font-medium mb-1.5">Authenticator 6-Digit Code</label>
                   <FieldInput
+                    id="login-mfa-code"
                     type="text"
                     value={mfaCode}
                     onChange={(e) => setMfaCode(e.target.value)}

@@ -2,6 +2,7 @@ import { derivGateway } from '../deriv/gateway.ts';
 import { invalidateDerivBalanceCache } from '../deriv/balanceCache.ts';
 import { getSafeDerivConnection, syncDerivConnectionAccounts } from '../deriv/oauth.ts';
 import { logger } from '../services/logger.ts';
+import { settleTrade } from '../services/tradeSafety.ts';
 import { store } from '../store/persistence.ts';
 
 let settlingInFlight = false;
@@ -12,7 +13,7 @@ export async function settleOpenTradesOnce(): Promise<number> {
   let settledCount = 0;
 
   try {
-    const openTrades = store.listTrades().filter((t) => t.status === 'OPEN' && Boolean(t.contractId));
+    const openTrades = store.listTrades().filter((t) => (t.status === 'OPEN' || t.status === 'UNCERTAIN') && Boolean(t.contractId));
     if (openTrades.length === 0) return 0;
 
     const groups = new Map<string, typeof openTrades>();
@@ -70,28 +71,19 @@ export async function settleOpenTradesOnce(): Promise<number> {
             ? Number(poc.profit.toFixed(2))
             : Number((finalPayout - trade.stake).toFixed(2));
 
-        const updatedTrade = store.saveTrade({
+        const updatedTrade = {
           ...trade,
           status: finalStatus,
           payout: finalPayout,
           profit: finalProfit,
           exitSpot: poc.exitSpot ?? poc.currentSpot ?? trade.exitSpot,
           settledAt: new Date().toISOString(),
-        });
-
-        if (trade.botId) {
-          const bot = store.getBot(trade.userId, trade.botId);
-          if (bot) {
-            const isWin = finalStatus === 'WON' || finalProfit > 0;
-            store.saveBot({
-              ...bot,
-              winsCount: bot.winsCount + (isWin ? 1 : 0),
-              lossesCount: bot.lossesCount + (isWin ? 0 : 1),
-              consecutiveLosses: isWin ? 0 : bot.consecutiveLosses + 1,
-              realizedPnl: Number((bot.realizedPnl + finalProfit).toFixed(2)),
-              updatedAt: new Date().toISOString(),
-            });
-          }
+        };
+        try {
+          if (!(await settleTrade(updatedTrade))) continue;
+        } catch (err) {
+          logger.warn('Could not persist trade settlement', { tradeId: trade.id, error: err instanceof Error ? err.message : 'Unknown error' });
+          continue;
         }
 
         store.addNotification(

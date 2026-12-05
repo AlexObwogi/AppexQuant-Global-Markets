@@ -1089,12 +1089,16 @@ export async function syncDerivToPrisma(userId: string): Promise<void> {
   }
 }
 
-export async function hydrateUserFromPrisma(userId: string): Promise<boolean> {
+export async function hydrateUserFromPrisma(userId: string, strict = false): Promise<boolean> {
   if (!userId) return false;
-  if (store.findUserById(userId)) return true;
-  const hydratedWorkspace = await store.hydrateWorkspaceFromPrisma(userId);
+  if (!strict && store.findUserById(userId)) return true;
+  const hydratedWorkspace = await store.hydrateWorkspaceFromPrisma(userId, strict);
+  if (strict && !hydratedWorkspace) return false;
   const prisma = getPrismaClient();
-  if (!prisma) return hydratedWorkspace;
+  if (!prisma) {
+    if (strict) throw new Error('PostgreSQL is unavailable during account hydration.');
+    return hydratedWorkspace;
+  }
   try {
     const profile = await prisma.profile.findUnique({
       where: { id: userId },
@@ -1121,7 +1125,7 @@ export async function hydrateUserFromPrisma(userId: string): Promise<boolean> {
     }));
     const activeAccount = mappedAccounts.find((a) => a.isActive) || mappedAccounts[0];
 
-    store.upsertUser({
+    store.hydrateUser({
       id: profile.id,
       email: profile.email ?? null,
       fullName: profile.fullName || activeAccount?.loginId || profile.id,
@@ -1158,6 +1162,7 @@ export async function hydrateUserFromPrisma(userId: string): Promise<boolean> {
     return true;
   } catch (err: unknown) {
     reportPrismaError('Failed to hydrate user from Prisma', err, { userId });
+    if (strict) throw err;
     return hydratedWorkspace;
   }
 }

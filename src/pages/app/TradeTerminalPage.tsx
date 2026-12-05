@@ -3,7 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowDownRight, ArrowUpRight, RefreshCw } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useMarket } from '../../context/MarketContext.tsx';
-import { apiFetch } from '../../lib/api.ts';
+import { ApiError, apiFetch } from '../../lib/api.ts';
 import type { CandleBar, TradeRecord } from '../../shared/types.ts';
 import { TradingChart, type IndicatorOverlayData } from '../../components/charts/TradingChart.tsx';
 import { DangerButton, FieldInput, FieldSelect, PrimaryButton, StatusText, Surface } from '../../components/ui/Primitives.tsx';
@@ -31,6 +31,8 @@ export function TradeTerminalPage() {
   const [orderNotice, setOrderNotice] = useState('');
   const [orderError, setOrderError] = useState('');
   const [executing, setExecuting] = useState(false);
+  const [orderOutcomeUnknown, setOrderOutcomeUnknown] = useState(false);
+  const executingRef = useRef(false);
 
   const loadCandles = useCallback(async () => {
     setChartError('');
@@ -154,6 +156,8 @@ export function TradeTerminalPage() {
   };
 
   const executeOrder = async (contractType: 'CALL' | 'PUT') => {
+    if (executingRef.current || orderOutcomeUnknown) return;
+    executingRef.current = true;
     setOrderError('');
     setOrderNotice('');
     setExecuting(true);
@@ -167,6 +171,7 @@ export function TradeTerminalPage() {
           duration: Number(duration),
           durationUnit,
           accountLoginId: deriv.activeLoginId,
+          idempotencyKey: crypto.randomUUID(),
         }),
       });
       setOrderNotice(
@@ -174,8 +179,16 @@ export function TradeTerminalPage() {
       );
       await Promise.all([loadTrades(), syncDeriv().catch(() => {})]);
     } catch (err: unknown) {
-      setOrderError(err instanceof Error ? err.message : 'Order execution rejected.');
+      const unknown = !(err instanceof ApiError) || err.status >= 500 || err.code === 'TRADE_UNRESOLVED' || err.code === 'DUPLICATE_ORDER';
+      if (unknown) {
+        setOrderOutcomeUnknown(true);
+        setOrderError('Order outcome may be uncertain. Do not retry; check your Deriv account and trade history.');
+        await loadTrades();
+      } else {
+        setOrderError(err instanceof Error ? err.message : 'Order execution rejected.');
+      }
     } finally {
+      executingRef.current = false;
       setExecuting(false);
     }
   };
@@ -186,6 +199,7 @@ export function TradeTerminalPage() {
       await loadTrades();
     } catch (err: unknown) {
       setOrderError(err instanceof Error ? err.message : 'Unable to sell position.');
+      await loadTrades();
     }
   };
 
@@ -392,8 +406,13 @@ export function TradeTerminalPage() {
             </div>
           )}
 
+          {trades.some((trade) => trade.status === 'UNCERTAIN' || (trade.status === 'OPEN' && !trade.contractId)) && (
+            <div role="alert" className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
+              An order or sale has an unresolved outcome. Trading is blocked. Check your Deriv account; a contract without an ID requires manual reconciliation.
+            </div>
+          )}
           {orderError && (
-            <div className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
+            <div role="alert" className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
               {orderError}
             </div>
           )}
@@ -406,7 +425,7 @@ export function TradeTerminalPage() {
           <div className="grid grid-cols-2 gap-3 pt-1">
             <PrimaryButton
               type="button"
-              disabled={executing || !deriv.connected}
+              disabled={executing || orderOutcomeUnknown || trades.some((trade) => trade.status === 'UNCERTAIN' || (trade.status === 'OPEN' && !trade.contractId)) || !deriv.connected}
               onClick={() => executeOrder('CALL')}
               className="w-full py-3"
             >
@@ -415,7 +434,7 @@ export function TradeTerminalPage() {
             </PrimaryButton>
             <DangerButton
               type="button"
-              disabled={executing || !deriv.connected}
+              disabled={executing || orderOutcomeUnknown || trades.some((trade) => trade.status === 'UNCERTAIN' || (trade.status === 'OPEN' && !trade.contractId)) || !deriv.connected}
               onClick={() => executeOrder('PUT')}
               className="w-full py-3"
             >
@@ -461,7 +480,7 @@ export function TradeTerminalPage() {
                     <td className="py-2.5 pr-4 text-right font-mono tabular-nums">${t.payout.toFixed(2)}</td>
                     <td className="py-2.5 pr-4"><StatusText status={t.status} /></td>
                     <td className="py-2.5 text-right">
-                      {t.contractId && (
+                      {t.contractId && t.status === 'OPEN' && (
                         <button
                           type="button"
                           onClick={() => sellEarly(t.id)}

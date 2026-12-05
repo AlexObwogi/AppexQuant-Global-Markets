@@ -23,7 +23,8 @@ import {
 import { getPlanEntitlements, PLAN_ENTITLEMENTS } from './src/server/services/entitlements.ts';
 import { checkDatabaseReadiness, store, type StoredAuthUser } from './src/server/store/persistence.ts';
 import { probePrismaConnectivity } from './src/lib/db/client.ts';
-import { checkDistributedRateLimitInPrisma, listActiveBootUserIdsFromPrisma } from './src/lib/db/prismaRepo.ts';
+import { checkDistributedRateLimitInPrisma } from './src/lib/db/prismaRepo.ts';
+import { isProductionRuntime, prepareWorkerRuntime } from './src/server/workers/runtimeSafety.ts';
 import {
   deleteDerivFromPrisma,
   disconnectDerivConnection,
@@ -46,6 +47,7 @@ import {
 } from './src/server/deriv/balanceCache.ts';
 import { logger, requestLoggingMiddleware } from './src/server/services/logger.ts';
 import { derivGateway } from './src/server/deriv/gateway.ts';
+import { claimSale, confirmTrade, reserveTrade, settleTrade, tradeReservationId, TradeSafetyError } from './src/server/services/tradeSafety.ts';
 import { tradeSettler } from './src/server/workers/tradeSettler.ts';
 import {
   computeATR,
@@ -307,7 +309,7 @@ function buildUserSessionBundle(user: StoredAuthUser) {
   return { accessToken, claims };
 }
 
-export async function createApp(): Promise<express.Express> {
+export async function createApp(httpServer?: http.Server): Promise<express.Express> {
   const app = express();
   app.disable('x-powered-by');
   const rawTrustProxy = process.env.TRUST_PROXY_HOPS?.trim();
@@ -393,6 +395,16 @@ export async function createApp(): Promise<express.Express> {
 
   app.use(express.json({ limit: '1mb' }));
   app.use(requestLoggingMiddleware);
+
+  app.use(async (req, res, next) => {
+    const needsDatabase = req.path.startsWith('/api/') || req.path.startsWith('/auth/deriv/') || req.path === '/auth/callback' || req.path === '/callback';
+    if (!isProductionRuntime() || !needsDatabase || req.path === '/api/health') return next();
+    if (!(await probePrismaConnectivity())) {
+      res.status(503).json({ error: 'Database unavailable. Please try again later.', code: 'DATABASE_UNAVAILABLE' });
+      return;
+    }
+    next();
+  });
 
   // Cold-start serverless session, revocation, and Deriv workspace hydration from PostgreSQL (Prisma)
   app.use(async (req, _res, next) => {
@@ -492,8 +504,9 @@ export async function createApp(): Promise<express.Express> {
     const db = await checkDatabaseReadiness();
     const feedStatus = derivGateway.getStatus();
     const notifStatus = getNotificationDeliveryStatus();
-    res.json({
-      status: 'ok',
+    const ready = !isProductionRuntime() || (db.connected && await probePrismaConnectivity());
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ok' : 'unavailable',
       platform: 'QUANTIS',
       timestamp: new Date().toISOString(),
       database: db,
@@ -1485,6 +1498,7 @@ export async function createApp(): Promise<express.Express> {
       duration: z.number().int().positive(),
       durationUnit: z.enum(['t', 's', 'm']),
       accountLoginId: z.string().optional(),
+      idempotencyKey: z.string().min(16).max(128).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1526,6 +1540,31 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
 
+    if (!parsed.data.idempotencyKey) {
+      res.status(400).json({ error: 'An idempotency key is required for each order.', code: 'IDEMPOTENCY_KEY_REQUIRED' });
+      return;
+    }
+    const pendingTrade = {
+      id: tradeReservationId(userId, `manual:${parsed.data.idempotencyKey}`),
+      userId,
+      accountLoginId: account.loginId,
+      accountMode: account.accountType,
+      symbol: parsed.data.symbol,
+      contractType: parsed.data.contractType,
+      stake: parsed.data.stake,
+      payout: 0,
+      profit: 0,
+      status: 'UNCERTAIN' as const,
+      executionSource: 'MANUAL' as const,
+      openedAt: new Date().toISOString(),
+    };
+    try {
+      await reserveTrade(pendingTrade, risk.limits, account.balance);
+    } catch (err) {
+      res.status(err instanceof TradeSafetyError ? 409 : 503).json({ error: err instanceof TradeSafetyError ? err.message : 'Trade storage is unavailable; no order was sent.', code: err instanceof TradeSafetyError ? err.code : 'TRADE_STORAGE_UNAVAILABLE' });
+      return;
+    }
+
     try {
       const exec = await derivGateway.executeContractOrder({
         userId,
@@ -1537,24 +1576,17 @@ export async function createApp(): Promise<express.Express> {
         durationUnit: parsed.data.durationUnit,
         currency: account.currency,
       });
-
-      const trade = store.saveTrade({
-        id: generateId('trd'),
-        userId,
-        accountLoginId: account.loginId,
-        accountMode: account.accountType,
-        symbol: parsed.data.symbol,
-        contractType: parsed.data.contractType,
+      if (!exec.contractId) throw new Error('Deriv did not provide a contract ID.');
+      const trade = {
+        ...pendingTrade,
         contractId: exec.contractId,
         transactionRef: exec.transactionRef,
         stake: exec.buyPrice,
         payout: exec.payout,
-        profit: 0,
         entrySpot: exec.entrySpot,
-        status: 'OPEN',
-        executionSource: 'MANUAL',
-        openedAt: new Date().toISOString(),
-      });
+        status: 'OPEN' as const,
+      };
+      await confirmTrade(trade);
 
       store.addNotification(
         userId,
@@ -1574,8 +1606,8 @@ export async function createApp(): Promise<express.Express> {
       invalidateDerivBalanceCache(userId);
       syncDerivConnectionAccounts(userId).catch(() => {});
       res.status(201).json({ trade });
-    } catch (err: unknown) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Deriv rejected trade execution.' });
+    } catch {
+      res.status(502).json({ error: 'Order outcome is uncertain. Do not retry; check your Deriv account and trade history before trading again.', code: 'TRADE_UNRESOLVED' });
     }
   });
 
@@ -1588,24 +1620,28 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
     try {
+      await claimSale(trade);
+    } catch (err) {
+      res.status(err instanceof TradeSafetyError ? 409 : 503).json({ error: err instanceof TradeSafetyError ? err.message : 'Trade storage is unavailable; no sale was sent.', code: err instanceof TradeSafetyError ? err.code : 'TRADE_STORAGE_UNAVAILABLE' });
+      return;
+    }
+    try {
       const sold = await derivGateway.sellOpenContract({
         userId: req.auth!.userId,
         accountLoginId: trade.accountLoginId,
         contractId: trade.contractId,
       });
       const profit = Number((sold.soldFor - trade.stake).toFixed(2));
-      const updated = store.saveTrade({
-        ...trade,
-        payout: sold.soldFor,
-        profit,
-        status: 'SOLD',
-        settledAt: new Date().toISOString(),
-      });
+      const updated = { ...trade, payout: sold.soldFor, profit, status: 'SOLD' as const, settledAt: new Date().toISOString() };
+      if (!(await settleTrade(updated))) {
+        res.status(409).json({ error: 'Position was already settled. Refresh trade history.', code: 'TRADE_ALREADY_SETTLED' });
+        return;
+      }
       invalidateDerivBalanceCache(req.auth!.userId);
       syncDerivConnectionAccounts(req.auth!.userId).catch(() => {});
       res.json({ trade: updated });
-    } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to close contract early.' });
+    } catch {
+      res.status(502).json({ error: 'Sale outcome is uncertain. Do not retry; check your Deriv account and trade history.', code: 'TRADE_UNRESOLVED' });
     }
   });
 
@@ -2550,7 +2586,12 @@ export async function createApp(): Promise<express.Express> {
   if (!isProd && !process.env.VITEST) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: {
+        middlewareMode: true,
+        hmr: httpServer && process.env.DISABLE_HMR !== 'true'
+          ? { server: httpServer, path: '/__vite_hmr' }
+          : false,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -2564,35 +2605,23 @@ export async function createApp(): Promise<express.Express> {
   return app;
 }
 
-async function hydratePersistentRuntimeState() {
-  try {
-    const dbReachable = await probePrismaConnectivity();
-    if (!dbReachable) return;
-
-    await store.hydrateSignalsFromPrisma();
-    const activeUserIds = await listActiveBootUserIdsFromPrisma();
-    for (const userId of activeUserIds) {
-      await hydrateUserFromPrisma(userId);
-    }
-    if (activeUserIds.length > 0) {
-      logger.info('Hydrated active worker workspaces from PostgreSQL', { count: activeUserIds.length });
-    }
-  } catch (err: unknown) {
-    logger.error('Failed to hydrate runtime state on boot', {
-      error: err instanceof Error ? err.message : 'Unknown hydration error',
-    });
-  }
-}
-
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
-  await hydratePersistentRuntimeState();
-  const app = await createApp();
-  const server = http.createServer(app);
+  await prepareWorkerRuntime(() => process.exit(1));
+  const server = http.createServer();
+  const app = await createApp(server);
+  server.on('request', app);
 
   server.on('upgrade', (req, socket, head) => {
     if (req.url && req.url.startsWith('/api/deriv/stream')) {
       derivGateway.handleUpgrade(req, socket, head);
+    } else if (
+      process.env.NODE_ENV !== 'production' &&
+      process.env.DISABLE_HMR !== 'true' &&
+      req.url?.split('?')[0] === '/__vite_hmr' &&
+      ['vite-hmr', 'vite-ping'].includes(req.headers['sec-websocket-protocol'] || '')
+    ) {
+      // Vite handles this upgrade on the shared HTTP server.
     } else {
       socket.destroy();
     }

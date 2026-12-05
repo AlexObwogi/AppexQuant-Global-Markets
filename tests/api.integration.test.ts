@@ -1,5 +1,6 @@
 import http from 'http';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as dbClient from '../src/lib/db/client.ts';
 import { createApp } from '../server.ts';
 import { store } from '../src/server/store/persistence.ts';
 
@@ -107,6 +108,21 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
     expect(afterLogout.status).toBe(401);
   });
 
+  it('returns unavailable for production API and OAuth callbacks when the database is down', async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    const probe = vi.spyOn(dbClient, 'probePrismaConnectivity').mockResolvedValue(false);
+    try {
+      expect((await reqJson('/api/auth/me')).status).toBe(503);
+      expect((await reqJson('/auth/callback')).status).toBe(503);
+      expect((await reqJson('/api/health')).status).toBe(503);
+    } finally {
+      probe.mockRestore();
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+  });
+
   it('handles Deriv OAuth callback edge cases cleanly without raw HTTP 400/500 failures', async () => {
     const missingParams = await reqJson('/api/deriv/callback');
     expect(missingParams.status).toBe(200);
@@ -176,6 +192,7 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
     const prevNodeEnv = process.env.NODE_ENV;
     const prevSecret = process.env.SESSION_SECRET;
     const prevIframe = process.env.ENABLE_IFRAME_COOKIES;
+    const probe = vi.spyOn(dbClient, 'probePrismaConnectivity').mockResolvedValue(true);
 
     try {
       process.env.SESSION_SECRET = 'z'.repeat(40);
@@ -319,6 +336,7 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
       expect(badAccountTrade.status).toBe(400);
       expect(badAccountTrade.json.code).toBe('INVALID_ACCOUNT');
     } finally {
+      probe.mockRestore();
       if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = prevNodeEnv;
       if (prevSecret === undefined) delete process.env.SESSION_SECRET;

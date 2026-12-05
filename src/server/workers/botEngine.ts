@@ -1,9 +1,9 @@
 import type { BotLifecycleState, BotRecord, TradeRecord } from '../../shared/types.ts';
 import { derivGateway } from '../deriv/gateway.ts';
 import { getSafeDerivConnection, syncDerivConnectionAccounts } from '../deriv/oauth.ts';
-import { generateId } from '../services/crypto.ts';
 import { evaluateStrategySignalAtBar } from '../services/indicators.ts';
 import { evaluateTradeRisk, validateBotRiskBounds } from '../services/riskEngine.ts';
+import { confirmTrade, reserveTrade, tradeReservationId, TradeSafetyError } from '../services/tradeSafety.ts';
 import { store } from '../store/persistence.ts';
 
 const ALLOWED_TRANSITIONS: Record<BotLifecycleState, BotLifecycleState[]> = {
@@ -232,11 +232,8 @@ class BotWorkerEngine {
       return;
     }
 
-    this.lastBarExecuted.set(bot.id, latestBarTime);
-
-    const tradeId = generateId('trd');
     const pendingTrade: TradeRecord = {
-      id: tradeId,
+      id: tradeReservationId(bot.userId, `bot:${bot.id}:bar:${latestBarTime}`),
       userId: bot.userId,
       botId: bot.id,
       accountLoginId: activeAccount!.loginId,
@@ -246,11 +243,22 @@ class BotWorkerEngine {
       stake: bot.config.stake,
       payout: 0,
       profit: 0,
-      status: 'OPEN',
+      status: 'UNCERTAIN',
       executionSource: 'AUTOMATED',
       openedAt: new Date().toISOString(),
     };
 
+    try {
+      await reserveTrade(pendingTrade, risk.limits, activeAccount!.balance);
+    } catch (err) {
+      this.lastBarExecuted.set(bot.id, latestBarTime);
+      if (err instanceof TradeSafetyError && err.code === 'DUPLICATE_ORDER') return;
+      const message = err instanceof Error ? err.message : 'Trade storage unavailable; no order was sent.';
+      store.saveBot({ ...bot, state: 'FAILED', haltReason: message, updatedAt: new Date().toISOString() });
+      store.addNotification(bot.userId, 'BOT_STATUS', `Bot Paused: ${bot.config.name}`, message);
+      return;
+    }
+    this.lastBarExecuted.set(bot.id, latestBarTime);
     try {
       const exec = await derivGateway.executeContractOrder({
         userId: bot.userId,
@@ -263,19 +271,15 @@ class BotWorkerEngine {
         currency: activeAccount!.currency,
       });
 
-      store.saveTrade({
+      if (!exec.contractId) throw new Error('Deriv did not provide a contract ID.');
+      await confirmTrade({
         ...pendingTrade,
+        status: 'OPEN',
         contractId: exec.contractId,
         transactionRef: exec.transactionRef,
+        stake: exec.buyPrice,
         payout: exec.payout,
         entrySpot: exec.entrySpot,
-      });
-
-      store.saveBot({
-        ...bot,
-        tradesCount: bot.tradesCount + 1,
-        lastExecutionAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
       });
 
       if (bot.config.notifyOnTrade) {
@@ -289,13 +293,9 @@ class BotWorkerEngine {
 
       syncDerivConnectionAccounts(bot.userId).catch(() => {});
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Automated execution error.';
-      store.saveTrade({
-        ...pendingTrade,
-        status: 'UNCERTAIN',
-      });
+      const message = `Order outcome is uncertain. Check the Deriv account before resuming. ${err instanceof Error ? err.message : ''}`;
       store.saveBot({
-        ...bot,
+        ...(store.getBot(bot.userId, bot.id) || bot),
         state: 'FAILED',
         haltReason: message,
         updatedAt: new Date().toISOString(),

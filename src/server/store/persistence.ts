@@ -871,6 +871,17 @@ class PersistenceStore {
     return this.data.bots.find((b) => b.id === botId && b.userId === userId);
   }
 
+  public cacheBotStats(userId: string, stats: { id: string; tradesCount: number; winsCount: number; lossesCount: number; consecutiveLosses: number; realizedPnl: unknown; lastExecutionAt: Date | null }): void {
+    const bot = this.getBot(userId, stats.id);
+    if (!bot) return;
+    this.data.bots[this.data.bots.indexOf(bot)] = {
+      ...bot, tradesCount: stats.tradesCount, winsCount: stats.winsCount, lossesCount: stats.lossesCount,
+      consecutiveLosses: stats.consecutiveLosses, realizedPnl: Number(stats.realizedPnl),
+      lastExecutionAt: stats.lastExecutionAt?.toISOString(),
+    };
+    this.scheduleSave();
+  }
+
   public saveBot(bot: BotRecord): BotRecord {
     const idx = this.data.bots.findIndex((b) => b.id === bot.id && b.userId === bot.userId);
     if (idx >= 0) {
@@ -939,6 +950,14 @@ class PersistenceStore {
   public listTrades(userId?: string): TradeRecord[] {
     if (!userId) return [...this.data.trades];
     return this.data.trades.filter((t) => t.userId === userId);
+  }
+
+  public cacheTrade(trade: TradeRecord): TradeRecord {
+    const idx = this.data.trades.findIndex((t) => t.id === trade.id);
+    if (idx >= 0) this.data.trades[idx] = trade;
+    else this.data.trades.unshift(trade);
+    this.scheduleSave();
+    return trade;
   }
 
   public saveTrade(trade: TradeRecord): TradeRecord {

@@ -1,8 +1,8 @@
 {
   "version": "1.0.0",
-  "timestamp": "2026-12-05T04:58:41.772Z",
+  "timestamp": "2026-12-05T05:07:45.874Z",
   "files": {
-    "server.ts": "54cb24d47112ad4376125c78d41d7cad39f634295bd9ea8317d6db56bb8ab719",
+    "server.ts": "d5f14f3696c2f42b1b1b25b882d97c253e7fa7441910b0d92e7dc97e18f456a5",
     "src/services/security.ts": "6715f0a0d6b800d5eece8251a7807b35493e8a0c8dd70f62b199371799cf86ce",
     "src/db/connection.ts": "5fb5a4cc99fb5f99b9f6ceb446e060b221646845baf3ff71272aca9a6a4e589b",
     "src/services/deriv/oauthServerService.ts": "88cfaf47ca3a798151623e75b0ab4e29fd207ba7a07990c667ac8163609a2402"

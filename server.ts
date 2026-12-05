@@ -6,6 +6,7 @@
 import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import crypto from 'crypto';
+import { createServer, type Server } from 'node:http';
 import { loadAppConfig } from './src/config/appConfig.ts';
 import { createSuccessResponse, createErrorResponse } from './src/types/api.ts';
 import { getAuditLogs, logAuditEvent } from './src/observability/audit.ts';
@@ -74,7 +75,7 @@ import {
 import { initializeDatabaseSystem } from './src/db/initDb.ts';
 import { getDatabasePool, testDatabaseConnection } from './src/db/connection.ts';
 
-export async function createApp() {
+export async function createApp(httpServer?: Server) {
   const app = express();
   const config = loadAppConfig();
   const PORT = 3000;
@@ -1887,7 +1888,10 @@ export async function createApp() {
   if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ...(httpServer && process.env.DISABLE_HMR !== 'true' ? { hmr: { server: httpServer } } : {}),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1910,8 +1914,10 @@ export async function createApp() {
 
 export async function startServer() {
   const PORT = 3000;
-  const app = await createApp();
-  app.listen(PORT, '0.0.0.0', () => {
+  let app: express.Express;
+  const httpServer = createServer((req, res) => app(req, res));
+  app = await createApp(httpServer);
+  httpServer.listen(PORT, '0.0.0.0', () => {
     logger.info(`AppexQuant Markets Global server running on http://0.0.0.0:${PORT}`);
   });
 }

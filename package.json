@@ -15,9 +15,9 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
-    "@prisma/client": "^7.9.1",
+    "@prisma/client": "^7.10.1",
     "@supabase/supabase-js": "^2.112.3",
-    "@vercel/node": "^5.9.9",
+    "@vercel/node": "^5.10.2",
     "d3": "^7.9.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
@@ -27,7 +27,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "recharts": "^3.10.1",
-    "ws": "^8.21.3"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.14",
@@ -42,11 +42,11 @@
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
     "playwright": "^1.62.1",
-    "prisma": "^7.9.1",
+    "prisma": "^7.10.1",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
-    "vite": "^6.2.3",
-    "vitest": "^4.1.10"
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
   }
 }

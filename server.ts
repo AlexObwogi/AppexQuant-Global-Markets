@@ -309,7 +309,7 @@ function buildUserSessionBundle(user: StoredAuthUser) {
   return { accessToken, claims };
 }
 
-export async function createApp(): Promise<express.Express> {
+export async function createApp(httpServer?: http.Server): Promise<express.Express> {
   const app = express();
   app.disable('x-powered-by');
   const rawTrustProxy = process.env.TRUST_PROXY_HOPS?.trim();
@@ -2586,7 +2586,12 @@ export async function createApp(): Promise<express.Express> {
   if (!isProd && !process.env.VITEST) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: {
+        middlewareMode: true,
+        hmr: httpServer && process.env.DISABLE_HMR !== 'true'
+          ? { server: httpServer, path: '/__vite_hmr' }
+          : false,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -2603,12 +2608,20 @@ export async function createApp(): Promise<express.Express> {
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
   await prepareWorkerRuntime(() => process.exit(1));
-  const app = await createApp();
-  const server = http.createServer(app);
+  const server = http.createServer();
+  const app = await createApp(server);
+  server.on('request', app);
 
   server.on('upgrade', (req, socket, head) => {
     if (req.url && req.url.startsWith('/api/deriv/stream')) {
       derivGateway.handleUpgrade(req, socket, head);
+    } else if (
+      process.env.NODE_ENV !== 'production' &&
+      process.env.DISABLE_HMR !== 'true' &&
+      req.url?.split('?')[0] === '/__vite_hmr' &&
+      ['vite-hmr', 'vite-ping'].includes(req.headers['sec-websocket-protocol'] || '')
+    ) {
+      // Vite handles this upgrade on the shared HTTP server.
     } else {
       socket.destroy();
     }

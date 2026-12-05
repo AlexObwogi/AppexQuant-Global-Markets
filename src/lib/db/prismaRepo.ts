@@ -901,9 +901,12 @@ export interface HydratedWorkspacePayload {
   attribution?: UserAttributionRecord;
 }
 
-export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<HydratedWorkspacePayload | null> {
+export async function fetchFullWorkspaceFromPrisma(userId: string, strict = false): Promise<HydratedWorkspacePayload | null> {
   const prisma = getPrismaClient();
-  if (!prisma) return null;
+  if (!prisma) {
+    if (strict) throw new Error('PostgreSQL is unavailable during workspace hydration.');
+    return null;
+  }
   try {
     const profile = await prisma.profile.findUnique({
       where: { id: userId },
@@ -920,7 +923,8 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
     if (!profile || profile.status === 'DELETED') return null;
 
     const [
-      trades,
+      recentTrades,
+      unsettledTrades,
       financialTransactions,
       journalEntries,
       riskEvents,
@@ -929,6 +933,7 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
       attribution,
     ] = await Promise.all([
       prisma.trade.findMany({ where: { userId }, orderBy: { openedAt: 'desc' }, take: 500 }),
+      prisma.trade.findMany({ where: { userId, status: { in: ['OPEN', 'UNCERTAIN'] } }, orderBy: { openedAt: 'desc' } }),
       prisma.financialTransaction.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: 300 }),
       prisma.journalEntry.findMany({ where: { userId }, orderBy: { updatedAt: 'desc' } }),
       prisma.riskEvent.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: 200 }),
@@ -937,6 +942,7 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
       prisma.userAttribution.findUnique({ where: { userId } }),
     ]);
 
+    const trades = Array.from(new Map([...recentTrades, ...unsettledTrades].map((trade) => [trade.id, trade])).values());
     const user: StoredAuthUser = {
       id: profile.id,
       email: profile.email,
@@ -1149,6 +1155,7 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
     };
   } catch (err: unknown) {
     reportPrismaError('Failed to fetch full workspace from Prisma', err, { userId });
+    if (strict) throw err;
     return null;
   }
 }
@@ -1192,11 +1199,14 @@ export async function findUserIdByDerivAccountsInPrisma(loginIds: string[]): Pro
   }
 }
 
-export async function listActiveBootUserIdsFromPrisma(): Promise<string[]> {
+export async function listActiveBootUserIdsFromPrisma(strict = false): Promise<string[]> {
   const prisma = getPrismaClient();
-  if (!prisma) return [];
+  if (!prisma) {
+    if (strict) throw new Error('PostgreSQL is unavailable while listing active workspaces.');
+    return [];
+  }
   try {
-    const [botUsers, alertUsers] = await Promise.all([
+    const [botUsers, alertUsers, tradeUsers] = await Promise.all([
       prisma.bot.findMany({
         where: { state: { in: ['RUNNING', 'READY', 'REQUIRES_REAUTHORIZATION'] } },
         select: { userId: true },
@@ -1207,17 +1217,26 @@ export async function listActiveBootUserIdsFromPrisma(): Promise<string[]> {
         select: { userId: true },
         distinct: ['userId'],
       }),
+      prisma.trade.findMany({
+        where: { status: { in: ['OPEN', 'UNCERTAIN'] } },
+        select: { userId: true },
+        distinct: ['userId'],
+      }),
     ]);
-    return Array.from(new Set([...botUsers.map((b) => b.userId), ...alertUsers.map((a) => a.userId)]));
+    return Array.from(new Set([...botUsers.map((b) => b.userId), ...alertUsers.map((a) => a.userId), ...tradeUsers.map((t) => t.userId)]));
   } catch (err: unknown) {
     reportPrismaError('Failed listing active boot users from Prisma', err);
+    if (strict) throw err;
     return [];
   }
 }
 
-export async function fetchSignalsFromPrisma(): Promise<SignalRecord[]> {
+export async function fetchSignalsFromPrisma(strict = false): Promise<SignalRecord[]> {
   const prisma = getPrismaClient();
-  if (!prisma) return [];
+  if (!prisma) {
+    if (strict) throw new Error('PostgreSQL is unavailable during signal hydration.');
+    return [];
+  }
   try {
     const rows = await prisma.signalRecord.findMany({ orderBy: { updatedAt: 'desc' }, take: 150 });
     return rows.map((r) => ({
@@ -1239,6 +1258,7 @@ export async function fetchSignalsFromPrisma(): Promise<SignalRecord[]> {
     }));
   } catch (err: unknown) {
     reportPrismaError('Failed fetching signals from Prisma', err);
+    if (strict) throw err;
     return [];
   }
 }

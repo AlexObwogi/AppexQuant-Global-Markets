@@ -37,7 +37,7 @@ function tripConnectivityBreaker(reason: string): void {
   nextProbeAt = now + CONNECTIVITY_COOLDOWN_MS;
   if (now - lastWarnAt >= CONNECTIVITY_COOLDOWN_MS) {
     lastWarnAt = now;
-    logger.warn('PostgreSQL database unreachable; using local transactional persistence until next health probe', {
+    logger.warn('PostgreSQL database unreachable', {
       retryInSeconds: Math.round(CONNECTIVITY_COOLDOWN_MS / 1000),
       reason: reason.split('\n').pop()?.trim() || reason.slice(0, 180),
     });

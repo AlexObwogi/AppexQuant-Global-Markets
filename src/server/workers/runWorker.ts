@@ -1,11 +1,12 @@
 import 'dotenv/config';
 import { derivGateway } from '../deriv/gateway.ts';
 import { botEngine } from './botEngine.ts';
-import { store, checkDatabaseReadiness } from '../store/persistence.ts';
+import { store } from '../store/persistence.ts';
+import { prepareWorkerRuntime } from './runtimeSafety.ts';
 
 async function main() {
-  const dbStatus = await checkDatabaseReadiness();
-  console.log(`[QUANTIS Worker] Starting background worker (${dbStatus.mode})...`);
+  await prepareWorkerRuntime(() => process.exit(1));
+  console.log('[QUANTIS Worker] Starting background worker...');
 
   await derivGateway.connect().catch((err) => {
     console.warn('[QUANTIS Worker] Initial Deriv feed connection pending:', err?.message || err);

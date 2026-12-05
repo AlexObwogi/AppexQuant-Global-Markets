@@ -23,7 +23,8 @@ import {
 import { getPlanEntitlements, PLAN_ENTITLEMENTS } from './src/server/services/entitlements.ts';
 import { checkDatabaseReadiness, store, type StoredAuthUser } from './src/server/store/persistence.ts';
 import { probePrismaConnectivity } from './src/lib/db/client.ts';
-import { checkDistributedRateLimitInPrisma, listActiveBootUserIdsFromPrisma } from './src/lib/db/prismaRepo.ts';
+import { checkDistributedRateLimitInPrisma } from './src/lib/db/prismaRepo.ts';
+import { isProductionRuntime, prepareWorkerRuntime } from './src/server/workers/runtimeSafety.ts';
 import {
   deleteDerivFromPrisma,
   disconnectDerivConnection,
@@ -394,6 +395,16 @@ export async function createApp(): Promise<express.Express> {
   app.use(express.json({ limit: '1mb' }));
   app.use(requestLoggingMiddleware);
 
+  app.use(async (req, res, next) => {
+    const needsDatabase = req.path.startsWith('/api/') || req.path.startsWith('/auth/deriv/') || req.path === '/auth/callback' || req.path === '/callback';
+    if (!isProductionRuntime() || !needsDatabase || req.path === '/api/health') return next();
+    if (!(await probePrismaConnectivity())) {
+      res.status(503).json({ error: 'Database unavailable. Please try again later.', code: 'DATABASE_UNAVAILABLE' });
+      return;
+    }
+    next();
+  });
+
   // Cold-start serverless session, revocation, and Deriv workspace hydration from PostgreSQL (Prisma)
   app.use(async (req, _res, next) => {
     try {
@@ -492,8 +503,9 @@ export async function createApp(): Promise<express.Express> {
     const db = await checkDatabaseReadiness();
     const feedStatus = derivGateway.getStatus();
     const notifStatus = getNotificationDeliveryStatus();
-    res.json({
-      status: 'ok',
+    const ready = !isProductionRuntime() || (db.connected && await probePrismaConnectivity());
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ok' : 'unavailable',
       platform: 'QUANTIS',
       timestamp: new Date().toISOString(),
       database: db,
@@ -2564,29 +2576,9 @@ export async function createApp(): Promise<express.Express> {
   return app;
 }
 
-async function hydratePersistentRuntimeState() {
-  try {
-    const dbReachable = await probePrismaConnectivity();
-    if (!dbReachable) return;
-
-    await store.hydrateSignalsFromPrisma();
-    const activeUserIds = await listActiveBootUserIdsFromPrisma();
-    for (const userId of activeUserIds) {
-      await hydrateUserFromPrisma(userId);
-    }
-    if (activeUserIds.length > 0) {
-      logger.info('Hydrated active worker workspaces from PostgreSQL', { count: activeUserIds.length });
-    }
-  } catch (err: unknown) {
-    logger.error('Failed to hydrate runtime state on boot', {
-      error: err instanceof Error ? err.message : 'Unknown hydration error',
-    });
-  }
-}
-
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
-  await hydratePersistentRuntimeState();
+  await prepareWorkerRuntime(() => process.exit(1));
   const app = await createApp();
   const server = http.createServer(app);
 

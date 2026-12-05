@@ -168,19 +168,20 @@ export function getPostgresPool(): pkg.Pool | null {
 }
 
 export async function checkDatabaseReadiness(): Promise<{
-  mode: 'POSTGRES' | 'LOCAL_PERSISTENCE';
+  mode: 'POSTGRES' | 'LOCAL_PERSISTENCE' | 'UNAVAILABLE';
   connected: boolean;
   supabaseConfigured: boolean;
   detail: string;
 }> {
   const pool = getPostgresPool();
+  const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
   const supabaseConfigured = Boolean(process.env.SUPABASE_URL && (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY));
   if (!pool) {
     return {
-      mode: 'LOCAL_PERSISTENCE',
+      mode: isProduction ? 'UNAVAILABLE' : 'LOCAL_PERSISTENCE',
       connected: false,
       supabaseConfigured,
-      detail: 'DATABASE_URL is not configured; using local transactional persistence store.',
+      detail: isProduction ? 'PostgreSQL is not configured.' : 'DATABASE_URL is not configured; using local transactional persistence store.',
     };
   }
   try {
@@ -200,10 +201,10 @@ export async function checkDatabaseReadiness(): Promise<{
   } catch (err: unknown) {
     pgAvailable = false;
     return {
-      mode: 'LOCAL_PERSISTENCE',
+      mode: isProduction ? 'UNAVAILABLE' : 'LOCAL_PERSISTENCE',
       connected: false,
       supabaseConfigured,
-      detail: `PostgreSQL unreachable: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      detail: isProduction ? 'PostgreSQL is unavailable.' : `PostgreSQL unreachable: ${err instanceof Error ? err.message : 'Unknown error'}`,
     };
   }
 }
@@ -246,6 +247,7 @@ class PersistenceStore {
   }
 
   private loadFromDisk(): QuantisStoreData {
+    if (process.env.NODE_ENV === 'production' || process.env.VERCEL) return emptyStore();
     try {
       if (fs.existsSync(DATA_FILE)) {
         const raw = fs.readFileSync(DATA_FILE, 'utf8');
@@ -260,7 +262,7 @@ class PersistenceStore {
 
   public flushSync(): void {
     try {
-      if (process.env.VERCEL) return;
+      if (process.env.NODE_ENV === 'production' || process.env.VERCEL) return;
       if (!fs.existsSync(DEFAULT_DATA_DIR)) {
         fs.mkdirSync(DEFAULT_DATA_DIR, { recursive: true });
       }
@@ -321,9 +323,9 @@ class PersistenceStore {
     return this.data.users.find((u) => u.id === userId && u.status !== 'DELETED');
   }
 
-  public async hydrateWorkspaceFromPrisma(userId: string): Promise<boolean> {
+  public async hydrateWorkspaceFromPrisma(userId: string, strict = false): Promise<boolean> {
     if (!userId) return false;
-    const payload = await fetchFullWorkspaceFromPrisma(userId);
+    const payload = await fetchFullWorkspaceFromPrisma(userId, strict);
     if (!payload) return false;
 
     const uIdx = this.data.users.findIndex((u) => u.id === payload.user.id);
@@ -355,11 +357,15 @@ class PersistenceStore {
     return true;
   }
 
-  public async hydrateSignalsFromPrisma(): Promise<void> {
-    const signals = await fetchSignalsFromPrisma();
-    if (signals.length > 0) {
-      this.data.signals = signals;
-    }
+  public async hydrateSignalsFromPrisma(strict = false): Promise<void> {
+    const signals = await fetchSignalsFromPrisma(strict);
+    this.data.signals = signals;
+  }
+
+  public hydrateUser(user: StoredAuthUser): void {
+    const index = this.data.users.findIndex((existing) => existing.id === user.id);
+    if (index >= 0) this.data.users[index] = user;
+    else this.data.users.push(user);
   }
 
   public upsertUser(user: StoredAuthUser): StoredAuthUser {

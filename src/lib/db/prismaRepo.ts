@@ -1,11 +1,14 @@
 import { Prisma } from '@prisma/client';
 import { getPrismaClient, reportPrismaError } from './client.ts';
+import { logger } from '../../server/services/logger.ts';
 import type {
   AttributionParams,
   AuditLogRecord,
   BotConfig,
   BotLifecycleState,
   BotRecord,
+  DerivAccountInfo,
+  DerivConnectionStatus,
   FinancialTransactionRecord,
   JournalEntryRecord,
   MarketAlertRule,
@@ -28,6 +31,7 @@ import type {
 } from '../../shared/types.ts';
 import type {
   StoredAuthUser,
+  StoredDerivConnection,
   StoredOAuthTransaction,
   StoredSubscription,
 } from '../../server/store/persistence.ts';
@@ -612,6 +616,28 @@ export async function saveRiskEventToPrisma(ev: RiskEventRecord): Promise<void> 
   }
 }
 
+export function computeTradeExpiresAt(
+  openedAt: string | Date,
+  duration: number,
+  durationUnit: 't' | 's' | 'm',
+  symbol?: string
+): string {
+  const openedMs = openedAt instanceof Date ? openedAt.getTime() : new Date(openedAt).getTime();
+  const safeBase = Number.isFinite(openedMs) ? openedMs : Date.now();
+  const safeDur = Math.max(1, Number.isFinite(duration) ? Math.floor(duration) : 1);
+  let deltaMs: number;
+  if (durationUnit === 'm') {
+    deltaMs = safeDur * 60_000;
+  } else if (durationUnit === 's') {
+    deltaMs = safeDur * 1_000;
+  } else {
+    // Conservative tick-to-wallclock estimate: 1HZ ticks resolve ~1s/tick, standard synthetics/forex ~2s/tick
+    const msPerTick = symbol?.toUpperCase().startsWith('1HZ') ? 1_000 : 2_000;
+    deltaMs = Math.max(2_000, safeDur * msPerTick);
+  }
+  return new Date(safeBase + deltaMs).toISOString();
+}
+
 export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
   const prisma = getPrismaClient();
   if (!prisma) return;
@@ -636,6 +662,7 @@ export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
         status: trade.status,
         executionSource: trade.executionSource,
         openedAt: new Date(trade.openedAt),
+        expiresAt: trade.expiresAt ? new Date(trade.expiresAt) : null,
         settledAt: trade.settledAt ? new Date(trade.settledAt) : null,
       },
       update: {
@@ -643,11 +670,39 @@ export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
         profit: trade.profit,
         exitSpot: trade.exitSpot ?? null,
         status: trade.status,
+        expiresAt: trade.expiresAt ? new Date(trade.expiresAt) : undefined,
         settledAt: trade.settledAt ? new Date(trade.settledAt) : null,
       },
     });
   } catch (err: unknown) {
     reportPrismaError('Failed to persist trade to Prisma', err, { tradeId: trade.id });
+  }
+}
+
+export async function settleTradeInPrisma(
+  trade: TradeRecord,
+  expectedStatuses: TradeRecord['status'][]
+): Promise<boolean> {
+  const prisma = getPrismaClient();
+  if (!prisma) return true;
+  try {
+    const res = await prisma.trade.updateMany({
+      where: {
+        id: trade.id,
+        status: { in: expectedStatuses },
+      },
+      data: {
+        status: trade.status,
+        payout: trade.payout,
+        profit: trade.profit,
+        exitSpot: trade.exitSpot ?? null,
+        settledAt: trade.settledAt ? new Date(trade.settledAt) : null,
+      },
+    });
+    return res.count === 1;
+  } catch (err: unknown) {
+    reportPrismaError('Failed atomic trade settlement update in Prisma', err, { tradeId: trade.id });
+    return false;
   }
 }
 
@@ -824,6 +879,8 @@ export async function incrementAiUsageInPrisma(userId: string, day: string, coun
   }
 }
 
+let lastRateLimitFallbackWarnAt = 0;
+
 export async function checkDistributedRateLimitInPrisma(
   key: string,
   maxHits: number,
@@ -832,29 +889,26 @@ export async function checkDistributedRateLimitInPrisma(
   const prisma = getPrismaClient();
   if (!prisma) return null;
   try {
-    const now = Date.now();
-    const nextReset = new Date(now + windowMs);
-    const result = await prisma.$transaction(async (trx) => {
-      const existing = await trx.rateLimitBucket.findUnique({ where: { key } });
-      if (!existing || existing.resetAt.getTime() < now) {
-        await trx.rateLimitBucket.upsert({
-          where: { key },
-          create: { key, count: 1, resetAt: nextReset },
-          update: { count: 1, resetAt: nextReset },
-        });
-        return true;
-      }
-      if (existing.count >= maxHits) {
-        return false;
-      }
-      await trx.rateLimitBucket.update({
-        where: { key },
-        data: { count: existing.count + 1 },
-      });
-      return true;
-    });
-    return result;
+    const nextReset = new Date(Date.now() + windowMs);
+    const rows = await prisma.$queryRaw<Array<{ count: number | bigint; reset_at: Date }>>`
+      INSERT INTO rate_limit_buckets ("key", "count", "reset_at")
+      VALUES (${key}, 1, ${nextReset})
+      ON CONFLICT ("key") DO UPDATE
+      SET
+        "count" = CASE WHEN rate_limit_buckets."reset_at" <= NOW() THEN 1 ELSE rate_limit_buckets."count" + 1 END,
+        "reset_at" = CASE WHEN rate_limit_buckets."reset_at" <= NOW() THEN ${nextReset} ELSE rate_limit_buckets."reset_at" END
+      RETURNING "count", "reset_at"
+    `;
+    const count = Number(rows?.[0]?.count ?? 0);
+    return count <= maxHits;
   } catch (err: unknown) {
+    const now = Date.now();
+    if (now - lastRateLimitFallbackWarnAt >= 60_000) {
+      lastRateLimitFallbackWarnAt = now;
+      logger.warn('Distributed PostgreSQL rate limiter failed open to in-memory fallback', {
+        error: err instanceof Error ? err.message : 'Unknown rate limit DB error',
+      });
+    }
     reportPrismaError('Failed distributed rate limit check in Prisma', err);
     return null;
   }
@@ -1062,6 +1116,7 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
         status: t.status as TradeRecord['status'],
         executionSource: t.executionSource as TradeRecord['executionSource'],
         openedAt: t.openedAt.toISOString(),
+        expiresAt: t.expiresAt?.toISOString(),
         settledAt: t.settledAt?.toISOString(),
       })),
       financialTransactions: financialTransactions.map((tx) => ({
@@ -1192,13 +1247,487 @@ export async function findUserIdByDerivAccountsInPrisma(loginIds: string[]): Pro
   }
 }
 
+export interface ActiveWorkspacesHydrationResult {
+  workspaces: HydratedWorkspacePayload[];
+  derivConnections: StoredDerivConnection[];
+  counts: {
+    hydratedUsers: number;
+    openTrades: number;
+    runningBots: number;
+  };
+}
+
+export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspacesHydrationResult> {
+  const prisma = getPrismaClient();
+  if (!prisma) {
+    throw new Error('PostgreSQL Prisma client is unavailable for startup workspace hydration.');
+  }
+
+  const [botUsers, tradeUsers, connUsers, alertUsers] = await Promise.all([
+    prisma.bot.findMany({
+      where: { state: { in: ['RUNNING', 'READY', 'REQUIRES_REAUTHORIZATION'] } },
+      select: { userId: true },
+      distinct: ['userId'],
+    }),
+    prisma.trade.findMany({
+      where: { status: { in: ['OPEN', 'UNCERTAIN'] } },
+      select: { userId: true },
+      distinct: ['userId'],
+    }),
+    prisma.derivConnection.findMany({
+      where: { status: { in: ['CONNECTED', 'CONNECTING', 'RECONNECTING'] } },
+      select: { userId: true },
+      distinct: ['userId'],
+    }),
+    prisma.marketAlertRule.findMany({
+      where: { active: true },
+      select: { userId: true },
+      distinct: ['userId'],
+    }),
+  ]);
+
+  const userIds = Array.from(
+    new Set([
+      ...botUsers.map((b) => b.userId),
+      ...tradeUsers.map((t) => t.userId),
+      ...connUsers.map((c) => c.userId),
+      ...alertUsers.map((a) => a.userId),
+    ])
+  );
+
+  if (userIds.length === 0) {
+    return {
+      workspaces: [],
+      derivConnections: [],
+      counts: { hydratedUsers: 0, openTrades: 0, runningBots: 0 },
+    };
+  }
+
+  const recentCutoff = new Date(Date.now() - 30 * 86_400_000);
+  const [
+    profiles,
+    preferences,
+    subscriptions,
+    riskLimits,
+    derivConnectionsRows,
+    derivAccountsRows,
+    strategiesRows,
+    botsRows,
+    tradesRows,
+    financialTxRows,
+    notificationsRows,
+    journalRows,
+    supportTicketRows,
+    riskEventRows,
+    marketAlertRows,
+    watchlistRows,
+    attributionRows,
+  ] = await Promise.all([
+    prisma.profile.findMany({ where: { id: { in: userIds }, status: { not: 'DELETED' } } }),
+    prisma.userPreference.findMany({ where: { userId: { in: userIds } } }),
+    prisma.subscription.findMany({ where: { userId: { in: userIds } }, orderBy: { updatedAt: 'desc' } }),
+    prisma.riskLimit.findMany({ where: { userId: { in: userIds } } }),
+    prisma.derivConnection.findMany({ where: { userId: { in: userIds } }, orderBy: { lastSyncedAt: 'desc' } }),
+    prisma.derivAccount.findMany({ where: { userId: { in: userIds } } }),
+    prisma.strategy.findMany({ where: { userId: { in: userIds } }, orderBy: { createdAt: 'desc' } }),
+    prisma.bot.findMany({ where: { userId: { in: userIds } }, orderBy: { createdAt: 'desc' } }),
+    prisma.trade.findMany({
+      where: {
+        userId: { in: userIds },
+        OR: [{ status: { in: ['OPEN', 'UNCERTAIN'] } }, { openedAt: { gte: recentCutoff } }],
+      },
+      orderBy: { openedAt: 'desc' },
+    }),
+    prisma.financialTransaction.findMany({
+      where: { userId: { in: userIds } },
+      orderBy: { createdAt: 'desc' },
+      take: 2500,
+    }),
+    prisma.notification.findMany({
+      where: { userId: { in: userIds } },
+      orderBy: { createdAt: 'desc' },
+      take: 2500,
+    }),
+    prisma.journalEntry.findMany({ where: { userId: { in: userIds } }, orderBy: { updatedAt: 'desc' } }),
+    prisma.supportTicket.findMany({ where: { userId: { in: userIds } }, orderBy: { updatedAt: 'desc' } }),
+    prisma.riskEvent.findMany({ where: { userId: { in: userIds } }, orderBy: { createdAt: 'desc' }, take: 2500 }),
+    prisma.marketAlertRule.findMany({ where: { userId: { in: userIds } }, orderBy: { createdAt: 'desc' } }),
+    prisma.watchlist.findMany({ where: { userId: { in: userIds } } }),
+    prisma.userAttribution.findMany({ where: { userId: { in: userIds } } }),
+  ]);
+
+  const groupMany = <T extends { userId: string }>(rows: T[]) => {
+    const map = new Map<string, T[]>();
+    for (const r of rows) {
+      const list = map.get(r.userId);
+      if (list) list.push(r);
+      else map.set(r.userId, [r]);
+    }
+    return map;
+  };
+
+  const prefsByUser = new Map(preferences.map((p) => [p.userId, p]));
+  const subsByUser = groupMany(subscriptions);
+  const riskByUser = new Map(riskLimits.map((r) => [r.userId, r]));
+  const connsByUser = groupMany(derivConnectionsRows);
+  const accountsByUser = groupMany(derivAccountsRows);
+  const strategiesByUser = groupMany(strategiesRows);
+  const botsByUser = groupMany(botsRows);
+  const tradesByUser = groupMany(tradesRows);
+  const txByUser = groupMany(financialTxRows);
+  const notifsByUser = groupMany(notificationsRows);
+  const journalByUser = groupMany(journalRows);
+  const ticketsByUser = groupMany(supportTicketRows);
+  const riskEventsByUser = groupMany(riskEventRows);
+  const alertsByUser = groupMany(marketAlertRows);
+  const watchlistByUser = new Map(watchlistRows.map((w) => [w.userId, w]));
+  const attrByUser = new Map(attributionRows.map((a) => [a.userId, a]));
+
+  const workspaces: HydratedWorkspacePayload[] = [];
+  const derivConnections: StoredDerivConnection[] = [];
+  let openTradesCount = 0;
+  let runningBotsCount = 0;
+
+  for (const profile of profiles) {
+    const uid = profile.id;
+    const pref = prefsByUser.get(uid);
+    const latestSub = subsByUser.get(uid)?.[0];
+    const rLimit = riskByUser.get(uid);
+    const wl = watchlistByUser.get(uid);
+    const attr = attrByUser.get(uid);
+
+    const userTrades: TradeRecord[] = (tradesByUser.get(uid) || []).map((t) => ({
+      id: t.id,
+      userId: t.userId,
+      botId: t.botId ?? undefined,
+      accountLoginId: t.accountLoginId,
+      accountMode: t.accountMode === 'real' ? 'real' : 'demo',
+      symbol: t.symbol,
+      contractType: t.contractType,
+      contractId: t.contractId ?? undefined,
+      transactionRef: t.transactionRef ?? undefined,
+      stake: Number(t.stake),
+      payout: Number(t.payout),
+      profit: Number(t.profit),
+      entrySpot: t.entrySpot !== null ? Number(t.entrySpot) : undefined,
+      exitSpot: t.exitSpot !== null ? Number(t.exitSpot) : undefined,
+      status: t.status as TradeRecord['status'],
+      executionSource: t.executionSource as TradeRecord['executionSource'],
+      openedAt: t.openedAt.toISOString(),
+      expiresAt: t.expiresAt?.toISOString(),
+      settledAt: t.settledAt?.toISOString(),
+    }));
+    openTradesCount += userTrades.filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN').length;
+
+    const userBots: BotRecord[] = (botsByUser.get(uid) || []).map((b) => ({
+      id: b.id,
+      userId: b.userId,
+      config: b.config as unknown as BotConfig,
+      state: b.state as BotLifecycleState,
+      haltReason: b.haltReason ?? undefined,
+      tradesCount: b.tradesCount,
+      paperTradesCount: b.paperTradesCount,
+      winsCount: b.winsCount,
+      lossesCount: b.lossesCount,
+      consecutiveLosses: b.consecutiveLosses,
+      realizedPnl: Number(b.realizedPnl),
+      lastExecutionAt: b.lastExecutionAt?.toISOString(),
+      createdAt: b.createdAt.toISOString(),
+      updatedAt: b.updatedAt.toISOString(),
+    }));
+    runningBotsCount += userBots.filter((b) => b.state === 'RUNNING').length;
+
+    workspaces.push({
+      user: {
+        id: profile.id,
+        email: profile.email,
+        fullName: profile.fullName || profile.email || profile.id,
+        role: profile.role as UserRole,
+        status: profile.status as UserStatus,
+        emailVerified: profile.emailVerified,
+        mfaEnabled: profile.mfaEnabled,
+        mfaSecretEncrypted: profile.mfaSecretEncrypted ?? undefined,
+        emailVerificationTokenHash: profile.emailVerificationTokenHash ?? undefined,
+        country: profile.country || 'GLOBAL',
+        passwordHash: profile.passwordHash || '',
+        createdAt: profile.createdAt.toISOString(),
+        updatedAt: profile.updatedAt.toISOString(),
+        lastLoginAt: profile.lastLoginAt?.toISOString(),
+      },
+      preferences: pref
+        ? {
+            userId: pref.userId,
+            theme: (pref.theme as UserPreferences['theme']) || 'system',
+            defaultSymbol: pref.defaultSymbol,
+            defaultTimeframe: pref.defaultTimeframe,
+            notifyTrades: pref.notifyTrades,
+            notifyBots: pref.notifyBots,
+            notifyRisk: pref.notifyRisk,
+            notifyFinancial: pref.notifyFinancial,
+            notifySecurity: pref.notifySecurity,
+            notifySignals: pref.notifySignals,
+            emailNotifications: pref.emailNotifications,
+            telegramChatId: pref.telegramChatId ?? undefined,
+            quietHoursEnabled: pref.quietHoursEnabled,
+            quietStartUtc: pref.quietStartUtc ?? undefined,
+            quietEndUtc: pref.quietEndUtc ?? undefined,
+            digestFrequency: (pref.digestFrequency as UserPreferences['digestFrequency']) ?? undefined,
+            dashboardWidgets: Array.isArray(pref.dashboardWidgets) ? (pref.dashboardWidgets as string[]) : undefined,
+            onboardingCompletedSteps: Array.isArray(pref.onboardingCompletedSteps)
+              ? (pref.onboardingCompletedSteps as string[])
+              : undefined,
+            onboardingDismissed: pref.onboardingDismissed,
+          }
+        : undefined,
+      subscription: latestSub
+        ? {
+            userId: uid,
+            planId: (latestSub.planId as PlanId) || 'free',
+            status: (latestSub.status as StoredSubscription['status']) || 'ACTIVE',
+            providerRef: latestSub.providerRef ?? undefined,
+            updatedAt: latestSub.updatedAt.toISOString(),
+          }
+        : undefined,
+      riskLimit: rLimit
+        ? {
+            userId: uid,
+            maxStakePerTrade: Number(rLimit.maxStakePerTrade),
+            maxDailyLoss: Number(rLimit.maxDailyLoss),
+            maxDrawdownPct: Number(rLimit.maxDrawdownPct),
+            maxOpenExposure: Number(rLimit.maxOpenExposure),
+            maxConcurrentTrades: rLimit.maxConcurrentTrades,
+            maxConsecutiveLosses: rLimit.maxConsecutiveLoss,
+            cooldownSeconds: rLimit.cooldownSeconds,
+            scheduleStartUtc: rLimit.scheduleStartUtc,
+            scheduleEndUtc: rLimit.scheduleEndUtc,
+            realAutomationEnabled: rLimit.realAutomationEnabled,
+            emergencyStopActive: rLimit.emergencyStopActive,
+            updatedAt: rLimit.updatedAt.toISOString(),
+          }
+        : undefined,
+      strategies: (strategiesByUser.get(uid) || []).map((s) => ({
+        id: s.id,
+        userId: s.userId,
+        name: s.name,
+        templateKey: s.templateKey as StrategyTemplateKey,
+        description: s.description,
+        dsl: s.dslDefinition as unknown as StrategyDSL,
+        version: s.version,
+        parentStrategyId: s.parentStrategyId ?? undefined,
+        createdAt: s.createdAt.toISOString(),
+        updatedAt: s.updatedAt.toISOString(),
+      })),
+      bots: userBots,
+      trades: userTrades,
+      financialTransactions: (txByUser.get(uid) || []).map((tx) => ({
+        id: tx.id,
+        userId: tx.userId,
+        accountLoginId: tx.accountLoginId,
+        idempotencyKey: tx.idempotencyKey,
+        txType: tx.txType as FinancialTransactionRecord['txType'],
+        method: tx.method,
+        currency: tx.currency,
+        amount: Number(tx.amount),
+        fee: Number(tx.fee),
+        status: tx.status as FinancialTransactionRecord['status'],
+        providerReference: tx.providerReference,
+        cashierUrl: tx.cashierUrl ?? undefined,
+        note: tx.note ?? undefined,
+        createdAt: tx.createdAt.toISOString(),
+        finalizedAt: tx.finalizedAt?.toISOString(),
+      })),
+      notifications: (notifsByUser.get(uid) || []).map((n) => ({
+        id: n.id,
+        userId: n.userId,
+        category: n.category as NotificationRecord['category'],
+        title: n.title,
+        message: n.message,
+        read: n.read,
+        createdAt: n.createdAt.toISOString(),
+      })),
+      journalEntries: (journalByUser.get(uid) || []).map((j) => ({
+        id: j.id,
+        userId: j.userId,
+        tradeId: j.tradeId ?? undefined,
+        title: j.title,
+        notes: j.notes,
+        strategyTag: j.strategyTag,
+        marketObservation: j.marketObservation,
+        reflection: j.reflection,
+        createdAt: j.createdAt.toISOString(),
+        updatedAt: j.updatedAt.toISOString(),
+      })),
+      supportTickets: (ticketsByUser.get(uid) || []).map((t) => ({
+        id: t.id,
+        userId: t.userId,
+        subject: t.subject,
+        category: t.category,
+        priority: t.priority as SupportTicketRecord['priority'],
+        status: t.status as SupportTicketRecord['status'],
+        messages: (t.messages as unknown as SupportTicketRecord['messages']) || [],
+        createdAt: t.createdAt.toISOString(),
+        updatedAt: t.updatedAt.toISOString(),
+      })),
+      riskEvents: (riskEventsByUser.get(uid) || []).map((e) => ({
+        id: e.id,
+        userId: e.userId,
+        botId: e.botId ?? undefined,
+        decision: e.decision as RiskEventRecord['decision'],
+        ruleCode: e.ruleCode,
+        reason: e.reason,
+        symbol: e.symbol ?? undefined,
+        stake: e.stake !== null ? Number(e.stake) : undefined,
+        createdAt: e.createdAt.toISOString(),
+      })),
+      marketAlerts: (alertsByUser.get(uid) || []).map((a) => ({
+        id: a.id,
+        userId: a.userId,
+        symbol: a.symbol,
+        conditionType: a.conditionType as MarketAlertRule['conditionType'],
+        threshold: Number(a.threshold),
+        active: a.active,
+        lastTriggeredAt: a.lastTriggeredAt?.toISOString(),
+        createdAt: a.createdAt.toISOString(),
+      })),
+      watchlistSymbols: wl && Array.isArray(wl.symbols) ? (wl.symbols as string[]) : undefined,
+      watchlistGroups: wl && Array.isArray(wl.groups) ? (wl.groups as unknown as WatchlistGroup[]) : undefined,
+      attribution: attr
+        ? {
+            userId: attr.userId,
+            firstTouch: (attr.firstTouch as unknown as AttributionParams) || {},
+            referralCode: attr.referralCode,
+            referredByCode: attr.referredByCode ?? undefined,
+            derivPartnerReferral:
+              (attr.derivPartnerReferral as unknown as UserAttributionRecord['derivPartnerReferral']) ?? undefined,
+          }
+        : undefined,
+    });
+
+    const latestConn = connsByUser.get(uid)?.[0];
+    if (latestConn) {
+      const mappedAccounts: DerivAccountInfo[] = (accountsByUser.get(uid) || []).map((acc) => ({
+        loginId: acc.loginId,
+        accountType: acc.accountType === 'real' ? 'real' : 'demo',
+        currency: acc.currency,
+        balance: Number(acc.balance),
+        landingCompany: acc.landingCompany || 'svg',
+        status: acc.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
+        isActive: acc.isActive,
+        lastSyncedAt: acc.lastSyncedAt?.toISOString() || latestConn.lastSyncedAt?.toISOString() || new Date().toISOString(),
+      }));
+      const activeAccount = mappedAccounts.find((a) => a.isActive) || mappedAccounts[0];
+      derivConnections.push({
+        userId: uid,
+        primaryLoginId: latestConn.primaryLoginId,
+        activeLoginId: latestConn.activeLoginId || activeAccount?.loginId || latestConn.primaryLoginId,
+        encryptedAccessToken: latestConn.encryptedToken,
+        encryptedRefreshToken: latestConn.encryptedRefresh ?? null,
+        scopes: latestConn.scopes,
+        status: latestConn.status as DerivConnectionStatus,
+        expiresAt: latestConn.expiresAt ? latestConn.expiresAt.toISOString() : null,
+        lastSyncedAt: latestConn.lastSyncedAt ? latestConn.lastSyncedAt.toISOString() : new Date().toISOString(),
+        lastError: latestConn.lastError ?? null,
+        lastCorrelationId: latestConn.lastCorrelationId ?? null,
+        redirectUri: latestConn.redirectUri ?? undefined,
+        accounts: mappedAccounts,
+      });
+    }
+  }
+
+  return {
+    workspaces,
+    derivConnections,
+    counts: {
+      hydratedUsers: workspaces.length,
+      openTrades: openTradesCount,
+      runningBots: runningBotsCount,
+    },
+  };
+}
+
+export async function cleanupExpiredPersistenceRowsInPrisma(): Promise<{
+  rateLimits: number;
+  oauthTransactions: number;
+  consumedNonces: number;
+}> {
+  const prisma = getPrismaClient();
+  if (!prisma) {
+    return { rateLimits: 0, oauthTransactions: 0, consumedNonces: 0 };
+  }
+  try {
+    const now = new Date();
+    const [rateRes, txRes, nonceRes] = await Promise.all([
+      prisma.rateLimitBucket.deleteMany({ where: { resetAt: { lt: now } } }),
+      prisma.oAuthTransaction.deleteMany({ where: { expiresAt: { lt: now } } }),
+      prisma.consumedOAuthNonce.deleteMany({ where: { expiresAt: { lt: now } } }),
+    ]);
+    return {
+      rateLimits: rateRes.count,
+      oauthTransactions: txRes.count,
+      consumedNonces: nonceRes.count,
+    };
+  } catch (err: unknown) {
+    reportPrismaError('Failed periodic cleanup of expired persistence rows', err);
+    return { rateLimits: 0, oauthTransactions: 0, consumedNonces: 0 };
+  }
+}
+
+export async function verifyMigrationsAppliedInPrisma(): Promise<{
+  applied: boolean;
+  appliedCount: number;
+  reason?: string;
+}> {
+  const prisma = getPrismaClient();
+  if (!prisma) {
+    return { applied: false, appliedCount: 0, reason: 'Prisma database client unavailable.' };
+  }
+  try {
+    const rows = await prisma.$queryRaw<
+      Array<{ migration_name: string; finished_at: Date | null; rolled_back_at: Date | null }>
+    >`SELECT migration_name, finished_at, rolled_back_at FROM "_prisma_migrations" ORDER BY started_at ASC`;
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { applied: false, appliedCount: 0, reason: 'No Prisma migrations have been applied.' };
+    }
+    const incomplete = rows.find((r) => !r.finished_at && !r.rolled_back_at);
+    if (incomplete) {
+      return {
+        applied: false,
+        appliedCount: rows.filter((r) => Boolean(r.finished_at && !r.rolled_back_at)).length,
+        reason: `Unfinished Prisma migration detected: ${incomplete.migration_name}`,
+      };
+    }
+    const completed = rows.filter((r) => Boolean(r.finished_at && !r.rolled_back_at));
+    if (completed.length === 0) {
+      return { applied: false, appliedCount: 0, reason: 'Zero completed Prisma migrations found.' };
+    }
+    return { applied: true, appliedCount: completed.length };
+  } catch (err: unknown) {
+    return {
+      applied: false,
+      appliedCount: 0,
+      reason: err instanceof Error ? err.message : 'Unable to query _prisma_migrations table.',
+    };
+  }
+}
+
 export async function listActiveBootUserIdsFromPrisma(): Promise<string[]> {
   const prisma = getPrismaClient();
   if (!prisma) return [];
   try {
-    const [botUsers, alertUsers] = await Promise.all([
+    const [botUsers, tradeUsers, connUsers, alertUsers] = await Promise.all([
       prisma.bot.findMany({
         where: { state: { in: ['RUNNING', 'READY', 'REQUIRES_REAUTHORIZATION'] } },
+        select: { userId: true },
+        distinct: ['userId'],
+      }),
+      prisma.trade.findMany({
+        where: { status: { in: ['OPEN', 'UNCERTAIN'] } },
+        select: { userId: true },
+        distinct: ['userId'],
+      }),
+      prisma.derivConnection.findMany({
+        where: { status: { in: ['CONNECTED', 'CONNECTING', 'RECONNECTING'] } },
         select: { userId: true },
         distinct: ['userId'],
       }),
@@ -1208,7 +1737,14 @@ export async function listActiveBootUserIdsFromPrisma(): Promise<string[]> {
         distinct: ['userId'],
       }),
     ]);
-    return Array.from(new Set([...botUsers.map((b) => b.userId), ...alertUsers.map((a) => a.userId)]));
+    return Array.from(
+      new Set([
+        ...botUsers.map((b) => b.userId),
+        ...tradeUsers.map((t) => t.userId),
+        ...connUsers.map((c) => c.userId),
+        ...alertUsers.map((a) => a.userId),
+      ])
+    );
   } catch (err: unknown) {
     reportPrismaError('Failed listing active boot users from Prisma', err);
     return [];

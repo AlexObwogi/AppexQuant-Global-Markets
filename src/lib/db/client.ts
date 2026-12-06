@@ -37,10 +37,16 @@ function tripConnectivityBreaker(reason: string): void {
   nextProbeAt = now + CONNECTIVITY_COOLDOWN_MS;
   if (now - lastWarnAt >= CONNECTIVITY_COOLDOWN_MS) {
     lastWarnAt = now;
-    logger.warn('PostgreSQL database unreachable; using local transactional persistence until next health probe', {
-      retryInSeconds: Math.round(CONNECTIVITY_COOLDOWN_MS / 1000),
-      reason: reason.split('\n').pop()?.trim() || reason.slice(0, 180),
-    });
+    const isProduction = process.env.NODE_ENV === 'production' && !process.env.VITEST;
+    logger.warn(
+      isProduction
+        ? 'PostgreSQL database unreachable in production; DB calls gated until reconnect probe succeeds'
+        : 'PostgreSQL database unreachable; using local transactional persistence until next health probe',
+      {
+        retryInSeconds: Math.round(CONNECTIVITY_COOLDOWN_MS / 1000),
+        reason: reason.split('\n').pop()?.trim() || reason.slice(0, 180),
+      }
+    );
   }
 }
 

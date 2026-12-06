@@ -15,6 +15,8 @@ export interface GatewayStatus {
 
 interface MarketContextValue {
   symbols: MarketSymbol[];
+  symbolsSource: 'DERIV_LIVE' | 'FALLBACK';
+  symbolsStale: boolean;
   ticks: Record<string, LiveTick>;
   gateway: GatewayStatus;
   subscribeSymbol: (symbol: string) => void;
@@ -49,6 +51,8 @@ const MarketContext = createContext<MarketContextValue | null>(null);
 
 export function MarketProvider({ children }: { children: React.ReactNode }) {
   const [symbols, setSymbols] = useState<MarketSymbol[]>([]);
+  const [symbolsSource, setSymbolsSource] = useState<'DERIV_LIVE' | 'FALLBACK'>('FALLBACK');
+  const [symbolsStale, setSymbolsStale] = useState<boolean>(true);
   const [ticks, setTicks] = useState<Record<string, LiveTick>>({});
   const [gateway, setGateway] = useState<GatewayStatus>({
     state: publicDerivSocket.getState(),
@@ -62,14 +66,38 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
 
   const activeUnsubs = useRef<Map<string, () => void>>(new Map());
 
+  const refreshMarkets = useCallback(async () => {
+    try {
+      const symRes = await apiFetch<{
+        symbols: MarketSymbol[];
+        source?: 'DERIV_LIVE' | 'FALLBACK';
+        stale?: boolean;
+      }>('/api/market/symbols');
+      if (Array.isArray(symRes?.symbols) && symRes.symbols.length > 0) {
+        setSymbols(symRes.symbols);
+      }
+      if (symRes?.source) {
+        setSymbolsSource(symRes.source);
+      }
+      if (typeof symRes?.stale === 'boolean') {
+        setSymbolsStale(symRes.stale);
+      }
+    } catch {
+      // Keep current fallback indicator cleanly when API is unreachable
+    }
+  }, []);
+
   // Listen to status updates from singleton public socket
   useEffect(() => {
     publicDerivSocket.connect();
+    void refreshMarkets();
 
     const unsubStatus = publicDerivSocket.onStatus((status) => {
       const activeSyms = publicDerivSocket.getActiveSymbols();
       if (activeSyms.length > 0) {
         setSymbols(activeSyms);
+        setSymbolsSource('DERIV_LIVE');
+        setSymbolsStale(false);
       }
       setGateway({
         state: status.state,
@@ -96,7 +124,7 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
     return () => {
       unsubStatus();
     };
-  }, []);
+  }, [refreshMarkets]);
 
   const subscribeSymbol = useCallback((symbol: string) => {
     const clean = symbol.trim();
@@ -129,18 +157,19 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const refreshMarkets = useCallback(async () => {
-    try {
-      const symRes = await apiFetch<{ symbols: MarketSymbol[] }>('/api/market/symbols');
-      if (Array.isArray(symRes?.symbols) && symRes.symbols.length > 0) {
-        setSymbols(symRes.symbols);
-      }
-    } catch {}
-  }, []);
-
   return (
     <MarketContext.Provider
-      value={{ symbols, ticks, gateway, subscribeSymbol, unsubscribeSymbol, subscribeMany, refreshMarkets }}
+      value={{
+        symbols,
+        symbolsSource,
+        symbolsStale,
+        ticks,
+        gateway,
+        subscribeSymbol,
+        unsubscribeSymbol,
+        subscribeMany,
+        refreshMarkets,
+      }}
     >
       {children}
     </MarketContext.Provider>

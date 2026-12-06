@@ -1,0 +1,12 @@
+node_modules
+dist
+server-dist
+.git
+.env
+.env.*
+!.env.example
+.quantis-data
+coverage
+test-results
+playwright-report
+*.log

@@ -7,7 +7,7 @@ import type { MarketAlertRule, SignalRecord, SmartScanResult, WatchlistGroup } f
 import { FieldInput, PrimaryButton, SecondaryButton, StatusText, Surface } from '../../components/ui/Primitives.tsx';
 
 export function AppMarketsPage() {
-  const { symbols, ticks, gateway, subscribeMany } = useMarket();
+  const { symbols, symbolsSource, ticks, gateway, subscribeMany } = useMarket();
   const [query, setQuery] = useState('');
   const [watchlist, setWatchlist] = useState<string[]>([]);
 
@@ -55,6 +55,12 @@ export function AppMarketsPage() {
           <FieldInput value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search symbol..." className="pl-9" />
         </div>
       </div>
+
+      {symbolsSource === 'FALLBACK' && (
+        <div className="rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 p-3 text-xs text-[#D97706] dark:text-[#F59E0B]">
+          Symbol list unavailable from live Deriv feed — displaying fallback instrument directory.
+        </div>
+      )}
 
       <Surface className="overflow-x-auto">
         <table className="w-full text-left text-sm">

@@ -1,8 +1,9 @@
 import http from 'http';
 import crypto from 'crypto';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createApp } from '../server.ts';
-import { store } from '../src/server/store/persistence.ts';
+import { createApp, runtimeReadiness, validateProductionEnv } from '../server.ts';
+import * as persistenceModule from '../src/server/store/persistence.ts';
+const { store } = persistenceModule;
 import {
   ensureValidDerivAccessToken,
   exchangeDerivAuthorizationCode,
@@ -17,7 +18,12 @@ import {
 } from '../src/server/deriv/oauth.ts';
 import { derivGateway } from '../src/server/deriv/gateway.ts';
 import { invalidateDerivBalanceCache } from '../src/server/deriv/balanceCache.ts';
-import { settleOpenTradesOnce } from '../src/server/workers/tradeSettler.ts';
+import {
+  reconcileUncertainTradesOnce,
+  resetSettlerTrackingForTests,
+  settleOpenTradesOnce,
+} from '../src/server/workers/tradeSettler.ts';
+import { leaderLock } from '../src/server/services/leaderLock.ts';
 import { recordExecutionSocketResult, updateMarketFeedTelemetry } from '../src/server/deriv/statusRegistry.ts';
 import { resolveDerivOAuthScopes } from '../src/server/deriv/scopes.ts';
 import { generateId, signSessionToken } from '../src/server/services/crypto.ts';
@@ -626,15 +632,16 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
     expect(cfgRes.status).toBe(200);
     expect(cfgRes.json.publicWsUrl).toBe('wss://api.derivws.com/trading/v1/options/ws/public');
 
-    // Bounded SSE on Express /api/deriv/stream terminates cleanly well before 30s
-    const sseStart = Date.now();
-    const sseRes = await originalFetch(`${baseUrl}/api/deriv/stream?format=sse&bounded=1&windowMs=250&symbol=R_100`);
-    const sseBody = await sseRes.text();
-    const elapsedMs = Date.now() - sseStart;
-    expect(sseRes.status).toBe(200);
-    expect(elapsedMs).toBeLessThan(2000);
-    expect(sseBody).toContain('event: reconnect');
-    expect(sseBody).toContain('bounded_serverless_window');
+    // Unauthenticated /api/deriv/stream relay removed (returns 404)
+    const removedStreamRes = await originalFetch(`${baseUrl}/api/deriv/stream?format=sse&symbol=R_100`);
+    expect(removedStreamRes.status).toBe(404);
+
+    // /api/market/symbols explicitly marks source ('FALLBACK' | 'DERIV_LIVE') and stale
+    const symRes = await reqJson('/api/market/symbols');
+    expect(symRes.status).toBe(200);
+    expect(Array.isArray(symRes.json.symbols)).toBe(true);
+    expect(['FALLBACK', 'DERIV_LIVE']).toContain(symRes.json.source);
+    expect(typeof symRes.json.stale).toBe('boolean');
   });
 
   it('allows public unauthenticated access to intelligence scanner & daily briefing, extracts real Deriv identity without placeholder names, and provides direct Deriv Cashier links', async () => {
@@ -1210,7 +1217,338 @@ describe('QUANTIS OAuth Recovery, Attribution, Smart Scan & Retention', () => {
       prismaSpy.mockRestore();
     }
   });
+
+  it('validates production env fail-fast rules, readiness probe (/api/ready), and health hydration metrics', async () => {
+    const invalidProd = validateProductionEnv({
+      NODE_ENV: 'production',
+      SESSION_SECRET: 'too_short',
+      DATABASE_URL: 'mysql://invalid',
+      DIRECT_URL: '',
+      DERIV_CLIENT_ID: '',
+      DERIV_REDIRECT_URI: 'http://example.com/wrong',
+      APP_URL: 'http://insecure.example.com',
+      TRUST_PROXY_HOPS: '-1',
+      VITEST: 'true',
+      ENABLE_RATE_LIMIT_TEST: 'true',
+    });
+    expect(invalidProd.ok).toBe(false);
+    expect(invalidProd.invalidVars).toEqual(
+      expect.arrayContaining([
+        'SESSION_SECRET',
+        'DATABASE_URL',
+        'DIRECT_URL',
+        'DERIV_CLIENT_ID',
+        'DERIV_REDIRECT_URI',
+        'APP_URL',
+        'TRUST_PROXY_HOPS',
+        'VITEST',
+        'ENABLE_RATE_LIMIT_TEST',
+      ])
+    );
+
+    const validProd = validateProductionEnv({
+      NODE_ENV: 'production',
+      SESSION_SECRET: 'a'.repeat(32),
+      DATABASE_URL: 'postgresql://user:pass@host:6543/postgres',
+      DIRECT_URL: 'postgresql://user:pass@host:5432/postgres',
+      DERIV_CLIENT_ID: '12345',
+      DERIV_REDIRECT_URI: 'https://quantis.example.com/api/auth/deriv/callback',
+      APP_URL: 'https://quantis.example.com',
+      TRUST_PROXY_HOPS: '2',
+    });
+    expect(validProd.ok).toBe(true);
+    expect(validProd.invalidVars).toEqual([]);
+
+    // /api/health reports live counts & hydration status; /api/ready returns 503 when DB is unavailable
+    const healthRes = await reqJson('/api/health');
+    expect(healthRes.status).toBe(200);
+    expect(typeof healthRes.json.hydratedUsers).toBe('number');
+    expect(typeof healthRes.json.openTrades).toBe('number');
+    expect(typeof healthRes.json.runningBots).toBe('number');
+
+    const readyFail = await reqJson('/api/ready');
+    expect(readyFail.status).toBe(503);
+    expect(readyFail.json.ready).toBe(false);
+
+    // Simulate connected DB + hydrated + leader
+    const dbReadySpy = vi.spyOn(persistenceModule, 'checkDatabaseReadiness').mockResolvedValue({
+      mode: 'POSTGRES',
+      connected: true,
+      supabaseConfigured: false,
+      detail: 'Connected to PostgreSQL.',
+    });
+    const leaderSpy = vi.spyOn(leaderLock, 'hasConnectionUrl').mockReturnValue(true);
+    const isLeaderSpy = vi.spyOn(leaderLock, 'isLeader').mockReturnValue(true);
+    const prevHydrated = runtimeReadiness.hydrationComplete;
+    runtimeReadiness.hydrationComplete = true;
+
+    try {
+      const readyOk = await reqJson('/api/ready');
+      expect(readyOk.status).toBe(200);
+      expect(readyOk.json.ready).toBe(true);
+
+      isLeaderSpy.mockReturnValue(false);
+      const readyStandby = await reqJson('/api/ready');
+      expect(readyStandby.status).toBe(503);
+      expect(readyStandby.json.leader).toBe(false);
+    } finally {
+      runtimeReadiness.hydrationComplete = prevHydrated;
+      dbReadySpy.mockRestore();
+      leaderSpy.mockRestore();
+      isLeaderSpy.mockRestore();
+    }
+  });
+
+  it('skips polling trades before expiresAt, marks stuck trades UNCERTAIN (>5m past expiresAt), reconciles via profit_table, and avoids double-counting bot stats', async () => {
+    resetSettlerTrackingForTests();
+    const reg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'settler.cas@quantis.test', password: 'Password123', fullName: 'Settler CAS' },
+    });
+    const token = String(reg.json.accessToken);
+    const userId = String((reg.json.user as { id: string }).id);
+
+    store.setDerivConnection({
+      userId,
+      primaryLoginId: 'CR_CAS_1',
+      activeLoginId: 'CR_CAS_1',
+      accessToken: 'tok_cas_1',
+      scopes: ['trade'],
+      status: 'CONNECTED',
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      lastSyncedAt: new Date().toISOString(),
+      accounts: [
+        {
+          loginId: 'CR_CAS_1',
+          accountType: 'real',
+          currency: 'USD',
+          balance: 1000,
+          landingCompany: 'svg',
+          status: 'ACTIVE',
+          isActive: true,
+          lastSyncedAt: new Date().toISOString(),
+        },
+      ],
+    });
+
+    const bot = store.saveBot({
+      id: generateId('bot'),
+      userId,
+      state: 'RUNNING',
+      config: {
+        name: 'CAS Test Bot',
+        description: 'Test bot stats atomicity',
+        symbol: 'R_100',
+        accountLoginId: 'CR_CAS_1',
+        accountMode: 'real',
+        contractType: 'CALL',
+        templateKey: 'MA_CROSSOVER',
+        dsl: {
+          combinator: 'AND',
+          timeframe: '60',
+          entryConditions: [],
+          exitConditions: [],
+          contractDirection: 'CALL',
+          duration: 5,
+          durationUnit: 't',
+        },
+        stake: 10,
+        maxTradesPerSession: 10,
+        maxDailyLoss: 100,
+        maxDrawdownPct: 10,
+        maxConsecutiveLosses: 3,
+        cooldownSeconds: 10,
+        scheduleStartUtc: 0,
+        scheduleEndUtc: 23,
+        notifyOnTrade: false,
+        paperMode: false,
+      },
+      tradesCount: 2,
+      winsCount: 0,
+      lossesCount: 0,
+      consecutiveLosses: 0,
+      realizedPnl: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    // 1. Pre-expiry trade (expires 30s in future): settler must NOT open OTP WS yet
+    const futureTrade = store.saveTrade({
+      id: generateId('trd'),
+      userId,
+      botId: bot.id,
+      accountLoginId: 'CR_CAS_1',
+      accountMode: 'real',
+      symbol: 'R_100',
+      contractType: 'CALL',
+      contractId: '88001',
+      transactionRef: 'txn_88001',
+      stake: 10,
+      payout: 19.5,
+      profit: 0,
+      status: 'OPEN',
+      executionSource: 'AUTOMATED',
+      openedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 30_000).toISOString(),
+    });
+
+    const mintSpy = vi.spyOn(derivGateway, 'mintAuthenticatedWsUrl');
+    const preExpiryCount = await settleOpenTradesOnce();
+    expect(preExpiryCount).toBe(0);
+    expect(mintSpy).not.toHaveBeenCalled();
+
+    // Remove future trade from OPEN so it doesn't interfere with remaining checks
+    store.transitionTradeStatusAtomic(futureTrade.id, ['OPEN'], (c) => ({ ...c, status: 'SOLD' }));
+
+    // 2. Stuck trade (>5m past expiresAt): marked UNCERTAIN and reconciled via profit_table
+    const stuckTrade = store.saveTrade({
+      id: generateId('trd'),
+      userId,
+      botId: bot.id,
+      accountLoginId: 'CR_CAS_1',
+      accountMode: 'real',
+      symbol: 'R_100',
+      contractType: 'CALL',
+      contractId: '88002',
+      transactionRef: 'txn_88002',
+      stake: 10,
+      payout: 19.5,
+      profit: 0,
+      status: 'OPEN',
+      executionSource: 'AUTOMATED',
+      openedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+      expiresAt: new Date(Date.now() - 6 * 60_000).toISOString(),
+    });
+
+    const uncertainCount = await settleOpenTradesOnce();
+    expect(uncertainCount).toBe(0);
+    expect(mintSpy).not.toHaveBeenCalled();
+    expect(store.listTrades(userId).find((t) => t.id === stuckTrade.id)?.status).toBe('UNCERTAIN');
+
+    const { WebSocketServer } = await import('ws');
+    const mockWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((resolve) => mockWss.once('listening', () => resolve()));
+    mockWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { req_id?: number; profit_table?: number };
+        if (msg.profit_table === 1) {
+          ws.send(
+            JSON.stringify({
+              req_id: msg.req_id,
+              profit_table: {
+                transactions: [{ contract_id: 88002, buy_price: 10, sell_price: 19.5, payout: 19.5 }],
+              },
+            })
+          );
+        }
+      });
+    });
+
+    const addr = mockWss.address() as { port: number };
+    mintSpy.mockResolvedValue(`ws://127.0.0.1:${addr.port}`);
+    try {
+      const reconciled = await reconcileUncertainTradesOnce({ force: true });
+      expect(reconciled).toBe(1);
+      const finalStuck = store.listTrades(userId).find((t) => t.id === stuckTrade.id)!;
+      expect(finalStuck.status).toBe('WON');
+      expect(finalStuck.profit).toBe(9.5);
+
+      const updatedBot = store.getBot(userId, bot.id)!;
+      expect(updatedBot.winsCount).toBe(1);
+      expect(updatedBot.realizedPnl).toBe(9.5);
+
+      // Subsequent /api/trade/sell on already settled trade returns 409 and does NOT double-count bot stats
+      const sellSpy = vi.spyOn(derivGateway, 'sellOpenContract');
+      const dupSellRes = await reqJson('/api/trade/sell', {
+        method: 'POST',
+        token,
+        body: { tradeId: stuckTrade.id },
+      });
+      expect(dupSellRes.status).toBe(409);
+      expect(sellSpy).not.toHaveBeenCalled();
+      expect(store.getBot(userId, bot.id)!.winsCount).toBe(1);
+      expect(store.getBot(userId, bot.id)!.realizedPnl).toBe(9.5);
+      sellSpy.mockRestore();
+    } finally {
+      mintSpy.mockRestore();
+      await new Promise<void>((resolve) => mockWss.close(() => resolve()));
+    }
+  });
+
+  it('deduplicates concurrent syncDerivConnectionAccounts calls and throttles unchanged Prisma syncs', async () => {
+    const reg = await reqJson('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'sync.dedupe@quantis.test', password: 'Password123', fullName: 'Sync Dedupe' },
+    });
+    const userId = String((reg.json.user as { id: string }).id);
+
+    store.setDerivConnection({
+      userId,
+      primaryLoginId: 'CR_DEDUPE_1',
+      activeLoginId: 'CR_DEDUPE_1',
+      accessToken: 'tok_dedupe_1',
+      scopes: ['trade'],
+      status: 'CONNECTED',
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      lastSyncedAt: new Date().toISOString(),
+      accounts: [
+        {
+          loginId: 'CR_DEDUPE_1',
+          accountType: 'real',
+          currency: 'USD',
+          balance: 400,
+          landingCompany: 'svg',
+          status: 'ACTIVE',
+          isActive: true,
+          lastSyncedAt: new Date().toISOString(),
+        },
+      ],
+    });
+
+    let accountsCalls = 0;
+    let txCalls = 0;
+    const fakePrisma = {
+      profile: { upsert: vi.fn(async () => ({})) },
+      derivConnection: { upsert: vi.fn(async () => ({})), deleteMany: vi.fn(async () => ({ count: 0 })) },
+      derivAccount: { upsert: vi.fn(async () => ({})), deleteMany: vi.fn(async () => ({ count: 0 })) },
+      $transaction: vi.fn(async (cb: (trx: unknown) => Promise<unknown>) => {
+        txCalls += 1;
+        return cb(fakePrisma);
+      }),
+    };
+
+    const prismaSpy = vi.spyOn(dbClient, 'getPrismaClient').mockReturnValue(fakePrisma as never);
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/accounts')) {
+        accountsCalls += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return new Response(
+          JSON.stringify({
+            data: [{ account_id: 'CR_DEDUPE_1', account_type: 'real', currency: 'USD', balance: 400, status: 'ACTIVE' }],
+          }),
+          { status: 200 }
+        );
+      }
+      return originalFetch(input);
+    }) as typeof fetch;
+
+    try {
+      // Concurrent calls deduplicate into 1 /accounts HTTP fetch and run initial Prisma sync once
+      await Promise.all([syncDerivConnectionAccounts(userId), syncDerivConnectionAccounts(userId)]);
+      expect(accountsCalls).toBe(1);
+      expect(txCalls).toBe(1);
+
+      // Second sequential call within 60s with identical snapshot skips Prisma write
+      await syncDerivConnectionAccounts(userId);
+      expect(accountsCalls).toBe(2);
+      expect(txCalls).toBe(1);
+    } finally {
+      prismaSpy.mockRestore();
+    }
+  });
 });
+
 
 
 

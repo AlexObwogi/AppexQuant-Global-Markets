@@ -1,4 +1,5 @@
 import type { BotLifecycleState, BotRecord, TradeRecord } from '../../shared/types.ts';
+import { computeTradeExpiresAt } from '../../lib/db/prismaRepo.ts';
 import { derivGateway } from '../deriv/gateway.ts';
 import { getSafeDerivConnection, syncDerivConnectionAccounts } from '../deriv/oauth.ts';
 import { generateId } from '../services/crypto.ts';
@@ -235,6 +236,7 @@ class BotWorkerEngine {
     this.lastBarExecuted.set(bot.id, latestBarTime);
 
     const tradeId = generateId('trd');
+    const openedAt = new Date().toISOString();
     const pendingTrade: TradeRecord = {
       id: tradeId,
       userId: bot.userId,
@@ -248,7 +250,8 @@ class BotWorkerEngine {
       profit: 0,
       status: 'OPEN',
       executionSource: 'AUTOMATED',
-      openedAt: new Date().toISOString(),
+      openedAt,
+      expiresAt: computeTradeExpiresAt(openedAt, bot.config.dsl.duration, bot.config.dsl.durationUnit, bot.config.symbol),
     };
 
     try {
@@ -271,12 +274,7 @@ class BotWorkerEngine {
         entrySpot: exec.entrySpot,
       });
 
-      store.saveBot({
-        ...bot,
-        tradesCount: bot.tradesCount + 1,
-        lastExecutionAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
+      store.incrementBotTradesCount(bot.userId, bot.id);
 
       if (bot.config.notifyOnTrade) {
         store.addNotification(
@@ -294,8 +292,9 @@ class BotWorkerEngine {
         ...pendingTrade,
         status: 'UNCERTAIN',
       });
+      const latestBot = store.getBot(bot.userId, bot.id) || bot;
       store.saveBot({
-        ...bot,
+        ...latestBot,
         state: 'FAILED',
         haltReason: message,
         updatedAt: new Date().toISOString(),

@@ -10,8 +10,8 @@ import { DangerButton, FieldInput, FieldSelect, PrimaryButton, StatusText, Surfa
 
 export function TradeTerminalPage() {
   const [params, setParams] = useSearchParams();
-  const { deriv, syncDeriv } = useAuth();
-  const { symbols, ticks, subscribeSymbol, unsubscribeSymbol } = useMarket();
+  const { deriv, syncDeriv, reauthorizeDeriv } = useAuth();
+  const { symbols, symbolsSource, ticks, subscribeSymbol, unsubscribeSymbol } = useMarket();
 
   const [symbol, setSymbol] = useState(params.get('symbol') || 'R_100');
   const [granularity, setGranularity] = useState('60');
@@ -195,9 +195,35 @@ export function TradeTerminalPage() {
 
   const currentTick = ticks[symbol];
   const openPositions = trades.filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN');
+  const needsReauth =
+    !deriv.connected &&
+    (deriv.status === 'EXPIRED' ||
+      deriv.status === 'REQUIRES_REAUTHORIZATION' ||
+      deriv.status === 'RECONNECT_REQUIRED');
 
   return (
     <div className="space-y-4">
+      {needsReauth && (
+        <div className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444] flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Your Deriv session has expired or requires reauthorization ({deriv.status}). Reconnect to resume real-account execution.
+          </span>
+          <button
+            type="button"
+            onClick={() => reauthorizeDeriv('/app/trade')}
+            className="font-semibold underline cursor-pointer"
+          >
+            Reauthorize Deriv
+          </button>
+        </div>
+      )}
+
+      {symbolsSource === 'FALLBACK' && (
+        <div className="rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 p-3 text-xs text-[#D97706] dark:text-[#F59E0B]">
+          Symbol list unavailable from live Deriv feed — showing fallback directory.
+        </div>
+      )}
+
       {/* Instrument & Quote Header Bar */}
       <Surface className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">

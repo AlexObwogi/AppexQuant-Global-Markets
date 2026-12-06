@@ -22,8 +22,17 @@ import {
 } from './src/server/services/crypto.ts';
 import { getPlanEntitlements, PLAN_ENTITLEMENTS } from './src/server/services/entitlements.ts';
 import { checkDatabaseReadiness, store, type StoredAuthUser } from './src/server/store/persistence.ts';
-import { probePrismaConnectivity } from './src/lib/db/client.ts';
-import { checkDistributedRateLimitInPrisma, listActiveBootUserIdsFromPrisma } from './src/lib/db/prismaRepo.ts';
+import { getPrismaClient } from './src/lib/db/client.ts';
+import {
+  checkDistributedRateLimitInPrisma,
+  cleanupExpiredPersistenceRowsInPrisma,
+  computeTradeExpiresAt,
+  fetchActiveWorkspacesFromPrisma,
+  settleTradeInPrisma,
+  verifyMigrationsAppliedInPrisma,
+} from './src/lib/db/prismaRepo.ts';
+import { leaderLock } from './src/server/services/leaderLock.ts';
+import { assertProductionEnvValidOrExit, validateProductionEnv } from './src/server/services/prodConfig.ts';
 import {
   deleteDerivFromPrisma,
   disconnectDerivConnection,
@@ -90,6 +99,17 @@ const SESSION_COOKIE = 'quantis_session';
 const OAUTH_TX_COOKIE = 'quantis_oauth_tx';
 const RATE_BUCKETS = new Map<string, { count: number; resetAt: number }>();
 
+const runtimeReadiness = {
+  hydrationAttempted: false,
+  hydrationComplete: false,
+  dbConnected: false,
+  hydratedUsers: 0,
+  openTrades: 0,
+  runningBots: 0,
+  migrationsVerified: false,
+  lastError: null as string | null,
+};
+
 function getRateLimitKey(req: AuthedRequest): string {
   const claims = req.auth || extractSession(req);
   if (claims?.userId) {
@@ -98,32 +118,36 @@ function getRateLimitKey(req: AuthedRequest): string {
   return `ip:${req.ip || 'unknown'}:${req.path}`;
 }
 
+async function isWithinRateLimit(key: string, maxHits: number, windowMs: number): Promise<boolean> {
+  const distResult = await checkDistributedRateLimitInPrisma(key, maxHits, windowMs).catch(() => null);
+  if (distResult !== null) {
+    return distResult;
+  }
+
+  const now = Date.now();
+  const bucket = RATE_BUCKETS.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    RATE_BUCKETS.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (bucket.count >= maxHits) {
+    return false;
+  }
+  bucket.count += 1;
+  return true;
+}
+
 function rateLimit(maxHits: number, windowMs: number) {
   return async (req: AuthedRequest, res: Response, next: NextFunction) => {
     if ((process.env.VITEST || process.env.NODE_ENV === 'test') && process.env.ENABLE_RATE_LIMIT_TEST !== 'true') {
       return next();
     }
     const key = getRateLimitKey(req);
-    const distResult = await checkDistributedRateLimitInPrisma(key, maxHits, windowMs).catch(() => null);
-    if (distResult !== null) {
-      if (!distResult) {
-        res.status(429).json({ error: 'Too many requests. Please wait a moment and retry.', code: 'RATE_LIMITED' });
-        return;
-      }
-      return next();
-    }
-
-    const now = Date.now();
-    const bucket = RATE_BUCKETS.get(key);
-    if (!bucket || now > bucket.resetAt) {
-      RATE_BUCKETS.set(key, { count: 1, resetAt: now + windowMs });
-      return next();
-    }
-    if (bucket.count >= maxHits) {
+    const allowed = await isWithinRateLimit(key, maxHits, windowMs);
+    if (!allowed) {
       res.status(429).json({ error: 'Too many requests. Please wait a moment and retry.', code: 'RATE_LIMITED' });
       return;
     }
-    bucket.count += 1;
     next();
   };
 }
@@ -338,7 +362,12 @@ export async function createApp(): Promise<express.Express> {
 
   let firstProxyDebugLogged = false;
   app.use((req, _res, next) => {
-    if (!firstProxyDebugLogged && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
+    if (
+      process.env.DEBUG_PROXY_HEADERS === 'true' &&
+      !firstProxyDebugLogged &&
+      !process.env.VITEST &&
+      process.env.NODE_ENV !== 'test'
+    ) {
       firstProxyDebugLogged = true;
       const xffRaw =
         typeof req.headers['x-forwarded-for'] === 'string'
@@ -492,11 +521,19 @@ export async function createApp(): Promise<express.Express> {
     const db = await checkDatabaseReadiness();
     const feedStatus = derivGateway.getStatus();
     const notifStatus = getNotificationDeliveryStatus();
+    const openTrades = store.listTrades().filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN').length;
+    const runningBots = store.listBots().filter((b) => b.state === 'RUNNING').length;
     res.json({
       status: 'ok',
       platform: 'QUANTIS',
       timestamp: new Date().toISOString(),
       database: db,
+      leader: leaderLock.hasConnectionUrl() ? leaderLock.isLeader() : true,
+      hydrated: runtimeReadiness.hydrationComplete,
+      hydratedUsers: runtimeReadiness.hydratedUsers,
+      openTrades,
+      runningBots,
+      migrationsVerified: runtimeReadiness.migrationsVerified,
       integrations: {
         derivOAuthConfigured: isDerivOAuthConfigured(),
         derivMarketFeed: feedStatus,
@@ -505,6 +542,22 @@ export async function createApp(): Promise<express.Express> {
         emailDeliveryConfigured: notifStatus.emailConfigured,
         telegramConfigured: notifStatus.telegramConfigured,
       },
+    });
+  });
+
+  app.get('/api/ready', async (_req, res) => {
+    const db = await checkDatabaseReadiness();
+    const leader = leaderLock.hasConnectionUrl() ? leaderLock.isLeader() : true;
+    const ready = Boolean(db.connected && runtimeReadiness.hydrationComplete && leader);
+    res.status(ready ? 200 : 503).json({
+      ready,
+      status: ready ? 'ready' : 'not_ready',
+      databaseConnected: db.connected,
+      hydrated: runtimeReadiness.hydrationComplete,
+      migrationsVerified: runtimeReadiness.migrationsVerified,
+      leader,
+      hydratedUsers: runtimeReadiness.hydratedUsers,
+      detail: db.detail,
     });
   });
 
@@ -611,6 +664,17 @@ export async function createApp(): Promise<express.Express> {
     if (!parsed.success) {
       res.status(400).json({ error: 'Valid email and password are required.' });
       return;
+    }
+
+    const rateLimitEnabled =
+      (!process.env.VITEST && process.env.NODE_ENV !== 'test') || process.env.ENABLE_RATE_LIMIT_TEST === 'true';
+    if (rateLimitEnabled) {
+      const normalizedEmail = parsed.data.email.trim().toLowerCase();
+      const emailAllowed = await isWithinRateLimit(`login_email:${normalizedEmail}`, 25, 5 * 60_000);
+      if (!emailAllowed) {
+        res.status(429).json({ error: 'Too many login attempts for this account. Please wait and retry.', code: 'RATE_LIMITED' });
+        return;
+      }
     }
 
     const user = await store.findUserByEmailAsync(parsed.data.email);
@@ -1260,14 +1324,21 @@ export async function createApp(): Promise<express.Express> {
   app.get('/api/market/symbols', async (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const market = String(req.query.market || '').trim().toLowerCase();
-    let list = await derivGateway.ensureFreshSymbols();
+    await derivGateway.ensureFreshSymbols();
+    const meta = derivGateway.getActiveSymbolsMeta();
+    let list = meta.symbols;
     if (market && market !== 'all') {
       list = list.filter((s) => s.market.toLowerCase() === market || s.marketDisplayName.toLowerCase() === market);
     }
     if (q) {
       list = list.filter((s) => s.symbol.toLowerCase().includes(q) || s.displayName.toLowerCase().includes(q));
     }
-    res.json({ symbols: list, gateway: derivGateway.getStatus() });
+    res.json({
+      symbols: list,
+      source: meta.source,
+      stale: meta.stale,
+      gateway: derivGateway.getStatus(),
+    });
   });
 
   app.get('/api/market/ticks', (req, res) => {
@@ -1538,6 +1609,13 @@ export async function createApp(): Promise<express.Express> {
         currency: account.currency,
       });
 
+      const openedAt = new Date().toISOString();
+      const expiresAt = computeTradeExpiresAt(
+        openedAt,
+        parsed.data.duration,
+        parsed.data.durationUnit,
+        parsed.data.symbol
+      );
       const trade = store.saveTrade({
         id: generateId('trd'),
         userId,
@@ -1553,7 +1631,8 @@ export async function createApp(): Promise<express.Express> {
         entrySpot: exec.entrySpot,
         status: 'OPEN',
         executionSource: 'MANUAL',
-        openedAt: new Date().toISOString(),
+        openedAt,
+        expiresAt,
       });
 
       store.addNotification(
@@ -1587,6 +1666,10 @@ export async function createApp(): Promise<express.Express> {
       res.status(404).json({ error: 'Open contract not found.' });
       return;
     }
+    if (trade.status !== 'OPEN' && trade.status !== 'UNCERTAIN') {
+      res.status(409).json({ error: 'Contract is already settled.', trade });
+      return;
+    }
     try {
       const sold = await derivGateway.sellOpenContract({
         userId: req.auth!.userId,
@@ -1594,13 +1677,34 @@ export async function createApp(): Promise<express.Express> {
         contractId: trade.contractId,
       });
       const profit = Number((sold.soldFor - trade.stake).toFixed(2));
-      const updated = store.saveTrade({
-        ...trade,
+      const settledAt = new Date().toISOString();
+
+      const updated = store.transitionTradeStatusAtomic(trade.id, ['OPEN', 'UNCERTAIN'], (current) => ({
+        ...current,
         payout: sold.soldFor,
         profit,
         status: 'SOLD',
-        settledAt: new Date().toISOString(),
-      });
+        settledAt,
+      }));
+
+      if (!updated) {
+        const latest = store.listTrades(req.auth!.userId).find((t) => t.id === trade.id);
+        res.status(409).json({ error: 'Contract was already settled by the background worker.', trade: latest || trade });
+        return;
+      }
+
+      const dbUpdated = await settleTradeInPrisma(updated, ['OPEN', 'UNCERTAIN']);
+      if (!dbUpdated && getPrismaClient() !== null) {
+        await hydrateUserFromPrisma(req.auth!.userId).catch(() => {});
+        const latest = store.listTrades(req.auth!.userId).find((t) => t.id === trade.id);
+        res.status(409).json({ error: 'Contract settlement already finalized.', trade: latest || updated });
+        return;
+      }
+
+      if (updated.botId) {
+        store.updateBotFromSettlement(req.auth!.userId, updated.botId, 'SOLD', profit);
+      }
+
       invalidateDerivBalanceCache(req.auth!.userId);
       syncDerivConnectionAccounts(req.auth!.userId).catch(() => {});
       res.json({ trade: updated });
@@ -2448,96 +2552,6 @@ export async function createApp(): Promise<express.Express> {
     });
   });
 
-  // SSE fallback on /api/deriv/stream (WS upgrades handled at HTTP server layer)
-  app.get('/api/deriv/stream', (req, res) => {
-    const publicWsUrl = derivGateway.getPublicWsUrl();
-    const accept = String(req.headers.accept || '');
-    const isSse = accept.includes('text/event-stream') || req.query.format === 'sse';
-    if (!isSse) {
-      res.json({
-        endpoint: '/api/deriv/stream',
-        gateway: 'QUANTIS-Deriv-Gateway',
-        publicWsUrl,
-        status: derivGateway.getStatus(),
-      });
-      return;
-    }
-
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.write(`data: ${JSON.stringify({ type: 'status', data: { ...derivGateway.getStatus(), publicWsUrl } })}\n\n`);
-
-    const symbol = String(req.query.symbol || 'R_100');
-    const initialTick = derivGateway.getTick(symbol);
-    if (initialTick) {
-      res.write(`data: ${JSON.stringify({ type: 'tick', data: initialTick })}\n\n`);
-    }
-
-    let closed = false;
-    let boundedTimer: ReturnType<typeof setTimeout> | null = null;
-    let ping: ReturnType<typeof setInterval> | null = null;
-
-    const unsubTick = derivGateway.subscribeTick(symbol, (tick) => {
-      if (closed) return;
-      try {
-        res.write(`data: ${JSON.stringify({ type: 'tick', data: tick })}\n\n`);
-      } catch {
-        cleanup();
-      }
-    });
-    const unsubStatus = derivGateway.onStatusChange((status) => {
-      if (closed) return;
-      try {
-        res.write(`data: ${JSON.stringify({ type: 'status', data: status })}\n\n`);
-      } catch {
-        cleanup();
-      }
-    });
-
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      if (ping) clearInterval(ping);
-      if (boundedTimer) clearTimeout(boundedTimer);
-      unsubTick();
-      unsubStatus();
-      try {
-        res.end();
-      } catch {
-        // ignore
-      }
-    };
-
-    ping = setInterval(() => {
-      if (closed) return;
-      try {
-        res.write(`: ping ${Date.now()}\n\n`);
-        if (typeof (res as unknown as { flushHeaders?: () => void }).flushHeaders === 'function') {
-          (res as unknown as { flushHeaders: () => void }).flushHeaders();
-        }
-      } catch {
-        cleanup();
-      }
-    }, 8_000);
-
-    if (process.env.VERCEL === '1' || req.query.bounded === '1') {
-      const windowMs = Math.min(18_000, Math.max(500, Number(req.query.windowMs || 18_000)));
-      boundedTimer = setTimeout(() => {
-        if (!closed) {
-          try {
-            res.write(`retry: 1000\nevent: reconnect\ndata: ${JSON.stringify({ reason: 'bounded_serverless_window', publicWsUrl })}\n\n`);
-          } catch {
-            // ignore
-          }
-          cleanup();
-        }
-      }, windowMs);
-    }
-
-    req.on('close', cleanup);
-  });
-
   // API JSON 404
   app.use('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -2565,49 +2579,74 @@ export async function createApp(): Promise<express.Express> {
 }
 
 async function hydratePersistentRuntimeState() {
-  try {
-    const dbReachable = await probePrismaConnectivity();
-    if (!dbReachable) return;
+  const isStrictProd = process.env.NODE_ENV === 'production' && !process.env.VITEST;
+  runtimeReadiness.hydrationAttempted = true;
 
-    await store.hydrateSignalsFromPrisma();
-    const activeUserIds = await listActiveBootUserIdsFromPrisma();
-    for (const userId of activeUserIds) {
-      await hydrateUserFromPrisma(userId);
+  const db = await checkDatabaseReadiness();
+  runtimeReadiness.dbConnected = db.connected;
+  if (!db.connected) {
+    runtimeReadiness.hydrationComplete = false;
+    runtimeReadiness.lastError = db.detail || 'PostgreSQL unavailable.';
+    if (isStrictProd) {
+      logger.error('Startup hydration aborted: PostgreSQL unavailable', { detail: db.detail });
+      throw new Error(`Startup hydration failed: ${db.detail || 'PostgreSQL unavailable.'}`);
     }
-    if (activeUserIds.length > 0) {
-      logger.info('Hydrated active worker workspaces from PostgreSQL', { count: activeUserIds.length });
-    }
-  } catch (err: unknown) {
-    logger.error('Failed to hydrate runtime state on boot', {
-      error: err instanceof Error ? err.message : 'Unknown hydration error',
+    logger.info('PostgreSQL unavailable in non-production mode; continuing with local transactional persistence', {
+      detail: db.detail,
     });
+    return;
   }
+
+  const mig = await verifyMigrationsAppliedInPrisma();
+  runtimeReadiness.migrationsVerified = mig.applied;
+  if (!mig.applied) {
+    runtimeReadiness.hydrationComplete = false;
+    runtimeReadiness.lastError = mig.reason || 'Prisma migrations not applied.';
+    if (isStrictProd) {
+      logger.error('Startup migration check failed', { reason: mig.reason });
+      throw new Error(`Startup migration check failed: ${mig.reason}`);
+    }
+    logger.info('Startup migration check skipped in non-production mode', { reason: mig.reason });
+  }
+
+  const hydrated = await fetchActiveWorkspacesFromPrisma();
+  store.hydrateActiveWorkspacesFromPersistence(hydrated.workspaces, hydrated.derivConnections);
+  await store.hydrateSignalsFromPrisma();
+
+  runtimeReadiness.hydrationComplete = true;
+  runtimeReadiness.hydratedUsers = hydrated.counts.hydratedUsers;
+  runtimeReadiness.openTrades = hydrated.counts.openTrades;
+  runtimeReadiness.runningBots = hydrated.counts.runningBots;
+  runtimeReadiness.lastError = null;
+
+  logger.info('Hydrated active worker workspaces from PostgreSQL', hydrated.counts);
 }
 
 async function startServer() {
+  assertProductionEnvValidOrExit();
+
   const port = Number(process.env.PORT || 3000);
   await hydratePersistentRuntimeState();
+
   const app = await createApp();
   const server = http.createServer(app);
 
-  server.on('upgrade', (req, socket, head) => {
-    if (req.url && req.url.startsWith('/api/deriv/stream')) {
-      derivGateway.handleUpgrade(req, socket, head);
-    } else {
-      socket.destroy();
-    }
-  });
-
   let signalEvalRunning = false;
   let alertEvalRunning = false;
+  let cleanupRunning = false;
   let signalTimer: ReturnType<typeof setInterval> | null = null;
   let alertTimer: ReturnType<typeof setInterval> | null = null;
+  let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+  let loopsActive = false;
 
-  server.listen(port, '0.0.0.0', () => {
-    console.log(`[QUANTIS] Server listening on http://0.0.0.0:${port}`);
+  const startLeaderLoops = () => {
+    if (loopsActive) return;
+    loopsActive = true;
+    logger.info('Starting active QUANTIS worker loops and Deriv gateway');
+
     derivGateway.connect().catch(() => {});
     botEngine.startLoop(8000);
-    tradeSettler.startLoop(8000);
+    tradeSettler.startLoop(2500);
 
     signalTimer = setInterval(async () => {
       if (signalEvalRunning) return;
@@ -2635,15 +2674,63 @@ async function startServer() {
         alertEvalRunning = false;
       }
     }, 30_000);
-  });
 
-  const shutdown = () => {
-    if (signalTimer) clearInterval(signalTimer);
-    if (alertTimer) clearInterval(alertTimer);
+    cleanupTimer = setInterval(async () => {
+      if (cleanupRunning) return;
+      cleanupRunning = true;
+      try {
+        await cleanupExpiredPersistenceRowsInPrisma();
+      } catch {
+        // non-blocking cleanup tick
+      } finally {
+        cleanupRunning = false;
+      }
+    }, 10 * 60_000);
+    cleanupTimer.unref?.();
+  };
+
+  const stopLeaderLoops = () => {
+    if (!loopsActive) return;
+    loopsActive = false;
+    if (signalTimer) {
+      clearInterval(signalTimer);
+      signalTimer = null;
+    }
+    if (alertTimer) {
+      clearInterval(alertTimer);
+      alertTimer = null;
+    }
+    if (cleanupTimer) {
+      clearInterval(cleanupTimer);
+      cleanupTimer = null;
+    }
     botEngine.stopLoop();
     tradeSettler.stopLoop();
     derivGateway.disconnect();
-    server.close(() => process.exit(0));
+  };
+
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`[QUANTIS] Server listening on http://0.0.0.0:${port}`);
+    const useLeaderLock =
+      leaderLock.hasConnectionUrl() && (process.env.NODE_ENV === 'production' || runtimeReadiness.dbConnected);
+    if (useLeaderLock) {
+      void leaderLock.start({
+        onAcquire: () => startLeaderLoops(),
+        onLose: () => stopLeaderLoops(),
+      });
+    } else {
+      startLeaderLoops();
+    }
+  });
+
+  const shutdown = () => {
+    stopLeaderLoops();
+    void leaderLock
+      .stop()
+      .catch(() => {})
+      .finally(() => {
+        server.close(() => process.exit(0));
+      });
   };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
@@ -2654,7 +2741,7 @@ const isDirectRun =
   Array.isArray(process.argv) &&
   (process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.cjs'));
 
-export { derivGateway };
+export { derivGateway, hydratePersistentRuntimeState, runtimeReadiness, validateProductionEnv };
 
 if (isDirectRun && !process.env.VERCEL && !process.env.VITEST) {
   startServer().catch((err) => {

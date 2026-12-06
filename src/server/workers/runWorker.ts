@@ -1,31 +1,75 @@
 import 'dotenv/config';
+import { fetchActiveWorkspacesFromPrisma, verifyMigrationsAppliedInPrisma } from '../../lib/db/prismaRepo.ts';
 import { derivGateway } from '../deriv/gateway.ts';
+import { leaderLock } from '../services/leaderLock.ts';
+import { logger } from '../services/logger.ts';
+import { assertProductionEnvValidOrExit } from '../services/prodConfig.ts';
+import { checkDatabaseReadiness, store } from '../store/persistence.ts';
 import { botEngine } from './botEngine.ts';
-import { store, checkDatabaseReadiness } from '../store/persistence.ts';
+import { tradeSettler } from './tradeSettler.ts';
 
 async function main() {
+  assertProductionEnvValidOrExit();
+
   const dbStatus = await checkDatabaseReadiness();
-  console.log(`[QUANTIS Worker] Starting background worker (${dbStatus.mode})...`);
+  if (!dbStatus.connected) {
+    if (process.env.NODE_ENV === 'production') {
+      logger.error('Worker failed database readiness check', { detail: dbStatus.detail });
+      process.exit(1);
+    }
+    logger.info('Worker PostgreSQL unavailable in non-production mode; starting local loops', { detail: dbStatus.detail });
+  } else {
+    const mig = await verifyMigrationsAppliedInPrisma();
+    if (!mig.applied) {
+      if (process.env.NODE_ENV === 'production') {
+        logger.error('Worker failed Prisma migration verification', { reason: mig.reason });
+        process.exit(1);
+      }
+      logger.info('Worker Prisma migration check skipped in non-production mode', { reason: mig.reason });
+    }
+    const hydrated = await fetchActiveWorkspacesFromPrisma();
+    store.hydrateActiveWorkspacesFromPersistence(hydrated.workspaces, hydrated.derivConnections);
+    await store.hydrateSignalsFromPrisma();
+    logger.info('Worker hydrated active workspaces from PostgreSQL', hydrated.counts);
+  }
 
-  await derivGateway.connect().catch((err) => {
-    console.warn('[QUANTIS Worker] Initial Deriv feed connection pending:', err?.message || err);
-  });
+  const startActiveLoops = () => {
+    derivGateway.connect().catch(() => {});
+    botEngine.startLoop(8000);
+    tradeSettler.startLoop(2500);
+  };
 
-  botEngine.startLoop(5000);
-
-  const shutdown = () => {
-    console.log('[QUANTIS Worker] Graceful shutdown initiated...');
+  const stopActiveLoops = () => {
     botEngine.stopLoop();
+    tradeSettler.stopLoop();
     derivGateway.disconnect();
+  };
+
+  const useLeaderLock =
+    leaderLock.hasConnectionUrl() && (process.env.NODE_ENV === 'production' || dbStatus.connected);
+  if (useLeaderLock) {
+    await leaderLock.start({
+      onAcquire: () => startActiveLoops(),
+      onLose: () => stopActiveLoops(),
+    });
+  } else {
+    startActiveLoops();
+  }
+
+  const shutdown = async () => {
+    stopActiveLoops();
+    await leaderLock.stop();
     store.flushSync();
     process.exit(0);
   };
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
 }
 
 main().catch((err) => {
-  console.error('[QUANTIS Worker] Fatal startup error:', err);
+  logger.error('Worker fatal startup error', {
+    error: err instanceof Error ? err.message : 'Unknown worker startup error',
+  });
   process.exit(1);
 });

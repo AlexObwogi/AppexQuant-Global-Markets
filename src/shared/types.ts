@@ -381,6 +381,7 @@ export interface TradeRecord {
   status: 'OPEN' | 'WON' | 'LOST' | 'SOLD' | 'UNCERTAIN' | 'FAILED';
   executionSource: 'MANUAL' | 'AUTOMATED';
   openedAt: string;
+  expiresAt?: string;
   settledAt?: string;
 }
 

@@ -36,6 +36,7 @@ import {
   fetchFullWorkspaceFromPrisma,
   fetchSignalsFromPrisma,
   findUserIdByEmailInPrisma,
+  type HydratedWorkspacePayload,
   incrementAiUsageInPrisma,
   isOAuthNonceConsumedInPrisma,
   isSessionRevokedInPrisma,
@@ -168,19 +169,22 @@ export function getPostgresPool(): pkg.Pool | null {
 }
 
 export async function checkDatabaseReadiness(): Promise<{
-  mode: 'POSTGRES' | 'LOCAL_PERSISTENCE';
+  mode: 'POSTGRES' | 'POSTGRES_UNAVAILABLE' | 'LOCAL_PERSISTENCE';
   connected: boolean;
   supabaseConfigured: boolean;
   detail: string;
 }> {
   const pool = getPostgresPool();
+  const isStrictProd = process.env.NODE_ENV === 'production' && !process.env.VITEST;
   const supabaseConfigured = Boolean(process.env.SUPABASE_URL && (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY));
   if (!pool) {
     return {
-      mode: 'LOCAL_PERSISTENCE',
+      mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',
       connected: false,
       supabaseConfigured,
-      detail: 'DATABASE_URL is not configured; using local transactional persistence store.',
+      detail: isStrictProd
+        ? 'DATABASE_URL is not configured; PostgreSQL is required in production.'
+        : 'DATABASE_URL is not configured; using local transactional persistence store.',
     };
   }
   try {
@@ -200,7 +204,7 @@ export async function checkDatabaseReadiness(): Promise<{
   } catch (err: unknown) {
     pgAvailable = false;
     return {
-      mode: 'LOCAL_PERSISTENCE',
+      mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',
       connected: false,
       supabaseConfigured,
       detail: `PostgreSQL unreachable: ${err instanceof Error ? err.message : 'Unknown error'}`,
@@ -246,6 +250,9 @@ class PersistenceStore {
   }
 
   private loadFromDisk(): QuantisStoreData {
+    if (process.env.NODE_ENV === 'production' || process.env.VERCEL || process.env.VITEST) {
+      return emptyStore();
+    }
     try {
       if (fs.existsSync(DATA_FILE)) {
         const raw = fs.readFileSync(DATA_FILE, 'utf8');
@@ -260,7 +267,7 @@ class PersistenceStore {
 
   public flushSync(): void {
     try {
-      if (process.env.VERCEL) return;
+      if (process.env.NODE_ENV === 'production' || process.env.VERCEL || process.env.VITEST) return;
       if (!fs.existsSync(DEFAULT_DATA_DIR)) {
         fs.mkdirSync(DEFAULT_DATA_DIR, { recursive: true });
       }
@@ -273,7 +280,7 @@ class PersistenceStore {
   }
 
   private scheduleSave(): void {
-    if (process.env.NODE_ENV === 'test' || process.env.VITEST) {
+    if (process.env.NODE_ENV === 'production' || process.env.NODE_ENV === 'test' || process.env.VITEST) {
       return;
     }
     if (this.saveTimer) return;
@@ -353,6 +360,51 @@ class PersistenceStore {
     this.data.riskEvents = mergeById(this.data.riskEvents, payload.riskEvents, 'userId');
     this.data.marketAlerts = mergeById(this.data.marketAlerts, payload.marketAlerts, 'userId');
     return true;
+  }
+
+  public hydrateActiveWorkspacesFromPersistence(
+    workspaces: HydratedWorkspacePayload[],
+    derivConnections: StoredDerivConnection[]
+  ): void {
+    const mergeById = <T extends { id: string }>(target: T[], incoming: T[], userId: string, userIdField: keyof T) => {
+      const filtered = target.filter((item) => String(item[userIdField]) !== userId);
+      return [...incoming, ...filtered];
+    };
+
+    for (const payload of workspaces) {
+      const userId = payload.user.id;
+      const uIdx = this.data.users.findIndex((u) => u.id === userId);
+      if (uIdx >= 0) this.data.users[uIdx] = payload.user;
+      else this.data.users.push(payload.user);
+
+      if (payload.preferences) this.data.preferences[userId] = payload.preferences;
+      if (payload.subscription) this.data.subscriptions[userId] = payload.subscription;
+      if (payload.riskLimit) this.data.riskLimits[userId] = payload.riskLimit;
+      if (payload.attribution) this.data.userAttributions[userId] = payload.attribution;
+      if (payload.watchlistSymbols) this.data.watchlists[userId] = payload.watchlistSymbols;
+      if (payload.watchlistGroups && payload.watchlistGroups.length > 0) {
+        this.data.watchlistGroups[userId] = payload.watchlistGroups;
+      }
+
+      this.data.strategies = mergeById(this.data.strategies, payload.strategies, userId, 'userId');
+      this.data.bots = mergeById(this.data.bots, payload.bots, userId, 'userId');
+      this.data.trades = mergeById(this.data.trades, payload.trades, userId, 'userId');
+      this.data.financialTransactions = mergeById(
+        this.data.financialTransactions,
+        payload.financialTransactions,
+        userId,
+        'userId'
+      );
+      this.data.notifications = mergeById(this.data.notifications, payload.notifications, userId, 'userId');
+      this.data.journalEntries = mergeById(this.data.journalEntries, payload.journalEntries, userId, 'userId');
+      this.data.supportTickets = mergeById(this.data.supportTickets, payload.supportTickets, userId, 'userId');
+      this.data.riskEvents = mergeById(this.data.riskEvents, payload.riskEvents, userId, 'userId');
+      this.data.marketAlerts = mergeById(this.data.marketAlerts, payload.marketAlerts, userId, 'userId');
+    }
+
+    for (const conn of derivConnections) {
+      this.data.derivConnections[conn.userId] = conn;
+    }
   }
 
   public async hydrateSignalsFromPrisma(): Promise<void> {
@@ -888,6 +940,36 @@ class PersistenceStore {
     return changed;
   }
 
+  public incrementBotTradesCount(userId: string, botId: string, executedAt = new Date().toISOString()): BotRecord | null {
+    const latest = this.getBot(userId, botId);
+    if (!latest) return null;
+    return this.saveBot({
+      ...latest,
+      tradesCount: latest.tradesCount + 1,
+      lastExecutionAt: executedAt,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  public updateBotFromSettlement(
+    userId: string,
+    botId: string,
+    finalStatus: 'WON' | 'LOST' | 'SOLD',
+    finalProfit: number
+  ): BotRecord | null {
+    const latest = this.getBot(userId, botId);
+    if (!latest) return null;
+    const isWin = finalStatus === 'WON' || finalProfit > 0;
+    return this.saveBot({
+      ...latest,
+      winsCount: latest.winsCount + (isWin ? 1 : 0),
+      lossesCount: latest.lossesCount + (isWin ? 0 : 1),
+      consecutiveLosses: isWin ? 0 : latest.consecutiveLosses + 1,
+      realizedPnl: Number((latest.realizedPnl + finalProfit).toFixed(2)),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
   // --- Risk ---
   public getRiskLimit(userId: string): RiskLimitConfig {
     return (
@@ -945,6 +1027,23 @@ class PersistenceStore {
     this.scheduleSave();
     void saveTradeToPrisma(trade);
     return trade;
+  }
+
+  public transitionTradeStatusAtomic(
+    tradeId: string,
+    expectedStatuses: TradeRecord['status'][],
+    updater: (current: TradeRecord) => TradeRecord
+  ): TradeRecord | null {
+    const idx = this.data.trades.findIndex((t) => t.id === tradeId);
+    if (idx < 0) return null;
+    const current = this.data.trades[idx];
+    if (!expectedStatuses.includes(current.status)) {
+      return null;
+    }
+    const next = updater(current);
+    this.data.trades[idx] = next;
+    this.scheduleSave();
+    return next;
   }
 
   // --- Financial Transactions ---

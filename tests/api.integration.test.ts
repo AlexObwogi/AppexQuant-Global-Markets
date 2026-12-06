@@ -426,6 +426,30 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
         body: JSON.stringify({ email: 'nobody@quantis.test', password: 'wrong' }),
       });
       expect(otherClientAllowed.status).toBe(401);
+
+      // Secondary email-keyed limiter (25 attempts per 5m) blocks distributed brute-force even across fresh IPs
+      const bruteEmail = 'distributed.target@quantis.test';
+      for (let i = 0; i < 25; i++) {
+        const res = await fetch(`${proxyBase}/api/auth/login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': `203.0.114.${i + 10}, 10.9.9.1`,
+          },
+          body: JSON.stringify({ email: bruteEmail, password: 'wrong' }),
+        });
+        expect(res.status).toBe(401);
+      }
+
+      const emailBlocked = await fetch(`${proxyBase}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.114.200, 10.9.9.1',
+        },
+        body: JSON.stringify({ email: bruteEmail, password: 'wrong' }),
+      });
+      expect(emailBlocked.status).toBe(429);
     } finally {
       if (prevRateTest === undefined) delete process.env.ENABLE_RATE_LIMIT_TEST;
       else process.env.ENABLE_RATE_LIMIT_TEST = prevRateTest;
@@ -435,5 +459,6 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
     }
   });
 });
+
 
 

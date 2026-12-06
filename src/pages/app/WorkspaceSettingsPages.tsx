@@ -118,6 +118,20 @@ export function ConnectionsPage() {
         </div>
       )}
 
+      {!deriv.connected &&
+        (deriv.status === 'EXPIRED' ||
+          deriv.status === 'REQUIRES_REAUTHORIZATION' ||
+          deriv.status === 'RECONNECT_REQUIRED') && (
+          <div className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-4 text-xs text-[#EF4444] flex flex-wrap items-center justify-between gap-3">
+            <span>
+              Your Deriv authorization requires renewal ({deriv.status}). Automated bots and live order execution are paused until you reauthorize.
+            </span>
+            <SecondaryButton type="button" onClick={handleReauthorize} disabled={busy} className="text-xs px-3 py-1.5">
+              Reauthorize Deriv
+            </SecondaryButton>
+          </div>
+        )}
+
       {error && (
         <div className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
           {error}

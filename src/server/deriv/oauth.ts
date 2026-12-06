@@ -444,31 +444,63 @@ function extractIdentityFromRecord(record: Record<string, unknown> | null | unde
   };
 }
 
+const MAX_CONCURRENT_DERIV_ACCOUNT_FETCHES = 5;
+let activeDerivAccountFetches = 0;
+const derivAccountFetchWaiters: Array<() => void> = [];
+
+async function runWithDerivAccountConcurrencyCap<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeDerivAccountFetches >= MAX_CONCURRENT_DERIV_ACCOUNT_FETCHES) {
+    await new Promise<void>((resolve) => derivAccountFetchWaiters.push(resolve));
+  }
+  activeDerivAccountFetches += 1;
+  try {
+    return await fn();
+  } finally {
+    activeDerivAccountFetches -= 1;
+    const next = derivAccountFetchWaiters.shift();
+    if (next) next();
+  }
+}
+
 export async function fetchDerivAccountsWithIdentityFromApi(
   accessToken: string,
   apiBaseUrl: string
 ): Promise<DerivAccountDiscoveryResult> {
-  let lastError: Error | null = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const resp = await fetch(`${apiBaseUrl}/accounts`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: 'application/json',
-        },
-      });
+  return runWithDerivAccountConcurrencyCap(async () => {
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const resp = await fetch(`${apiBaseUrl}/accounts`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: 'application/json',
+          },
+        });
 
-      if (!resp.ok) {
-        const bodyText = await resp.text().catch(() => '');
-        const err = new Error(`Deriv account discovery failed (${resp.status}): ${bodyText || resp.statusText}`);
-        if (resp.status >= 500 && attempt === 0) {
-          lastError = err;
-          await new Promise((r) => setTimeout(r, 400));
-          continue;
+        if (resp.status === 429) {
+          const retryAfterSec = Number(resp.headers.get('retry-after') || '0');
+          const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(5000, retryAfterSec * 1000)
+            : 1500 * (attempt + 1);
+          lastError = new Error('Deriv API rate limit (429) temporarily reached while syncing accounts.');
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+          throw lastError;
         }
-        throw err;
-      }
+
+        if (!resp.ok) {
+          const bodyText = await resp.text().catch(() => '');
+          const err = new Error(`Deriv account discovery failed (${resp.status}): ${bodyText || resp.statusText}`);
+          if (resp.status >= 500 && attempt === 0) {
+            lastError = err;
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          throw err;
+        }
 
       const json = (await resp.json()) as Record<string, unknown> & {
         data?: Array<
@@ -524,23 +556,24 @@ export async function fetchDerivAccountsWithIdentityFromApi(
         if (!rowId.country && candidate.country) rowId.country = candidate.country;
       }
 
-      return {
-        accounts,
-        identity: {
-          fullName: rootId.fullName || rowId.fullName,
-          email: rootId.email || rowId.email,
-          country: rootId.country || rowId.country,
-        },
-      };
-    } catch (err: unknown) {
-      lastError = err instanceof Error ? err : new Error('Deriv account discovery network error.');
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 400));
-        continue;
+        return {
+          accounts,
+          identity: {
+            fullName: rootId.fullName || rowId.fullName,
+            email: rootId.email || rowId.email,
+            country: rootId.country || rowId.country,
+          },
+        };
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err : new Error('Deriv account discovery network error.');
+        if (attempt === 0 && !lastError.message.includes('(429)')) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
       }
     }
-  }
-  throw lastError || new Error('Deriv account discovery failed.');
+    throw lastError || new Error('Deriv account discovery failed.');
+  });
 }
 
 export async function fetchDerivAccountsFromApi(
@@ -932,6 +965,12 @@ export async function exchangeDerivAuthorizationCode(params: {
   });
 
   await syncDerivToPrisma(targetUserId);
+  logger.info('Deriv OAuth token exchange completed', {
+    userId: targetUserId,
+    hasRefreshToken: Boolean(tokenJson.refresh_token),
+    expiresIn: expiresInSeconds,
+    correlationId: tx.correlationId,
+  });
 
   if (tx.action === 'signup') {
     store.updateDerivPartnerReferral(targetUserId, {
@@ -980,6 +1019,8 @@ export async function exchangeDerivAuthorizationCode(params: {
     connection: getSafeDerivConnection(targetUserId, params.origin),
   };
 }
+
+const lastDerivPrismaSyncAt = new Map<string, number>();
 
 export async function syncDerivToPrisma(userId: string): Promise<void> {
   const prisma = getPrismaClient();
@@ -1079,6 +1120,8 @@ export async function syncDerivToPrisma(userId: string): Promise<void> {
         });
       }
     });
+
+    lastDerivPrismaSyncAt.set(userId, Date.now());
 
     const attr = store.getUserAttribution(userId);
     if (attr) {
@@ -1249,7 +1292,11 @@ export async function refreshDerivAccessToken(userId: string): Promise<string> {
     });
 
     await syncDerivToPrisma(userId);
-    logger.info('Deriv OAuth access token refreshed proactively', { userId });
+    logger.info('Deriv OAuth access token refreshed proactively', {
+      userId,
+      hasRefreshToken: Boolean(tokenJson.refresh_token),
+      expiresIn: expiresInSeconds,
+    });
     return tokenJson.access_token;
   })().finally(() => {
     inFlightTokenRefreshes.delete(userId);
@@ -1380,50 +1427,101 @@ export function getSafeDerivConnection(userId: string, requestOrigin?: string): 
   };
 }
 
+const inFlightAccountSyncs = new Map<string, Promise<SafeDerivConnection>>();
+
+function didDerivAccountsOrStatusChange(
+  prevAccounts: DerivAccountInfo[],
+  nextAccounts: DerivAccountInfo[],
+  prevActive: string,
+  nextActive: string,
+  prevStatus: DerivConnectionStatus
+): boolean {
+  if (prevStatus !== 'CONNECTED') return true;
+  if (prevActive !== nextActive) return true;
+  if (prevAccounts.length !== nextAccounts.length) return true;
+  const prevById = new Map(prevAccounts.map((a) => [a.loginId, a]));
+  for (const nextAcc of nextAccounts) {
+    const prevAcc = prevById.get(nextAcc.loginId);
+    if (!prevAcc) return true;
+    if (
+      prevAcc.accountType !== nextAcc.accountType ||
+      prevAcc.currency !== nextAcc.currency ||
+      Number(prevAcc.balance) !== Number(nextAcc.balance) ||
+      prevAcc.status !== nextAcc.status ||
+      Boolean(prevAcc.isActive) !== Boolean(nextAcc.isActive)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function syncDerivConnectionAccounts(userId: string): Promise<SafeDerivConnection> {
-  const conn = store.getDerivConnection(userId);
-  if (!conn || !conn.accessToken) {
-    throw new Error('No Deriv connection found for this account.');
-  }
-  const cfg = getDerivOAuthConfig();
-  if (!cfg.clientId) {
-    throw new Error('DERIV_CLIENT_ID is not configured on the server.');
-  }
+  const pending = inFlightAccountSyncs.get(userId);
+  if (pending) return pending;
 
-  const validAccessToken = await ensureValidDerivAccessToken(userId);
-
-  try {
-    const freshAccounts = await fetchDerivAccountsFromApi(validAccessToken, cfg.apiBaseUrl);
-    if (freshAccounts.length > 0) {
-      const sortedFresh = [...freshAccounts].sort((a, b) => {
-        if (a.accountType === 'real' && b.accountType !== 'real') return -1;
-        if (b.accountType === 'real' && a.accountType !== 'real') return 1;
-        return 0;
-      });
-      const preferredReal = sortedFresh.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') || sortedFresh[0];
-      const latestConn = store.getDerivConnection(userId) || conn;
-      const currentActiveObj = latestConn.accounts.find((a) => a.loginId === latestConn.activeLoginId);
-      const userExplicitDemo = currentActiveObj?.accountType === 'demo';
-
-      const nextActive = userExplicitDemo && sortedFresh.some((a) => a.loginId === latestConn.activeLoginId)
-        ? latestConn.activeLoginId
-        : preferredReal.loginId;
-
-      const mapped = sortedFresh.map((a) => ({ ...a, isActive: a.loginId === nextActive }));
-      store.updateDerivAccounts(userId, mapped, nextActive);
-      store.updateDerivStatus(userId, 'CONNECTED', null);
-      await syncDerivToPrisma(userId);
+  const flight = (async () => {
+    const conn = store.getDerivConnection(userId);
+    if (!conn || !conn.accessToken) {
+      throw new Error('No Deriv connection found for this account.');
     }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : '';
-    if (msg.includes('401') || msg.includes('403')) {
-      handleDerivTokenExpired(userId, 'Deriv token rejected or expired; reauthorize to resume.');
-    } else {
-      store.updateDerivStatus(userId, conn.status, msg);
+    const cfg = getDerivOAuthConfig();
+    if (!cfg.clientId) {
+      throw new Error('DERIV_CLIENT_ID is not configured on the server.');
     }
-    throw err;
-  }
-  return getSafeDerivConnection(userId);
+
+    const validAccessToken = await ensureValidDerivAccessToken(userId);
+
+    try {
+      const freshAccounts = await fetchDerivAccountsFromApi(validAccessToken, cfg.apiBaseUrl);
+      if (freshAccounts.length > 0) {
+        const sortedFresh = [...freshAccounts].sort((a, b) => {
+          if (a.accountType === 'real' && b.accountType !== 'real') return -1;
+          if (b.accountType === 'real' && a.accountType !== 'real') return 1;
+          return 0;
+        });
+        const preferredReal = sortedFresh.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') || sortedFresh[0];
+        const latestConn = store.getDerivConnection(userId) || conn;
+        const currentActiveObj = latestConn.accounts.find((a) => a.loginId === latestConn.activeLoginId);
+        const userExplicitDemo = currentActiveObj?.accountType === 'demo';
+
+        const nextActive = userExplicitDemo && sortedFresh.some((a) => a.loginId === latestConn.activeLoginId)
+          ? latestConn.activeLoginId
+          : preferredReal.loginId;
+
+        const mapped = sortedFresh.map((a) => ({ ...a, isActive: a.loginId === nextActive }));
+        const changed = didDerivAccountsOrStatusChange(
+          latestConn.accounts,
+          mapped,
+          latestConn.activeLoginId,
+          nextActive,
+          latestConn.status
+        );
+
+        store.updateDerivAccounts(userId, mapped, nextActive);
+        store.updateDerivStatus(userId, 'CONNECTED', null);
+
+        const lastDbSync = lastDerivPrismaSyncAt.get(userId) ?? 0;
+        if (changed || Date.now() - lastDbSync >= 60_000) {
+          await syncDerivToPrisma(userId);
+        }
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('401') || msg.includes('403')) {
+        handleDerivTokenExpired(userId, 'Deriv token rejected or expired; reauthorize to resume.');
+      } else if (!msg.includes('(429)')) {
+        store.updateDerivStatus(userId, conn.status, msg);
+      }
+      throw err;
+    }
+    return getSafeDerivConnection(userId);
+  })().finally(() => {
+    inFlightAccountSyncs.delete(userId);
+  });
+
+  inFlightAccountSyncs.set(userId, flight);
+  return flight;
 }
 
 export function switchDerivActiveAccount(userId: string, targetLoginId: string): SafeDerivConnection {

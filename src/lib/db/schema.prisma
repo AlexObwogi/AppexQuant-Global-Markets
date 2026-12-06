@@ -121,6 +121,8 @@ model DerivConnection {
 
   @@unique([userId, primaryLoginId])
   @@index([userId, status])
+  @@index([status])
+  @@index([userId, lastSyncedAt])
   @@map("deriv_connections")
 }
 
@@ -204,6 +206,7 @@ model Bot {
   profile             Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, state])
+  @@index([state])
   @@map("bots")
 }
 
@@ -316,6 +319,8 @@ model OAuthTransaction {
   expiresAt           DateTime @map("expires_at") @db.Timestamptz(6)
 
   @@index([expiresAt])
+  @@index([createdAt])
+  @@index([userId])
   @@map("oauth_transactions")
 }
 
@@ -416,9 +421,13 @@ model Trade {
   status              String    @db.VarChar(24)
   executionSource     String    @map("execution_source") @db.VarChar(24)
   openedAt            DateTime  @map("opened_at") @db.Timestamptz(6)
+  expiresAt           DateTime? @map("expires_at") @db.Timestamptz(6)
   settledAt           DateTime? @map("settled_at") @db.Timestamptz(6)
 
   @@index([userId, openedAt])
+  @@index([status, openedAt])
+  @@index([userId, status, openedAt])
+  @@index([status, expiresAt])
   @@map("trades")
 }
 

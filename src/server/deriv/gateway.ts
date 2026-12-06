@@ -1,6 +1,4 @@
-import type { IncomingMessage } from 'http';
-import type { Duplex } from 'stream';
-import WebSocket, { WebSocketServer } from 'ws';
+import WebSocket from 'ws';
 import type { CandleBar, LiveTick, MarketSymbol } from '../../shared/types.ts';
 import { ensureValidDerivAccessToken, handleDerivTokenExpired, mintDerivOtpWebSocketUrl } from './oauth.ts';
 import { store } from '../store/persistence.ts';
@@ -55,7 +53,6 @@ const MAX_SERVER_LIVE_SUBSCRIPTIONS = 44;
 
 class DerivMarketGateway {
   private ws: WebSocket | null = null;
-  private wss: WebSocketServer;
   private state: GatewayConnectionState = 'DISCONNECTED';
   private reqIdCounter = 1;
   private pending = new Map<number, PendingRpc>();
@@ -79,43 +76,6 @@ class DerivMarketGateway {
 
   private tickListeners = new Map<string, Set<(tick: LiveTick) => void>>();
   private statusListeners = new Set<(status: ReturnType<DerivMarketGateway['getStatus']>) => void>();
-
-  constructor() {
-    this.wss = new WebSocketServer({ noServer: true });
-    this.wss.on('connection', (client) => {
-      try {
-        client.send(JSON.stringify({ type: 'status', data: this.getStatus() }));
-        for (const tick of this.latestTicks.values()) {
-          client.send(JSON.stringify({ type: 'tick', data: tick }));
-        }
-      } catch {
-        // ignore closed socket during initial handshake
-      }
-      client.on('message', (raw) => {
-        try {
-          const msg = JSON.parse(String(raw)) as { action?: string; symbol?: string };
-          if (!msg || typeof msg !== 'object') return;
-          if (msg.action === 'subscribe' && typeof msg.symbol === 'string' && msg.symbol.trim()) {
-            this.ensureSymbolSubscribed(msg.symbol.trim()).catch(() => {});
-          } else if (msg.action === 'unsubscribe' && typeof msg.symbol === 'string' && msg.symbol.trim()) {
-            const sym = msg.symbol.trim();
-            if ((this.tickListeners.get(sym)?.size ?? 0) === 0 && this.wss.clients.size <= 1) {
-              this.unsubscribeSymbol(sym).catch(() => {});
-            }
-          }
-        } catch {
-          // ignore invalid client frame
-        }
-      });
-      client.on('error', () => {
-        try {
-          client.close();
-        } catch {
-          // ignore
-        }
-      });
-    });
-  }
 
   private resolvePublicWsUrl(): string {
     const explicit = process.env.DERIV_PUBLIC_WS_URL?.trim();
@@ -143,8 +103,8 @@ class DerivMarketGateway {
       lastTickAt: this.lastTickAt,
       lastError: this.lastError,
       activeSymbolsCount: this.activeSymbols.length,
+      symbolsSource: this.symbolsFetchedAt !== null ? ('DERIV_LIVE' as const) : ('FALLBACK' as const),
       subscribedSymbolsCount: this.subscribedSymbols.size,
-      connectedClientsCount: this.wss.clients.size,
       latencyMs: this.lastLatencyMs,
       uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
       source: 'DERIV_PUBLIC_WS_OPTIONS',
@@ -164,12 +124,6 @@ class DerivMarketGateway {
         cb(status);
       } catch {
         // ignore listener failure
-      }
-    }
-    const payload = JSON.stringify({ type: 'status', data: status });
-    for (const client of this.wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
       }
     }
   }
@@ -484,12 +438,6 @@ class DerivMarketGateway {
         }
       }
     }
-    const frame = JSON.stringify({ type: 'tick', data: tick });
-    for (const client of this.wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(frame);
-      }
-    }
   }
 
   private formatMarketDisplayName(rawMarket: string, explicit?: unknown): string {
@@ -533,9 +481,9 @@ class DerivMarketGateway {
     const SYMBOL_CACHE_TTL_MS = 10 * 60 * 1000;
     if (
       !force &&
-      this.symbolsFetchedAt &&
+      this.symbolsFetchedAt !== null &&
       Date.now() - this.symbolsFetchedAt < SYMBOL_CACHE_TTL_MS &&
-      this.activeSymbols.length > DEFAULT_FALLBACK_SYMBOLS.length
+      this.activeSymbols.length > 0
     ) {
       return this.activeSymbols;
     }
@@ -551,6 +499,20 @@ class DerivMarketGateway {
       // Retain existing catalog cleanly if upstream is temporarily unavailable
     }
     return this.activeSymbols;
+  }
+
+  public getActiveSymbolsMeta(): {
+    symbols: MarketSymbol[];
+    source: 'DERIV_LIVE' | 'FALLBACK';
+    stale: boolean;
+  } {
+    const isLive = this.symbolsFetchedAt !== null;
+    const stale = !isLive || Date.now() - this.symbolsFetchedAt! > 15 * 60 * 1000;
+    return {
+      symbols: this.activeSymbols,
+      source: isLive ? 'DERIV_LIVE' : 'FALLBACK',
+      stale,
+    };
   }
 
   private async bootstrapFeed(): Promise<void> {
@@ -1104,10 +1066,161 @@ class DerivMarketGateway {
     return results;
   }
 
-  public handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
-    this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.wss.emit('connection', ws, req);
-    });
+  public async reconcileContractsViaProfitTableOrStatement(params: {
+    userId: string;
+    accountLoginId: string;
+    contractIds: string[];
+    dateFromEpoch?: number;
+  }): Promise<
+    Record<
+      string,
+      {
+        contractId: string;
+        status: 'WON' | 'LOST' | 'SOLD';
+        payout: number;
+        profit: number;
+        settledAt?: string;
+      }
+    >
+  > {
+    const ids = new Set(params.contractIds.map((c) => c.trim()).filter(Boolean));
+    if (ids.size === 0) return {};
+
+    const otpWsUrl = await this.mintAuthenticatedWsUrl(params.userId, params.accountLoginId);
+    const out: Record<
+      string,
+      {
+        contractId: string;
+        status: 'WON' | 'LOST' | 'SOLD';
+        payout: number;
+        profit: number;
+        settledAt?: string;
+      }
+    > = {};
+
+    const authSocket = new WebSocket(otpWsUrl);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let statementSent = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (err && Object.keys(out).length === 0) reject(err);
+          else resolve();
+        };
+
+        const timer = setTimeout(() => done(), 8_000);
+
+        authSocket.on('open', () => {
+          authSocket.send(
+            JSON.stringify({
+              profit_table: 1,
+              description: 1,
+              limit: 50,
+              sort: 'DESC',
+              ...(params.dateFromEpoch ? { date_from: params.dateFromEpoch } : {}),
+              req_id: 4100,
+            })
+          );
+        });
+
+        authSocket.on('message', (raw) => {
+          try {
+            const msg = JSON.parse(String(raw)) as {
+              req_id?: number;
+              profit_table?: {
+                transactions?: Array<{
+                  contract_id?: string | number;
+                  buy_price?: number | string;
+                  sell_price?: number | string;
+                  sell_time?: number;
+                }>;
+              };
+              statement?: {
+                transactions?: Array<{
+                  action_type?: string;
+                  contract_id?: string | number;
+                  amount?: number | string;
+                  transaction_time?: number;
+                }>;
+              };
+            };
+
+            if (msg.profit_table && Array.isArray(msg.profit_table.transactions)) {
+              for (const tx of msg.profit_table.transactions) {
+                const cid = tx.contract_id !== undefined ? String(tx.contract_id) : '';
+                if (!cid || !ids.has(cid)) continue;
+                const buyPrice = Number(tx.buy_price ?? 0);
+                const sellPrice = Number(tx.sell_price ?? 0);
+                const profit = Number((sellPrice - buyPrice).toFixed(2));
+                const status: 'WON' | 'LOST' | 'SOLD' = profit > 0 ? 'WON' : sellPrice > 0 ? 'SOLD' : 'LOST';
+                out[cid] = {
+                  contractId: cid,
+                  status,
+                  payout: Number(sellPrice.toFixed(2)),
+                  profit,
+                  settledAt: tx.sell_time ? new Date(tx.sell_time * 1000).toISOString() : undefined,
+                };
+              }
+              const unresolved = Array.from(ids).some((cid) => !out[cid]);
+              if (unresolved && !statementSent) {
+                statementSent = true;
+                authSocket.send(
+                  JSON.stringify({
+                    statement: 1,
+                    description: 1,
+                    limit: 50,
+                    ...(params.dateFromEpoch ? { date_from: params.dateFromEpoch } : {}),
+                    req_id: 4101,
+                  })
+                );
+                return;
+              }
+              done();
+              return;
+            }
+
+            if (msg.statement && Array.isArray(msg.statement.transactions)) {
+              for (const tx of msg.statement.transactions) {
+                if (tx.action_type !== 'sell') continue;
+                const cid = tx.contract_id !== undefined ? String(tx.contract_id) : '';
+                if (!cid || !ids.has(cid) || out[cid]) continue;
+                const amount = Number(tx.amount ?? 0);
+                out[cid] = {
+                  contractId: cid,
+                  status: amount > 0 ? 'WON' : 'LOST',
+                  payout: Number(Math.max(0, amount).toFixed(2)),
+                  profit: Number(amount.toFixed(2)),
+                  settledAt: tx.transaction_time ? new Date(tx.transaction_time * 1000).toISOString() : undefined,
+                };
+              }
+              done();
+            } else if (msg.req_id === 4101 || (msg.req_id === 4100 && !statementSent)) {
+              done();
+            }
+          } catch {
+            // ignore non-JSON frame
+          }
+        });
+
+        authSocket.on('error', (err) => {
+          done(new Error(err.message || 'Deriv reconciliation socket error.'));
+        });
+        authSocket.on('close', () => done());
+      });
+    } finally {
+      try {
+        if (authSocket.readyState === WebSocket.OPEN || authSocket.readyState === WebSocket.CONNECTING) {
+          authSocket.close();
+        }
+      } catch {
+        // ignore close error
+      }
+    }
+
+    return out;
   }
 
   public subscribeTick(symbol: string, cb: (tick: LiveTick) => void): () => void {

@@ -67,6 +67,10 @@ async function finalizeResolvedTrade(params: {
     status: params.finalStatus,
     payout: params.finalPayout,
     profit: params.finalProfit,
+    markupEstimate:
+      params.finalProfit === 0 && params.finalPayout === current.stake && current.accountMode === 'real'
+        ? 0
+        : current.markupEstimate,
     exitSpot: params.exitSpot ?? current.exitSpot,
     settledAt,
   }));

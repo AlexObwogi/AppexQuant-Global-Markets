@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
+  AlertTriangle,
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
@@ -102,8 +103,9 @@ const NAV_GROUPS: NavGroup[] = [
 ];
 
 export function AppLayout() {
-  const { user, deriv, switchDerivAccount, logout } = useAuth();
+  const { user, deriv, requiresReauthorization, reauthorizeDeriv, switchDerivAccount, logout } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileDrawer, setMobileDrawer] = useState(false);
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
@@ -254,7 +256,7 @@ export function AppLayout() {
                       : 'bg-[#F59E0B]/15 text-[#D97706] dark:text-[#F59E0B]'
                   }`}
                 >
-                  {deriv.accountType === 'real' ? 'REAL' : 'DEMO'}
+                  {deriv.accountType ? deriv.accountType.toUpperCase() : 'UNAVAILABLE'}
                 </span>
                 <select
                   aria-label="Active Deriv Account"
@@ -262,11 +264,18 @@ export function AppLayout() {
                   onChange={handleAccountChange}
                   className="max-w-[115px] sm:max-w-xs min-w-0 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] px-2 sm:px-2.5 py-1.5 text-xs sm:text-sm font-mono tabular-nums text-[#111827] dark:text-[#F5F7FA] focus:outline-none focus:border-[#00B894]"
                 >
-                  {deriv.accounts.map((acc) => (
-                    <option key={acc.loginId} value={acc.loginId}>
-                      {acc.accountType === 'real' ? 'REAL' : 'DEMO'} · {acc.loginId} · {acc.balance.toFixed(2)} {acc.currency}
-                    </option>
-                  ))}
+                  {deriv.accounts.map((acc) => {
+                    const typeTag = acc.accountType ? acc.accountType.toUpperCase() : 'UNKNOWN';
+                    const balStr =
+                      acc.balance !== null && acc.balance !== undefined
+                        ? `${acc.balance.toFixed(2)} ${acc.currency || ''}`
+                        : 'Unavailable';
+                    return (
+                      <option key={acc.loginId} value={acc.loginId}>
+                        {typeTag} · {acc.loginId} · {balStr}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             ) : (
@@ -361,6 +370,25 @@ export function AppLayout() {
             <ThemeSelector syncBackend />
           </div>
         </header>
+
+        {requiresReauthorization && (
+          <div
+            role="alert"
+            className="bg-[#EF4444]/10 border-b border-[#EF4444]/30 px-4 sm:px-6 py-2.5 text-xs text-[#EF4444] flex flex-wrap items-center justify-between gap-3"
+          >
+            <span className="flex items-center gap-2 font-medium">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              Deriv Reauthorization Required — Your Deriv authorization expired or was revoked. Automated bots and live execution are paused.
+            </span>
+            <button
+              type="button"
+              onClick={() => reauthorizeDeriv(location.pathname).catch(() => {})}
+              className="rounded-md bg-[#EF4444] text-white px-3 py-1 font-semibold hover:bg-[#DC2626] cursor-pointer"
+            >
+              Reconnect Deriv
+            </button>
+          </div>
+        )}
 
         <main className="flex-1 p-3 sm:p-6 pb-20 max-w-[1600px] w-full mx-auto min-w-0">
           <Outlet />

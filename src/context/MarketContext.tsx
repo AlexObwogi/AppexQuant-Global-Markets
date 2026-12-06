@@ -15,7 +15,7 @@ export interface GatewayStatus {
 
 interface MarketContextValue {
   symbols: MarketSymbol[];
-  symbolsSource: 'DERIV_LIVE' | 'FALLBACK';
+  symbolsSource: 'DERIV_LIVE' | 'UNAVAILABLE';
   symbolsStale: boolean;
   ticks: Record<string, LiveTick>;
   gateway: GatewayStatus;
@@ -27,31 +27,22 @@ interface MarketContextValue {
 
 const CORE_SYMBOLS = [
   '1HZ100V',
-  '1HZ10V',
-  '1HZ15V',
-  '1HZ25V',
-  '1HZ30V',
-  '1HZ50V',
   '1HZ75V',
-  '1HZ90V',
+  '1HZ10V',
   'R_100',
   'R_75',
   'R_50',
-  'R_25',
   'R_10',
   'frxEURUSD',
-  'frxGBPUSD',
-  'frxUSDJPY',
   'frxXAUUSD',
   'cryBTCUSD',
-  'cryETHUSD',
 ];
 
 const MarketContext = createContext<MarketContextValue | null>(null);
 
 export function MarketProvider({ children }: { children: React.ReactNode }) {
   const [symbols, setSymbols] = useState<MarketSymbol[]>([]);
-  const [symbolsSource, setSymbolsSource] = useState<'DERIV_LIVE' | 'FALLBACK'>('FALLBACK');
+  const [symbolsSource, setSymbolsSource] = useState<'DERIV_LIVE' | 'UNAVAILABLE'>('UNAVAILABLE');
   const [symbolsStale, setSymbolsStale] = useState<boolean>(true);
   const [ticks, setTicks] = useState<Record<string, LiveTick>>({});
   const [gateway, setGateway] = useState<GatewayStatus>({
@@ -65,12 +56,13 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
   });
 
   const activeUnsubs = useRef<Map<string, () => void>>(new Map());
+  const pendingSubs = useRef<Set<string>>(new Set());
 
   const refreshMarkets = useCallback(async () => {
     try {
       const symRes = await apiFetch<{
         symbols: MarketSymbol[];
-        source?: 'DERIV_LIVE' | 'FALLBACK';
+        source?: 'DERIV_LIVE' | 'UNAVAILABLE';
         stale?: boolean;
       }>('/api/market/symbols');
       if (Array.isArray(symRes?.symbols) && symRes.symbols.length > 0) {
@@ -83,11 +75,32 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
         setSymbolsStale(symRes.stale);
       }
     } catch {
-      // Keep current fallback indicator cleanly when API is unreachable
+      // Preserve live socket symbols or UNAVAILABLE indicator cleanly
     }
   }, []);
 
-  // Listen to status updates from singleton public socket
+  const acquireSubscription = useCallback((symbol: string) => {
+    const clean = symbol.trim();
+    if (!clean || activeUnsubs.current.has(clean) || pendingSubs.current.has(clean)) return;
+
+    pendingSubs.current.add(clean);
+    publicDerivSocket
+      .subscribeTick(clean, (tick) => {
+        setTicks((prev) => ({ ...prev, [tick.symbol]: tick }));
+      })
+      .then((unsub) => {
+        if (!pendingSubs.current.has(clean)) {
+          unsub();
+          return;
+        }
+        pendingSubs.current.delete(clean);
+        activeUnsubs.current.set(clean, unsub);
+      })
+      .catch(() => {
+        pendingSubs.current.delete(clean);
+      });
+  }, []);
+
   useEffect(() => {
     publicDerivSocket.connect();
     void refreshMarkets();
@@ -110,46 +123,42 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
       });
     });
 
-    // Subscribe to default core symbols
     for (const sym of CORE_SYMBOLS) {
-      if (!activeUnsubs.current.has(sym)) {
-        publicDerivSocket.subscribeTick(sym, (tick) => {
-          setTicks((prev) => ({ ...prev, [tick.symbol]: tick }));
-        }).then((unsub) => {
-          activeUnsubs.current.set(sym, unsub);
-        }).catch(() => {});
-      }
+      acquireSubscription(sym);
     }
 
     return () => {
       unsubStatus();
+      pendingSubs.current.clear();
+      for (const unsub of activeUnsubs.current.values()) {
+        unsub();
+      }
+      activeUnsubs.current.clear();
     };
-  }, [refreshMarkets]);
+  }, [acquireSubscription, refreshMarkets]);
 
-  const subscribeSymbol = useCallback((symbol: string) => {
-    const clean = symbol.trim();
-    if (!clean) return;
+  const subscribeSymbol = useCallback(
+    (symbol: string) => {
+      acquireSubscription(symbol);
+    },
+    [acquireSubscription]
+  );
 
-    if (!activeUnsubs.current.has(clean)) {
-      publicDerivSocket.subscribeTick(clean, (tick) => {
-        setTicks((prev) => ({ ...prev, [tick.symbol]: tick }));
-      }).then((unsub) => {
-        activeUnsubs.current.set(clean, unsub);
-      }).catch(() => {});
-    }
-  }, []);
-
-  const subscribeMany = useCallback((list: string[]) => {
-    const unique = Array.from(new Set(list.map((s) => s.trim()).filter(Boolean))).slice(0, 30);
-    for (const sym of unique) {
-      subscribeSymbol(sym);
-    }
-  }, [subscribeSymbol]);
+  const subscribeMany = useCallback(
+    (list: string[]) => {
+      const unique = Array.from(new Set(list.map((s) => s.trim()).filter(Boolean))).slice(0, 15);
+      for (const sym of unique) {
+        acquireSubscription(sym);
+      }
+    },
+    [acquireSubscription]
+  );
 
   const unsubscribeSymbol = useCallback((symbol: string) => {
     const clean = symbol.trim();
     if (!clean || CORE_SYMBOLS.includes(clean)) return;
 
+    pendingSubs.current.delete(clean);
     const unsub = activeUnsubs.current.get(clean);
     if (unsub) {
       unsub();

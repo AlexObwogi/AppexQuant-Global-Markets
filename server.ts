@@ -7,18 +7,10 @@ import { z } from 'zod';
 import crypto from 'crypto';
 import type { BotLifecycleState, PlanId, UserRole, UserStatus } from './src/shared/types.ts';
 import {
-  decryptSensitive,
-  encryptSensitive,
   generateId,
-  generateTotpSecret,
-  hashPassword,
-  signGenericToken,
-  signSessionToken,
-  verifyGenericToken,
-  verifyPassword,
-  verifySessionToken,
-  verifyTotpCode,
-  type SessionClaims,
+  generateOpaqueToken,
+  sha256Hex,
+  timingSafeEqualStrings,
 } from './src/server/services/crypto.ts';
 import { getPlanEntitlements, PLAN_ENTITLEMENTS } from './src/server/services/entitlements.ts';
 import { checkDatabaseReadiness, store, type StoredAuthUser } from './src/server/store/persistence.ts';
@@ -34,25 +26,26 @@ import {
 import { leaderLock } from './src/server/services/leaderLock.ts';
 import { assertProductionEnvValidOrExit, validateProductionEnv } from './src/server/services/prodConfig.ts';
 import {
+  DerivApiAuthError,
+  DerivOAuthFlowError,
   deleteDerivFromPrisma,
   disconnectDerivConnection,
   exchangeDerivAuthorizationCode,
   getDerivOAuthConfig,
   getSafeDerivConnection,
   hydrateUserFromPrisma,
-  initiateDerivOAuth,
   initiateDerivOAuthAsync,
   isDerivOAuthConfigured,
-  renderOAuthPopupHtml,
+  sanitizeDestinationPath,
   switchDerivActiveAccount,
   syncDerivConnectionAccounts,
   syncDerivToPrisma,
 } from './src/server/deriv/oauth.ts';
 import {
-  getCachedDerivBalance,
+  getOrFetchDerivBalance,
   invalidateDerivBalanceCache,
-  setCachedDerivBalance,
 } from './src/server/deriv/balanceCache.ts';
+import { getSchemaMismatchDiagnostics } from './src/server/deriv/schemas.ts';
 import { logger, requestLoggingMiddleware } from './src/server/services/logger.ts';
 import { derivGateway } from './src/server/deriv/gateway.ts';
 import { tradeSettler } from './src/server/workers/tradeSettler.ts';
@@ -75,13 +68,22 @@ import {
 import { runCausalBacktest, STRATEGY_TEMPLATES } from './src/server/services/backtestEngine.ts';
 import { botEngine } from './src/server/workers/botEngine.ts';
 import {
-  createFinancialRequest,
+  executeDerivTransfer,
   exportTransactionsCsv,
-  getEligibleFundingMethods,
+  fetchDerivExchangeRate,
+  fetchDerivWallets,
+  fetchDerivWalletTransactions,
+  getCashierLinks,
   getWalletSummaryForUser,
-  resolveCashierHandoffUrl,
-  transitionFinancialTxStatus,
+  isWalletTransfersEnabled,
+  validateDerivTransfer,
 } from './src/server/services/financialLedger.ts';
+import {
+  buildCommissionsReport,
+  exportCommissionsCsv,
+  getConfiguredMarkupPct,
+  reconcileMarkupStatistics,
+} from './src/server/services/commissions.ts';
 import { isAiConfigured, runJournalCoach, runQuantisAiQuery } from './src/server/services/aiAssistant.ts';
 import { getNotificationDeliveryStatus } from './src/server/services/notifications.ts';
 import {
@@ -91,12 +93,20 @@ import {
   runSmartScan,
 } from './src/server/services/marketIntelligence.ts';
 
+interface AuthSessionContext {
+  sid: string;
+  userId: string;
+  role: UserRole;
+  csrfToken: string;
+  expiresAt: string;
+}
+
 interface AuthedRequest extends Request {
-  auth?: SessionClaims;
+  auth?: AuthSessionContext;
 }
 
 const SESSION_COOKIE = 'quantis_session';
-const OAUTH_TX_COOKIE = 'quantis_oauth_tx';
+const OAUTH_BIND_COOKIE = 'quantis_oauth_bind';
 const RATE_BUCKETS = new Map<string, { count: number; resetAt: number }>();
 
 const runtimeReadiness = {
@@ -110,8 +120,8 @@ const runtimeReadiness = {
   lastError: null as string | null,
 };
 
-function getRateLimitKey(req: AuthedRequest): string {
-  const claims = req.auth || extractSession(req);
+async function getRateLimitKey(req: AuthedRequest): Promise<string> {
+  const claims = req.auth || (await extractSessionAsync(req));
   if (claims?.userId) {
     return `user:${claims.userId}:${req.path}`;
   }
@@ -142,7 +152,7 @@ function rateLimit(maxHits: number, windowMs: number) {
     if ((process.env.VITEST || process.env.NODE_ENV === 'test') && process.env.ENABLE_RATE_LIMIT_TEST !== 'true') {
       return next();
     }
-    const key = getRateLimitKey(req);
+    const key = await getRateLimitKey(req);
     const allowed = await isWithinRateLimit(key, maxHits, windowMs);
     if (!allowed) {
       res.status(429).json({ error: 'Too many requests. Please wait a moment and retry.', code: 'RATE_LIMITED' });
@@ -222,14 +232,20 @@ function parseCookies(req: Request): Record<string, string> {
   return out;
 }
 
-function buildCookieAttrs(req: Request, name: string, value: string, maxAgeSeconds: number): string {
+function buildCookieAttrs(
+  req: Request,
+  name: string,
+  value: string,
+  maxAgeSeconds: number,
+  cookiePath = '/'
+): string {
   const isHttps =
     req.secure ||
     (typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].includes('https'));
   const allowIframeCookies = process.env.ENABLE_IFRAME_COOKIES === 'true' && isHttps;
   return [
     `${name}=${encodeURIComponent(value)}`,
-    'Path=/',
+    `Path=${cookiePath}`,
     'HttpOnly',
     `Max-Age=${maxAgeSeconds}`,
     allowIframeCookies ? 'SameSite=None' : 'SameSite=Lax',
@@ -238,42 +254,63 @@ function buildCookieAttrs(req: Request, name: string, value: string, maxAgeSecon
   ].join('; ');
 }
 
-function setSessionCookie(res: Response, req: Request, token: string): void {
-  res.append('Set-Cookie', buildCookieAttrs(req, SESSION_COOKIE, token, 60 * 60 * 24 * 7));
+function setSessionCookie(res: Response, req: Request, sessionId: string, expiresAtIso: string): void {
+  const ttlSec = Math.max(60, Math.floor((new Date(expiresAtIso).getTime() - Date.now()) / 1000));
+  res.append('Set-Cookie', buildCookieAttrs(req, SESSION_COOKIE, sessionId, ttlSec, '/'));
 }
 
 function clearSessionCookie(res: Response, req: Request): void {
-  res.append('Set-Cookie', buildCookieAttrs(req, SESSION_COOKIE, '', 0));
+  res.append('Set-Cookie', buildCookieAttrs(req, SESSION_COOKIE, '', 0, '/'));
 }
 
-function setOAuthTxCookie(res: Response, req: Request, token: string): void {
-  res.append('Set-Cookie', buildCookieAttrs(req, OAUTH_TX_COOKIE, token, 60 * 10));
+function setOAuthBindCookie(res: Response, req: Request, bindSecret: string): void {
+  res.append('Set-Cookie', buildCookieAttrs(req, OAUTH_BIND_COOKIE, bindSecret, 60 * 10, '/api/auth/deriv/callback'));
 }
 
-function clearOAuthTxCookie(res: Response, req: Request): void {
-  res.append('Set-Cookie', buildCookieAttrs(req, OAUTH_TX_COOKIE, '', 0));
+function clearOAuthBindCookie(res: Response, req: Request): void {
+  res.append('Set-Cookie', buildCookieAttrs(req, OAUTH_BIND_COOKIE, '', 0, '/api/auth/deriv/callback'));
 }
 
-function extractSession(req: AuthedRequest): SessionClaims | null {
+function getPresentedSessionId(req: Request): string {
   const authHeader = req.headers.authorization;
-  let token = '';
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice(7).trim();
-  } else {
-    const cookies = parseCookies(req);
-    token = cookies[SESSION_COOKIE] || '';
+    return authHeader.slice(7).trim();
   }
-  if (!token) return null;
-  const claims = verifySessionToken(token);
-  if (!claims) return null;
-  if (store.isSessionRevoked(claims.sid)) return null;
-  const user = store.findUserById(claims.userId);
-  if (!user || user.status === 'SUSPENDED' || user.status === 'DELETED') return null;
-  return claims;
+  const cookies = parseCookies(req);
+  return cookies[SESSION_COOKIE] || '';
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const claims = extractSession(req);
+async function extractSessionAsync(req: AuthedRequest): Promise<AuthSessionContext | null> {
+  if (req.auth) return req.auth;
+  const sid = getPresentedSessionId(req);
+  if (!sid) return null;
+
+  const session = await store.validateSessionAsync(sid);
+  if (!session) return null;
+
+  if (!store.findUserById(session.userId)) {
+    await hydrateUserFromPrisma(session.userId);
+  }
+  const user = store.findUserById(session.userId);
+  if (!user || user.status === 'SUSPENDED' || user.status === 'DELETED') {
+    return null;
+  }
+
+  void store.touchSessionAsync(session.id).catch(() => {});
+
+  const ctx: AuthSessionContext = {
+    sid: session.id,
+    userId: session.userId,
+    role: user.role,
+    csrfToken: session.csrfToken,
+    expiresAt: session.expiresAt,
+  };
+  req.auth = ctx;
+  return ctx;
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  const claims = await extractSessionAsync(req);
   if (!claims) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
     return;
@@ -283,8 +320,8 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
 }
 
 function requireRoles(roles: UserRole[]) {
-  return (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const claims = extractSession(req);
+  return async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const claims = await extractSessionAsync(req);
     if (!claims) {
       res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
       return;
@@ -301,34 +338,16 @@ function requireRoles(roles: UserRole[]) {
 function sanitizeUser(u: StoredAuthUser) {
   return {
     id: u.id,
+    derivSub: u.derivSub ?? null,
     email: u.email,
     fullName: u.fullName,
     role: u.role,
     status: u.status,
-    emailVerified: u.emailVerified,
-    mfaEnabled: u.mfaEnabled,
     country: u.country,
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
     lastLoginAt: u.lastLoginAt,
   };
-}
-
-function buildUserSessionBundle(user: StoredAuthUser) {
-  const sid = generateId('sid');
-  const csrfToken = generateId('csrf');
-  const claims: SessionClaims = {
-    sid,
-    userId: user.id,
-    email: user.email,
-    role: user.role,
-    mfaVerified: true,
-    csrfToken,
-    iat: Date.now(),
-    exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
-  };
-  const accessToken = signSessionToken(claims);
-  return { accessToken, claims };
 }
 
 export async function createApp(): Promise<express.Express> {
@@ -423,43 +442,13 @@ export async function createApp(): Promise<express.Express> {
   app.use(express.json({ limit: '1mb' }));
   app.use(requestLoggingMiddleware);
 
-  // Cold-start serverless session, revocation, and Deriv workspace hydration from PostgreSQL (Prisma)
-  app.use(async (req, _res, next) => {
-    try {
-      const authHeader = req.headers.authorization;
-      const token = authHeader?.startsWith('Bearer ')
-        ? authHeader.slice(7).trim()
-        : parseCookies(req)[SESSION_COOKIE] || '';
-      if (token) {
-        const claims = verifySessionToken(token);
-        if (claims) {
-          if (await store.isSessionRevokedAsync(claims.sid)) {
-            store.revokeSession(claims.sid);
-          } else if (!store.findUserById(claims.userId)) {
-            await hydrateUserFromPrisma(claims.userId);
-          }
-        }
-      }
-    } catch {
-      // Non-blocking fallback
-    }
-    next();
-  });
-
   // CSRF validation on cookie-authenticated state-changing API routes
   const CSRF_EXEMPT_PATHS = new Set([
-    '/api/auth/login',
-    '/api/auth/register',
-    '/api/auth/verify-email',
-    '/api/auth/forgot-password',
-    '/api/auth/reset-password',
     '/api/deriv/oauth/start',
-    '/api/auth/deriv/login',
-    '/api/auth/url',
     '/api/intelligence/smart-scan',
   ]);
 
-  app.use('/api', (req: AuthedRequest, res, next) => {
+  app.use('/api', async (req: AuthedRequest, res, next) => {
     const method = req.method.toUpperCase();
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
       return next();
@@ -478,7 +467,7 @@ export async function createApp(): Promise<express.Express> {
       return next();
     }
 
-    const claims = extractSession(req);
+    const claims = await extractSessionAsync(req);
     if (!claims) {
       return next();
     }
@@ -506,9 +495,7 @@ export async function createApp(): Promise<express.Express> {
     }
 
     const csrfHeader = String(req.headers['x-csrf-token'] || '');
-    const a = Buffer.from(csrfHeader);
-    const b = Buffer.from(claims.csrfToken || '');
-    if (!csrfHeader || !claims.csrfToken || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    if (!csrfHeader || !claims.csrfToken || !timingSafeEqualStrings(csrfHeader, claims.csrfToken)) {
       res.status(403).json({ error: 'Invalid or missing CSRF token.', code: 'CSRF_INVALID' });
       return;
     }
@@ -541,6 +528,8 @@ export async function createApp(): Promise<express.Express> {
         stripeBillingConfigured: Boolean(process.env.STRIPE_SECRET_KEY),
         emailDeliveryConfigured: notifStatus.emailConfigured,
         telegramConfigured: notifStatus.telegramConfigured,
+        walletTransfersEnabled: isWalletTransfersEnabled(),
+        configuredMarkupPct: getConfiguredMarkupPct(),
       },
     });
   });
@@ -561,11 +550,12 @@ export async function createApp(): Promise<express.Express> {
     });
   });
 
-  // --- Auth & Account Security ---
+  // --- Deriv-Only Authentication & Session Routes ---
   const attributionSchema = z
     .object({
       affiliate_token: z.string().max(120).optional(),
       t: z.string().max(120).optional(),
+      sidc: z.string().max(120).optional(),
       sidi: z.string().max(120).optional(),
       ca: z.string().max(120).optional(),
       utm_source: z.string().max(120).optional(),
@@ -576,162 +566,10 @@ export async function createApp(): Promise<express.Express> {
     })
     .optional();
 
-  const registerSchema = z.object({
-    email: z.string().email().max(180),
-    password: z
-      .string()
-      .min(8, 'Password must be at least 8 characters.')
-      .max(128)
-      .regex(/[A-Za-z]/, 'Password must contain at least one letter.')
-      .regex(/[0-9]/, 'Password must contain at least one number.'),
-    fullName: z.string().trim().min(2).max(120),
-    country: z.string().trim().min(2).max(6).optional(),
-    attribution: attributionSchema,
-  });
-
-  app.post('/api/auth/register', rateLimit(15, 60_000), async (req, res) => {
-    const parsed = registerSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration payload.' });
-      return;
-    }
-
-    const email = parsed.data.email.trim().toLowerCase();
-    if (await store.findUserByEmailAsync(email)) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
-      return;
-    }
-
-    const adminAllowList = (process.env.ADMIN_EMAILS || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-    const role: UserRole = adminAllowList.includes(email) ? 'SUPER_ADMIN' : 'USER';
-    const now = new Date().toISOString();
-    const userId = generateId('usr');
-    const verificationToken = signGenericToken({ purpose: 'verify_email', userId }, 24 * 60 * 60 * 1000);
-
-    const newUser: StoredAuthUser = {
-      id: userId,
-      email,
-      fullName: parsed.data.fullName,
-      role,
-      status: 'ACTIVE',
-      emailVerified: false,
-      mfaEnabled: false,
-      country: (parsed.data.country || 'KE').toUpperCase(),
-      passwordHash: hashPassword(parsed.data.password),
-      emailVerificationTokenHash: generateId('ev'),
-      createdAt: now,
-      updatedAt: now,
-      lastLoginAt: now,
-    };
-
-    await store.upsertUserAsync(newUser);
-    store.ensureUserAttribution(userId, parsed.data.attribution);
-    store.addAuditLog({
-      userId,
-      actorId: userId,
-      action: 'USER_REGISTERED',
-      resourceType: 'user',
-      resourceId: userId,
-      ipAddress: req.ip,
-    });
-
-    const { accessToken, claims } = buildUserSessionBundle(newUser);
-    setSessionCookie(res, req, accessToken);
-
-    res.status(201).json({
-      user: sanitizeUser(newUser),
-      accessToken,
-      csrfToken: claims.csrfToken,
-      verificationRequired: true,
-      verificationHint: process.env.RESEND_API_KEY
-        ? 'Verification instructions sent to your email.'
-        : 'Email verification is pending.',
-      verificationToken: process.env.NODE_ENV !== 'production' ? verificationToken : undefined,
-    });
-  });
-
-  const loginSchema = z.object({
-    email: z.string().email(),
-    password: z.string().min(1),
-    mfaCode: z.string().optional(),
-  });
-
-  app.post('/api/auth/login', rateLimit(20, 60_000), async (req, res) => {
-    const parsed = loginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Valid email and password are required.' });
-      return;
-    }
-
-    const rateLimitEnabled =
-      (!process.env.VITEST && process.env.NODE_ENV !== 'test') || process.env.ENABLE_RATE_LIMIT_TEST === 'true';
-    if (rateLimitEnabled) {
-      const normalizedEmail = parsed.data.email.trim().toLowerCase();
-      const emailAllowed = await isWithinRateLimit(`login_email:${normalizedEmail}`, 25, 5 * 60_000);
-      if (!emailAllowed) {
-        res.status(429).json({ error: 'Too many login attempts for this account. Please wait and retry.', code: 'RATE_LIMITED' });
-        return;
-      }
-    }
-
-    const user = await store.findUserByEmailAsync(parsed.data.email);
-    if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
-    if (user.status === 'SUSPENDED') {
-      res.status(403).json({ error: 'This account is suspended. Contact QUANTIS support.' });
-      return;
-    }
-
-    if (user.mfaEnabled && user.mfaSecretEncrypted) {
-      if (!parsed.data.mfaCode) {
-        const challengeToken = signGenericToken({ purpose: 'mfa_login', userId: user.id }, 5 * 60 * 1000);
-        res.status(200).json({ requiresMfa: true, mfaChallengeToken: challengeToken });
-        return;
-      }
-      let decryptedSecret = '';
-      try {
-        decryptedSecret = user.mfaSecretEncrypted.startsWith('q2:')
-          ? decryptSensitive(user.mfaSecretEncrypted)
-          : user.mfaSecretEncrypted;
-      } catch {
-        decryptedSecret = '';
-      }
-      if (!decryptedSecret || !verifyTotpCode(decryptedSecret, parsed.data.mfaCode)) {
-        res.status(401).json({ error: 'Invalid two-factor authentication code.' });
-        return;
-      }
-    }
-
-    const updated: StoredAuthUser = { ...user, lastLoginAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-    await store.upsertUserAsync(updated);
-
-    const { accessToken, claims } = buildUserSessionBundle(updated);
-    setSessionCookie(res, req, accessToken);
-
-    store.addAuditLog({
-      userId: updated.id,
-      actorId: updated.id,
-      action: 'USER_LOGIN',
-      resourceType: 'session',
-      ipAddress: req.ip,
-    });
-
-    res.json({
-      user: sanitizeUser(updated),
-      accessToken,
-      csrfToken: claims.csrfToken,
-    });
-  });
-
-  app.post('/api/auth/logout', (req: AuthedRequest, res) => {
-    const claims = extractSession(req);
+  app.post('/api/auth/logout', async (req: AuthedRequest, res) => {
+    const claims = await extractSessionAsync(req);
     if (claims) {
-      store.revokeSession(claims.sid);
+      await store.revokeSessionAsync(claims.sid);
       store.addAuditLog({
         userId: claims.userId,
         actorId: claims.userId,
@@ -740,11 +578,12 @@ export async function createApp(): Promise<express.Express> {
       });
     }
     clearSessionCookie(res, req);
+    clearOAuthBindCookie(res, req);
     res.json({ ok: true });
   });
 
-  app.get('/api/auth/session', (req: AuthedRequest, res) => {
-    const claims = extractSession(req);
+  app.get('/api/auth/session', async (req: AuthedRequest, res) => {
+    const claims = await extractSessionAsync(req);
     if (!claims) {
       res.json({ authenticated: false, user: null });
       return;
@@ -766,6 +605,8 @@ export async function createApp(): Promise<express.Express> {
       preferences: prefs,
       subscription: { ...sub, entitlements },
       deriv,
+      requiresReauthorization:
+        deriv.status === 'REQUIRES_REAUTHORIZATION' || deriv.status === 'EXPIRED',
     });
   });
 
@@ -785,139 +626,24 @@ export async function createApp(): Promise<express.Express> {
       preferences: prefs,
       subscription: { ...sub, entitlements },
       deriv,
+      requiresReauthorization:
+        deriv.status === 'REQUIRES_REAUTHORIZATION' || deriv.status === 'EXPIRED',
     });
   });
 
-  app.post('/api/auth/verify-email', (req, res) => {
-    const token = String(req.body?.token || '');
-    const verified = verifyGenericToken<{ purpose?: string; userId?: string }>(token);
-    if (!verified || verified.purpose !== 'verify_email' || !verified.userId) {
-      res.status(400).json({ error: 'Verification token is invalid or expired.' });
-      return;
-    }
-    const user = store.findUserById(verified.userId);
-    if (!user) {
-      res.status(404).json({ error: 'Account not found.' });
-      return;
-    }
-    const next = { ...user, emailVerified: true, updatedAt: new Date().toISOString() };
-    store.upsertUser(next);
-    res.json({ ok: true, user: sanitizeUser(next) });
-  });
-
-  app.post('/api/auth/forgot-password', rateLimit(10, 60_000), async (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    const user = await store.findUserByEmailAsync(email);
-    let devResetToken: string | undefined;
-    if (user) {
-      devResetToken = signGenericToken({ purpose: 'reset_password', userId: user.id }, 30 * 60 * 1000);
-      store.addAuditLog({
-        userId: user.id,
-        actorId: user.id,
-        action: 'PASSWORD_RESET_REQUESTED',
-        resourceType: 'user',
-        resourceId: user.id,
-      });
-    }
-    res.json({
-      ok: true,
-      message: 'If an account matches that email, password reset instructions have been issued.',
-      resetToken: process.env.NODE_ENV !== 'production' ? devResetToken : undefined,
-    });
-  });
-
-  app.post('/api/auth/reset-password', (req, res) => {
-    const token = String(req.body?.token || '');
-    const newPassword = String(req.body?.newPassword || '');
-    if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
-      res.status(400).json({ error: 'New password must be at least 8 characters and include letters and numbers.' });
-      return;
-    }
-    const verified = verifyGenericToken<{ purpose?: string; userId?: string }>(token);
-    if (!verified || verified.purpose !== 'reset_password' || !verified.userId) {
-      res.status(400).json({ error: 'Reset token is invalid or expired.' });
-      return;
-    }
-    const user = store.findUserById(verified.userId);
-    if (!user) {
-      res.status(404).json({ error: 'Account not found.' });
-      return;
-    }
-    store.upsertUser({
-      ...user,
-      passwordHash: hashPassword(newPassword),
-      updatedAt: new Date().toISOString(),
-    });
-    res.json({ ok: true, message: 'Password updated successfully.' });
-  });
-
-  app.post('/api/auth/mfa/setup', requireAuth, async (req: AuthedRequest, res) => {
+  app.patch('/api/auth/profile', requireAuth, async (req: AuthedRequest, res) => {
     const user = store.findUserById(req.auth!.userId);
     if (!user) return res.status(404).json({ error: 'Account not found.' });
-    if (user.mfaEnabled) {
-      const password = String(req.body?.password || '');
-      if (!verifyPassword(password, user.passwordHash)) {
-        res.status(401).json({ error: 'Current password confirmation is required to rotate active MFA.' });
-        return;
-      }
-    }
-    const secret = generateTotpSecret();
-    const issuer = 'QUANTIS';
-    const accountLabel = user.email || user.id;
-    const otpauthUrl = `otpauth://totp/${issuer}:${encodeURIComponent(accountLabel)}?secret=${secret}&issuer=${issuer}`;
-    await store.upsertUserAsync({
-      ...user,
-      mfaSecretEncrypted: encryptSensitive(secret),
-      updatedAt: new Date().toISOString(),
-    });
-    res.json({ secret, otpauthUrl });
-  });
-
-  app.post('/api/auth/mfa/enable', requireAuth, async (req: AuthedRequest, res) => {
-    const user = store.findUserById(req.auth!.userId);
-    const code = String(req.body?.code || '');
-    if (!user || !user.mfaSecretEncrypted) {
-      res.status(400).json({ error: 'Initialize MFA setup first.' });
-      return;
-    }
-    let plainSecret = '';
-    try {
-      plainSecret = user.mfaSecretEncrypted.startsWith('q2:')
-        ? decryptSensitive(user.mfaSecretEncrypted)
-        : user.mfaSecretEncrypted;
-    } catch {
-      res.status(400).json({ error: 'MFA setup state could not be decrypted. Please restart MFA setup.' });
-      return;
-    }
-    if (!verifyTotpCode(plainSecret, code)) {
-      res.status(400).json({ error: 'Invalid authenticator code.' });
-      return;
-    }
-    const next = { ...user, mfaEnabled: true, updatedAt: new Date().toISOString() };
-    await store.upsertUserAsync(next);
-    store.addNotification(user.id, 'SECURITY_ALERT', 'Two-Factor Authentication Enabled', 'TOTP MFA is now active on your account.');
-    res.json({ ok: true, user: sanitizeUser(next) });
-  });
-
-  app.post('/api/auth/mfa/disable', requireAuth, async (req: AuthedRequest, res) => {
-    const user = store.findUserById(req.auth!.userId);
-    const password = String(req.body?.password || '');
-    if (!user || !verifyPassword(password, user.passwordHash)) {
-      res.status(401).json({ error: 'Current password confirmation required.' });
-      return;
-    }
-    const next = { ...user, mfaEnabled: false, mfaSecretEncrypted: undefined, updatedAt: new Date().toISOString() };
-    await store.upsertUserAsync(next);
-    res.json({ ok: true, user: sanitizeUser(next) });
-  });
-
-  app.patch('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
-    const user = store.findUserById(req.auth!.userId);
-    if (!user) return res.status(404).json({ error: 'Account not found.' });
-    const fullName = typeof req.body?.fullName === 'string' && req.body.fullName.trim().length >= 2 ? req.body.fullName.trim() : user.fullName;
-    const country = typeof req.body?.country === 'string' && req.body.country.trim().length >= 2 ? req.body.country.trim().toUpperCase().slice(0, 4) : user.country;
+    const fullName =
+      typeof req.body?.fullName === 'string' && req.body.fullName.trim().length >= 2
+        ? req.body.fullName.trim().slice(0, 120)
+        : user.fullName;
+    const country =
+      typeof req.body?.country === 'string' && req.body.country.trim().length >= 2
+        ? req.body.country.trim().toUpperCase().slice(0, 8)
+        : user.country;
     const next = { ...user, fullName, country, updatedAt: new Date().toISOString() };
-    store.upsertUser(next);
+    await store.upsertUserAsync(next);
     res.json({ user: sanitizeUser(next) });
   });
 
@@ -952,21 +678,25 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.delete('/api/auth/account', requireAuth, async (req: AuthedRequest, res) => {
-    const user = store.findUserById(req.auth!.userId);
-    const password = String(req.body?.password || '');
-    if (!user || !verifyPassword(password, user.passwordHash)) {
-      res.status(401).json({ error: 'Valid password confirmation is required to delete your account.' });
+    if (req.body?.confirmDelete !== true) {
+      res.status(400).json({ error: 'Explicit delete confirmation is required (confirmDelete: true).' });
       return;
     }
-    store.revokeSession(req.auth!.sid);
+    const user = store.findUserById(req.auth!.userId);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    await store.revokeSessionAsync(req.auth!.sid);
     await store.deleteUserDataAsync(user.id);
     clearSessionCookie(res, req);
+    clearOAuthBindCookie(res, req);
     res.json({ ok: true });
   });
 
-  // --- Deriv OAuth 2.0 + Account Management + Partner Attribution ---
+  // --- Deriv OAuth 2.0 (Single Canonical Callback + PKCE + HttpOnly Browser Bind) ---
   const handleOAuthStart = async (req: AuthedRequest, res: Response) => {
-    const claims = extractSession(req);
+    const claims = await extractSessionAsync(req);
     const origin = getRequestOrigin(req);
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const destination =
@@ -977,55 +707,60 @@ export async function createApp(): Promise<express.Express> {
           : '/app/connections';
     const rawAction = req.query.action || body.action;
     const action: 'connect' | 'signup' = rawAction === 'signup' ? 'signup' : 'connect';
-    const callbackPath =
-      typeof req.query.callbackPath === 'string'
-        ? req.query.callbackPath
-        : typeof body.callbackPath === 'string'
-          ? body.callbackPath
-          : undefined;
+
+    const attrRaw =
+      body.attribution && typeof body.attribution === 'object'
+        ? (body.attribution as Record<string, unknown>)
+        : {};
 
     const attribution = {
       affiliate_token:
         typeof req.query.affiliate_token === 'string'
           ? req.query.affiliate_token
-          : typeof (body.attribution as any)?.affiliate_token === 'string'
-            ? (body.attribution as any).affiliate_token
+          : typeof attrRaw.affiliate_token === 'string'
+            ? attrRaw.affiliate_token
             : undefined,
       t:
         typeof req.query.t === 'string'
           ? req.query.t
-          : typeof (body.attribution as any)?.t === 'string'
-            ? (body.attribution as any).t
+          : typeof attrRaw.t === 'string'
+            ? attrRaw.t
+            : undefined,
+      sidc:
+        typeof req.query.sidc === 'string'
+          ? req.query.sidc
+          : typeof attrRaw.sidc === 'string'
+            ? attrRaw.sidc
             : undefined,
       sidi:
         typeof req.query.sidi === 'string'
           ? req.query.sidi
-          : typeof (body.attribution as any)?.sidi === 'string'
-            ? (body.attribution as any).sidi
+          : typeof attrRaw.sidi === 'string'
+            ? attrRaw.sidi
             : undefined,
       ca:
         typeof req.query.ca === 'string'
           ? req.query.ca
-          : typeof (body.attribution as any)?.ca === 'string'
-            ? (body.attribution as any).ca
+          : typeof attrRaw.ca === 'string'
+            ? attrRaw.ca
             : undefined,
       utm_source:
         typeof req.query.utm_source === 'string'
           ? req.query.utm_source
-          : typeof (body.attribution as any)?.utm_source === 'string'
-            ? (body.attribution as any).utm_source
+          : typeof attrRaw.utm_source === 'string'
+            ? attrRaw.utm_source
             : undefined,
       utm_medium:
         typeof req.query.utm_medium === 'string'
           ? req.query.utm_medium
-          : typeof (body.attribution as any)?.utm_medium === 'string'
-            ? (body.attribution as any).utm_medium
+          : typeof attrRaw.utm_medium === 'string'
+            ? attrRaw.utm_medium
             : undefined,
       utm_campaign:
         typeof req.query.utm_campaign === 'string'
           ? req.query.utm_campaign
-          : typeof (body.attribution as any)?.utm_campaign === 'string'
-            ? (body.attribution as any).utm_campaign
+          : typeof attrRaw.utm_campaign === 'string'
+            ? attrRaw.utm_campaign
             : undefined,
     };
 
@@ -1034,7 +769,6 @@ export async function createApp(): Promise<express.Express> {
       userId: claims?.userId,
       action,
       destination,
-      callbackPath,
       attribution,
     });
 
@@ -1048,8 +782,8 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
 
-    if (init.txCookieToken) {
-      setOAuthTxCookie(res, req, init.txCookieToken);
+    if (init.browserBindSecret) {
+      setOAuthBindCookie(res, req, init.browserBindSecret);
     }
 
     if (req.query.redirect === '1') {
@@ -1069,69 +803,70 @@ export async function createApp(): Promise<express.Express> {
 
   app.get('/api/deriv/oauth/start', rateLimit(30, 60_000), handleOAuthStart);
   app.post('/api/deriv/oauth/start', rateLimit(30, 60_000), handleOAuthStart);
-  app.get('/api/auth/deriv/login', rateLimit(30, 60_000), handleOAuthStart);
-  app.post('/api/auth/deriv/login', rateLimit(30, 60_000), handleOAuthStart);
-  app.get('/api/auth/url', rateLimit(30, 60_000), handleOAuthStart);
-  app.get('/auth/deriv/start', rateLimit(30, 60_000), handleOAuthStart);
 
-  const handleOAuthCallback = async (req: AuthedRequest, res: Response) => {
+  app.get('/api/auth/deriv/callback', async (req: AuthedRequest, res: Response) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
-    const oauthErrorDesc = typeof req.query.error_description === 'string' ? req.query.error_description : '';
     const origin = getRequestOrigin(req);
     const cookies = parseCookies(req);
-    const cookieTxToken = cookies[OAUTH_TX_COOKIE];
-
-    clearOAuthTxCookie(res, req);
+    const browserBindSecret = cookies[OAUTH_BIND_COOKIE];
+    const existingSessionId = getPresentedSessionId(req) || undefined;
 
     if (oauthError) {
-      res
-        .status(200)
-        .type('html')
-        .send(
-          renderOAuthPopupHtml({
-            success: false,
-            message: oauthErrorDesc || `Deriv authorization cancelled (${oauthError}).`,
-            destination: '/app/connections',
-            targetOrigin: origin,
-          })
-        );
+      clearOAuthBindCookie(res, req);
+      const cid = generateId('oauth');
+      store.addOAuthAttempt({
+        correlationId: cid,
+        action: 'connect',
+        stage: 'FAILED',
+        success: false,
+        errorCode: oauthError.slice(0, 64),
+        errorMessage: 'Deriv returned an authorization error on callback.',
+        redirectUri: getDerivOAuthConfig(origin).redirectUri,
+        createdAt: new Date().toISOString(),
+      });
+      res.redirect(
+        302,
+        `/auth/error?code=${encodeURIComponent(oauthError.slice(0, 64))}&cid=${encodeURIComponent(cid)}`
+      );
       return;
     }
 
     if (!code || !state) {
-      res
-        .status(200)
-        .type('html')
-        .send(
-          renderOAuthPopupHtml({
-            success: false,
-            message: 'Missing Deriv authorization code or state parameter. Please initiate connection again from QUANTIS.',
-            destination: '/app/connections',
-            targetOrigin: origin,
-          })
-        );
+      clearOAuthBindCookie(res, req);
+      const cid = generateId('oauth');
+      res.redirect(302, `/auth/error?code=MISSING_PARAMS&cid=${encodeURIComponent(cid)}`);
       return;
     }
 
     try {
-      const claims = extractSession(req);
+      const existingSession = existingSessionId
+        ? await store.validateSessionAsync(existingSessionId)
+        : null;
+      const ipHash = req.ip ? sha256Hex(req.ip).slice(0, 32) : null;
+      const uaRaw = req.headers['user-agent'];
+      const userAgentHash =
+        typeof uaRaw === 'string' && uaRaw ? sha256Hex(uaRaw).slice(0, 32) : null;
+
       const result = await exchangeDerivAuthorizationCode({
         code,
         state,
         origin,
-        fallbackUserId: claims?.userId,
-        cookieTxToken,
+        browserBindSecret,
+        existingSessionId: existingSession?.id,
+        fallbackUserId: existingSession?.userId,
+        ipHash,
+        userAgentHash,
       });
 
-      if (!claims || claims.userId !== result.userId) {
-        const { accessToken } = buildUserSessionBundle(result.user);
-        setSessionCookie(res, req, accessToken);
-      }
+      clearOAuthBindCookie(res, req);
+      setSessionCookie(res, req, result.session.id, result.session.expiresAt);
 
-      const finalDestination =
-        result.destination || (result.isNewUser || result.action === 'signup' ? '/app' : '/app/connections');
+      const finalDestination = sanitizeDestinationPath(
+        result.destination,
+        result.isNewUser || result.action === 'signup' ? '/app' : '/app/connections'
+      );
 
       logger.info('Deriv OAuth connected successfully', {
         userId: result.userId,
@@ -1140,52 +875,24 @@ export async function createApp(): Promise<express.Express> {
         accountsCount: result.connection.accounts.length,
         correlationId: result.correlationId,
         action: result.action,
+        idempotentReplay: result.idempotentReplay,
       });
 
-      res
-        .status(200)
-        .type('html')
-        .send(
-          renderOAuthPopupHtml({
-            success: true,
-            message: `Connected ${result.connection.accounts.length} Deriv account(s). Active: ${result.connection.activeLoginId || 'Verified'}.`,
-            destination: finalDestination,
-            activeLoginId: result.connection.activeLoginId,
-            correlationId: result.correlationId,
-            targetOrigin: result.origin || origin,
-          })
-        );
+      res.redirect(302, finalDestination);
     } catch (err: unknown) {
+      clearOAuthBindCookie(res, req);
+      const errCode = err instanceof DerivOAuthFlowError ? err.code : 'OAUTH_CALLBACK_FAILED';
+      const cid = err instanceof DerivOAuthFlowError ? err.correlationId : generateId('oauth');
       logger.error('Deriv OAuth callback verification failed', {
+        code: errCode,
+        correlationId: cid,
         error: err instanceof Error ? err.message : 'Unknown OAuth error',
       });
-      res
-        .status(200)
-        .type('html')
-        .send(
-          renderOAuthPopupHtml({
-            success: false,
-            message: err instanceof Error ? err.message : 'Deriv OAuth verification failed.',
-            destination: '/app/connections',
-            targetOrigin: origin,
-          })
-        );
+      res.redirect(
+        302,
+        `/auth/error?code=${encodeURIComponent(errCode)}&cid=${encodeURIComponent(cid)}`
+      );
     }
-  };
-
-  app.get('/api/auth/deriv/callback', handleOAuthCallback);
-  app.get('/api/deriv/callback', handleOAuthCallback);
-  app.get('/auth/deriv/callback', handleOAuthCallback);
-  app.get('/callback', handleOAuthCallback);
-  app.get('/auth/callback', (req: AuthedRequest, res: Response, next: NextFunction) => {
-    if (req.query.code || req.query.state || req.query.error) {
-      return handleOAuthCallback(req, res);
-    }
-    if (process.env.VERCEL) {
-      res.redirect('/app/connections');
-      return;
-    }
-    return next();
   });
 
   app.get('/api/deriv/connection', requireAuth, (req: AuthedRequest, res) => {
@@ -1196,7 +903,6 @@ export async function createApp(): Promise<express.Express> {
       connection: getSafeDerivConnection(req.auth!.userId, origin),
       oauthConfig: {
         activeRedirectUri: cfg.redirectUri,
-        registeredCallbacks: cfg.registeredCallbacks,
         scopes: cfg.scopes,
         droppedLegacyScopes: cfg.droppedLegacyScopes,
         tokenEndpointAuthMethod: cfg.tokenEndpointAuthMethod,
@@ -1211,45 +917,62 @@ export async function createApp(): Promise<express.Express> {
       const connection = await syncDerivConnectionAccounts(req.auth!.userId);
       res.json({ connection });
     } catch (err: unknown) {
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({
+          error: err.message,
+          code: 'REQUIRES_REAUTHORIZATION',
+          connection: getSafeDerivConnection(req.auth!.userId, getRequestOrigin(req)),
+        });
+        return;
+      }
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to sync Deriv accounts.' });
     }
   });
 
   app.get('/api/deriv/balance', requireAuth, rateLimit(60, 60_000), async (req: AuthedRequest, res) => {
     const userId = req.auth!.userId;
-    const cached = getCachedDerivBalance(userId);
-    if (cached) {
-      res.json({
-        balance: cached.balance,
-        currency: cached.currency,
-        activeLoginId: cached.activeLoginId,
-        accountType: cached.accountType,
-        accounts: cached.accounts,
-        lastSyncedAt: cached.lastSyncedAt,
-        cached: true,
+    const currentConn = getSafeDerivConnection(userId, getRequestOrigin(req));
+    if (!currentConn.connected) {
+      const isReauth =
+        currentConn.status === 'REQUIRES_REAUTHORIZATION' || currentConn.status === 'EXPIRED';
+      res.status(isReauth ? 401 : 400).json({
+        error: isReauth
+          ? 'Deriv authorization expired. Please reconnect Deriv.'
+          : 'Deriv account is not connected.',
+        code: isReauth ? 'REQUIRES_REAUTHORIZATION' : 'DERIV_NOT_CONNECTED',
       });
       return;
     }
 
-    const currentConn = getSafeDerivConnection(userId, getRequestOrigin(req));
-    if (!currentConn.connected) {
-      res.status(400).json({ error: 'Deriv account is not connected.', code: 'DERIV_NOT_CONNECTED' });
-      return;
-    }
-
     try {
-      const fresh = await syncDerivConnectionAccounts(userId);
-      const payload = {
-        balance: Number(fresh.balance ?? 0),
-        currency: fresh.currency || 'USD',
-        activeLoginId: fresh.activeLoginId || fresh.primaryLoginId || '',
-        accountType: fresh.accountType || 'real',
-        accounts: fresh.accounts,
-        lastSyncedAt: fresh.lastSyncedAt || new Date().toISOString(),
-      };
-      setCachedDerivBalance(userId, payload);
-      res.json({ ...payload, cached: false });
+      const { payload, cached } = await getOrFetchDerivBalance(userId, async () => {
+        const fresh = await syncDerivConnectionAccounts(userId);
+        return {
+          balance: fresh.balance ?? null,
+          currency: fresh.currency ?? null,
+          activeLoginId: fresh.activeLoginId || fresh.primaryLoginId || '',
+          accountType: fresh.accountType ?? null,
+          accounts: fresh.accounts,
+          lastSyncedAt: fresh.lastSyncedAt || new Date().toISOString(),
+        };
+      });
+      res.json({
+        balance: payload.balance,
+        currency: payload.currency,
+        activeLoginId: payload.activeLoginId,
+        accountType: payload.accountType,
+        accounts: payload.accounts,
+        lastSyncedAt: payload.lastSyncedAt,
+        cached,
+      });
     } catch (err: unknown) {
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({
+          error: err.message,
+          code: 'REQUIRES_REAUTHORIZATION',
+        });
+        return;
+      }
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to fetch Deriv balance.' });
     }
   });
@@ -1448,7 +1171,7 @@ export async function createApp(): Promise<express.Express> {
 
   // --- Market Intelligence, Smart Scan, Signals Lifecycle & Alerts ---
   app.get('/api/intelligence/scanner', async (req: AuthedRequest, res) => {
-    const claims = extractSession(req);
+    const claims = await extractSessionAsync(req);
     const rawSymbols = typeof req.query.symbols === 'string' ? req.query.symbols.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
     const granularity = Math.min(3600, Math.max(60, Number(req.query.granularity || 60)));
     const defaultSymbols = claims ? store.getWatchlist(claims.userId) : undefined;
@@ -1460,7 +1183,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.post('/api/intelligence/smart-scan', rateLimit(25, 60_000), async (req: AuthedRequest, res) => {
-    const claims = extractSession(req);
+    const claims = await extractSessionAsync(req);
     const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : '';
     const symbols = Array.isArray(req.body?.symbols) ? req.body.symbols.map(String) : undefined;
     const granularity = Math.min(3600, Math.max(60, Number(req.body?.granularity || 60)));
@@ -1471,7 +1194,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.get('/api/intelligence/briefing', async (req: AuthedRequest, res) => {
-    const claims = extractSession(req);
+    const claims = await extractSessionAsync(req);
     const briefing = await generateDailyBriefing(claims?.userId);
     res.json({ briefing });
   });
@@ -1533,17 +1256,60 @@ export async function createApp(): Promise<express.Express> {
       stake: z.number().positive(),
       duration: z.number().int().positive(),
       durationUnit: z.enum(['t', 's', 'm']),
-      currency: z.string().min(2).max(6).default('USD'),
+      currency: z.string().min(2).max(6).optional(),
+      accountLoginId: z.string().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid proposal parameters.' });
       return;
     }
+
+    const userId = req.auth!.userId;
+    const conn = getSafeDerivConnection(userId, getRequestOrigin(req));
+    if (!conn.connected) {
+      const isReauth =
+        conn.status === 'REQUIRES_REAUTHORIZATION' || conn.status === 'EXPIRED';
+      res.status(isReauth ? 401 : 400).json({
+        error: isReauth
+          ? 'Deriv authorization expired. Please reconnect Deriv.'
+          : 'Connect your Deriv account to preview live authenticated quotes.',
+        code: isReauth ? 'REQUIRES_REAUTHORIZATION' : 'DERIV_NOT_CONNECTED',
+      });
+      return;
+    }
+
+    const account = parsed.data.accountLoginId
+      ? conn.accounts.find((a) => a.loginId === parsed.data.accountLoginId)
+      : conn.accounts.find((a) => a.loginId === conn.activeLoginId);
+
+    if (!account) {
+      res.status(400).json({ error: 'Target Deriv account not found on your connection.', code: 'INVALID_ACCOUNT' });
+      return;
+    }
+    if ((account.accountType !== 'demo' && account.accountType !== 'real') || !account.currency) {
+      res.status(400).json({ error: 'Account type or currency unavailable from Deriv. Sync accounts and retry.' });
+      return;
+    }
+
     try {
-      const proposal = await derivGateway.getPriceProposal(parsed.data);
+      const proposal = await derivGateway.getAuthenticatedPriceProposal({
+        userId,
+        accountLoginId: account.loginId,
+        accountMode: account.accountType,
+        symbol: parsed.data.symbol,
+        contractType: parsed.data.contractType,
+        stake: parsed.data.stake,
+        duration: parsed.data.duration,
+        durationUnit: parsed.data.durationUnit,
+        currency: parsed.data.currency || account.currency,
+      });
       res.json({ proposal });
     } catch (err: unknown) {
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
+        return;
+      }
       res.status(503).json({ error: err instanceof Error ? err.message : 'Unable to fetch proposal from Deriv.' });
     }
   });
@@ -1556,6 +1322,7 @@ export async function createApp(): Promise<express.Express> {
       duration: z.number().int().positive(),
       durationUnit: z.enum(['t', 's', 'm']),
       accountLoginId: z.string().optional(),
+      strategyId: z.string().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1566,7 +1333,14 @@ export async function createApp(): Promise<express.Express> {
     const userId = req.auth!.userId;
     const conn = getSafeDerivConnection(userId);
     if (!conn.connected) {
-      res.status(400).json({ error: 'Connect your Deriv account before executing trades.', code: 'DERIV_NOT_CONNECTED' });
+      const isReauth =
+        conn.status === 'REQUIRES_REAUTHORIZATION' || conn.status === 'EXPIRED';
+      res.status(isReauth ? 401 : 400).json({
+        error: isReauth
+          ? 'Deriv authorization expired. Reconnect via Deriv before executing trades.'
+          : 'Connect your Deriv account before executing trades.',
+        code: isReauth ? 'REQUIRES_REAUTHORIZATION' : 'DERIV_NOT_CONNECTED',
+      });
       return;
     }
 
@@ -1578,6 +1352,19 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({
         error: 'Target Deriv account not found on your authorized connection.',
         code: 'INVALID_ACCOUNT',
+      });
+      return;
+    }
+
+    if (
+      (account.accountType !== 'demo' && account.accountType !== 'real') ||
+      account.balance === null ||
+      !Number.isFinite(account.balance) ||
+      !account.currency
+    ) {
+      res.status(400).json({
+        error: 'Live balance, currency, or account type is unavailable for this account. Sync accounts and retry.',
+        code: 'ACCOUNT_METADATA_UNAVAILABLE',
       });
       return;
     }
@@ -1601,6 +1388,7 @@ export async function createApp(): Promise<express.Express> {
       const exec = await derivGateway.executeContractOrder({
         userId,
         accountLoginId: account.loginId,
+        accountMode: account.accountType,
         symbol: parsed.data.symbol,
         contractType: parsed.data.contractType,
         stake: parsed.data.stake,
@@ -1619,13 +1407,18 @@ export async function createApp(): Promise<express.Express> {
       const trade = store.saveTrade({
         id: generateId('trd'),
         userId,
+        strategyId: parsed.data.strategyId,
         accountLoginId: account.loginId,
         accountMode: account.accountType,
         symbol: parsed.data.symbol,
         contractType: parsed.data.contractType,
         contractId: exec.contractId,
         transactionRef: exec.transactionRef,
-        stake: exec.buyPrice,
+        stake: parsed.data.stake,
+        buyPrice: exec.buyPrice,
+        currency: account.currency,
+        markupPct: exec.markupPct,
+        markupEstimate: exec.markupEstimate,
         payout: exec.payout,
         profit: 0,
         entrySpot: exec.entrySpot,
@@ -1647,13 +1440,25 @@ export async function createApp(): Promise<express.Express> {
         action: 'MANUAL_TRADE_EXECUTED',
         resourceType: 'trade',
         resourceId: trade.id,
-        metadata: { symbol: trade.symbol, stake: trade.stake, accountMode: trade.accountMode },
+        metadata: {
+          symbol: trade.symbol,
+          stake: trade.stake,
+          buyPrice: trade.buyPrice,
+          currency: trade.currency,
+          accountMode: trade.accountMode,
+          markupPct: trade.markupPct,
+          markupEstimate: trade.markupEstimate,
+        },
       });
 
       invalidateDerivBalanceCache(userId);
       syncDerivConnectionAccounts(userId).catch(() => {});
       res.status(201).json({ trade });
     } catch (err: unknown) {
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
+        return;
+      }
       res.status(502).json({ error: err instanceof Error ? err.message : 'Deriv rejected trade execution.' });
     }
   });
@@ -2031,107 +1836,186 @@ export async function createApp(): Promise<express.Express> {
     res.json({ events: store.listRiskEvents(req.auth!.userId) });
   });
 
-  // --- Financial Wallet, Deposits, Withdrawals, Transfers, Statements ---
-  app.get('/api/wallet/summary', requireAuth, (req: AuthedRequest, res) => {
-    const user = store.findUserById(req.auth!.userId);
-    const accounts = getWalletSummaryForUser(req.auth!.userId);
-    const activeCurrency = accounts[0]?.currency || 'USD';
-    const eligibleMethods = getEligibleFundingMethods(user?.country || 'KE', activeCurrency);
-    const cashierUrls: Record<string, { deposit: string; withdrawal: string; transfer: string }> = {};
-    for (const acc of accounts) {
-      cashierUrls[acc.accountLoginId] = {
-        deposit: resolveCashierHandoffUrl(acc.accountLoginId, 'deposit'),
-        withdrawal: resolveCashierHandoffUrl(acc.accountLoginId, 'withdrawal'),
-        transfer: resolveCashierHandoffUrl(acc.accountLoginId, 'transfer'),
-      };
+  // --- Deriv Wallet REST v1, Cashier Handoff & Optional Transfers ---
+  app.get('/api/wallet/summary', requireAuth, async (req: AuthedRequest, res) => {
+    const userId = req.auth!.userId;
+    const accounts = getWalletSummaryForUser(userId);
+    const cashierLinks = getCashierLinks();
+    const conn = getSafeDerivConnection(userId, getRequestOrigin(req));
+    const paymentScopeGranted = conn.scopes.includes('payment');
+    const forceRefresh = req.query.refresh === '1';
+
+    let wallets: Awaited<ReturnType<typeof fetchDerivWallets>>['wallets'] = [];
+    let walletsCached = false;
+    let walletsError: string | null = null;
+
+    if (conn.connected && paymentScopeGranted) {
+      try {
+        const wRes = await fetchDerivWallets(userId, { forceRefresh });
+        wallets = wRes.wallets;
+        walletsCached = wRes.cached;
+      } catch (err: unknown) {
+        if (err instanceof DerivApiAuthError) {
+          walletsError = 'REQUIRES_REAUTHORIZATION';
+        } else {
+          walletsError = err instanceof Error ? err.message : 'Unable to fetch Deriv wallets.';
+        }
+      }
+    } else if (conn.status === 'REQUIRES_REAUTHORIZATION' || conn.status === 'EXPIRED') {
+      walletsError = 'REQUIRES_REAUTHORIZATION';
     }
+
     res.json({
       accounts,
-      eligibleMethods,
-      cashierUrls,
-      country: user?.country || 'KE',
+      cashierLinks,
+      wallets,
+      walletsCached,
+      walletsError,
+      paymentScopeGranted,
+      transfersEnabled: isWalletTransfersEnabled(),
     });
   });
 
-  const walletOpSchema = z.object({
-    accountLoginId: z.string().min(1),
-    method: z.string().min(2),
-    currency: z.string().min(2).max(6).default('USD'),
-    amount: z.number().positive(),
-    idempotencyKey: z.string().min(6).max(120),
-    note: z.string().max(240).optional(),
+  app.get('/api/wallet/transactions', requireAuth, async (req: AuthedRequest, res) => {
+    const walletType = typeof req.query.walletType === 'string' ? req.query.walletType : 'main';
+    const currency = typeof req.query.currency === 'string' ? req.query.currency : undefined;
+    const startDateTime = typeof req.query.startDateTime === 'string' ? req.query.startDateTime : undefined;
+    const endDateTime = typeof req.query.endDateTime === 'string' ? req.query.endDateTime : undefined;
+    const perPageRaw = req.query.perPage !== undefined ? Number(req.query.perPage) : undefined;
+    const pageCursor = typeof req.query.pageCursor === 'string' ? req.query.pageCursor : undefined;
+    const forceRefresh = req.query.refresh === '1';
+
+    try {
+      const result = await fetchDerivWalletTransactions(req.auth!.userId, {
+        walletType,
+        currency,
+        startDateTime,
+        endDateTime,
+        perPage: Number.isFinite(perPageRaw) ? perPageRaw : undefined,
+        pageCursor,
+        forceRefresh,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to load wallet transactions.' });
+    }
   });
 
-  app.post('/api/wallet/deposit', requireAuth, (req: AuthedRequest, res) => {
-    const parsed = walletOpSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid deposit request.' });
+  app.get('/api/wallet/export', requireAuth, async (req: AuthedRequest, res) => {
+    const walletType = typeof req.query.walletType === 'string' ? req.query.walletType : 'main';
+    try {
+      const csv = await exportTransactionsCsv(req.auth!.userId, walletType);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="quantis-wallet-${walletType}.csv"`);
+      res.send(csv);
+    } catch (err: unknown) {
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to export wallet transactions.' });
+    }
+  });
+
+  app.get('/api/wallet/exchange-rate', requireAuth, async (req: AuthedRequest, res) => {
+    if (!isWalletTransfersEnabled()) {
+      res.status(403).json({ error: 'Own-account wallet transfers are disabled on this deployment.' });
+      return;
+    }
+    const sourceCurrency = String(req.query.sourceCurrency || '').trim();
+    const destinationCurrency = String(req.query.destinationCurrency || '').trim();
+    if (!sourceCurrency || !destinationCurrency) {
+      res.status(400).json({ error: 'sourceCurrency and destinationCurrency are required.' });
       return;
     }
     try {
-      const result = createFinancialRequest({
-        userId: req.auth!.userId,
-        txType: 'DEPOSIT',
-        ...parsed.data,
+      const rate = await fetchDerivExchangeRate(req.auth!.userId, {
+        sourceCurrency,
+        destinationCurrency,
       });
-      res.status(result.deduplicated ? 200 : 201).json(result);
+      res.json(rate);
     } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to initiate deposit.' });
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to fetch exchange rate.' });
     }
   });
 
-  app.post('/api/wallet/withdraw', requireAuth, (req: AuthedRequest, res) => {
-    const parsed = walletOpSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid withdrawal request.' });
+  const transferPayloadSchema = z.object({
+    requestId: z.string().min(4).max(120).optional(),
+    fromAccount: z.string().min(1).max(64),
+    toAccount: z.string().min(1).max(64),
+    amount: z.union([z.number().positive(), z.string().regex(/^\d+(\.\d+)?$/)]),
+    currency: z.string().min(2).max(10),
+    destinationCurrency: z.string().min(2).max(10).optional(),
+    rateToken: z.string().min(1).optional(),
+    platformTransfer: z.boolean().optional(),
+  });
+
+  app.post('/api/wallet/transfers/validate', requireAuth, async (req: AuthedRequest, res) => {
+    if (!isWalletTransfersEnabled()) {
+      res.status(403).json({ error: 'Own-account wallet transfers are disabled on this deployment.' });
       return;
     }
-    try {
-      const result = createFinancialRequest({
-        userId: req.auth!.userId,
-        txType: 'WITHDRAWAL',
-        ...parsed.data,
-      });
-      res.status(result.deduplicated ? 200 : 201).json(result);
-    } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to initiate withdrawal.' });
-    }
-  });
-
-  app.post('/api/wallet/transfer', requireAuth, (req: AuthedRequest, res) => {
-    const parsed = walletOpSchema.safeParse(req.body);
+    const parsed = transferPayloadSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transfer request.' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transfer validation payload.' });
       return;
     }
+    if (parsed.data.amount === undefined) {
+      res.status(400).json({ error: 'Transfer amount is required.' });
+      return;
+    }
+    const transferPayload = {
+      ...parsed.data,
+      amount: parsed.data.amount,
+    };
     try {
-      const result = createFinancialRequest({
-        userId: req.auth!.userId,
-        txType: 'TRANSFER',
-        ...parsed.data,
-      });
-      res.status(result.deduplicated ? 200 : 201).json(result);
+      const result = await validateDerivTransfer(req.auth!.userId, transferPayload);
+      res.json(result);
     } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to initiate transfer.' });
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Transfer validation failed.' });
     }
   });
 
-  app.get('/api/transactions', requireAuth, (req: AuthedRequest, res) => {
-    let items = store.listFinancialTransactions(req.auth!.userId);
-    if (typeof req.query.txType === 'string' && req.query.txType !== 'ALL') {
-      items = items.filter((t) => t.txType === req.query.txType);
+  app.post('/api/wallet/transfers', requireAuth, rateLimit(20, 60_000), async (req: AuthedRequest, res) => {
+    if (!isWalletTransfersEnabled()) {
+      res.status(403).json({ error: 'Own-account wallet transfers are disabled on this deployment.' });
+      return;
     }
-    if (typeof req.query.status === 'string' && req.query.status !== 'ALL') {
-      items = items.filter((t) => t.status === req.query.status);
+    const parsed = transferPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transfer payload.' });
+      return;
     }
-    res.json({ transactions: items });
-  });
-
-  app.get('/api/statements/export', requireAuth, (req: AuthedRequest, res) => {
-    const csv = exportTransactionsCsv(req.auth!.userId);
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="quantis-statement.csv"');
-    res.send(csv);
+    if (parsed.data.amount === undefined) {
+      res.status(400).json({ error: 'Transfer amount is required.' });
+      return;
+    }
+    const transferPayload = {
+      ...parsed.data,
+      amount: parsed.data.amount,
+    };
+    try {
+      const result = await executeDerivTransfer(req.auth!.userId, transferPayload);
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Transfer execution failed.' });
+    }
   });
 
   // --- Journal ---
@@ -2228,6 +2112,12 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --- Support Tickets ---
+  const resolveSenderLabel = (userId: string): string => {
+    const u = store.findUserById(userId);
+    const conn = getSafeDerivConnection(userId);
+    return u?.fullName || conn.activeLoginId || userId;
+  };
+
   app.get('/api/support/tickets', requireAuth, (req: AuthedRequest, res) => {
     res.json({ tickets: store.listSupportTickets(req.auth!.userId) });
   });
@@ -2256,7 +2146,7 @@ export async function createApp(): Promise<express.Express> {
         {
           id: generateId('msg'),
           senderRole: req.auth!.role,
-          senderEmail: req.auth!.email || req.auth!.userId,
+          senderLabel: resolveSenderLabel(req.auth!.userId),
           body: parsed.data.message,
           createdAt: now,
         },
@@ -2280,7 +2170,7 @@ export async function createApp(): Promise<express.Express> {
         {
           id: generateId('msg'),
           senderRole: req.auth!.role,
-          senderEmail: req.auth!.email || req.auth!.userId,
+          senderLabel: resolveSenderLabel(req.auth!.userId),
           body,
           createdAt: now,
         },
@@ -2340,7 +2230,6 @@ export async function createApp(): Promise<express.Express> {
     const users = store.listUsers();
     const connections = store.listAllDerivConnections();
     const bots = store.listBots();
-    const txs = store.listFinancialTransactions();
     const trades = store.listTrades();
     const tickets = store.listSupportTickets();
     const db = await checkDatabaseReadiness();
@@ -2353,7 +2242,9 @@ export async function createApp(): Promise<express.Express> {
         runningBots: bots.filter((b) => b.state === 'RUNNING').length,
         riskLockedBots: bots.filter((b) => b.state === 'RISK_LOCKED').length,
         totalTrades: trades.length,
-        pendingFinancialTx: txs.filter((t) => t.status === 'PENDING' || t.status === 'PROCESSING').length,
+        realTradesCount: trades.filter((t) => t.accountMode === 'real' && t.status !== 'FAILED').length,
+        configuredMarkupPct: getConfiguredMarkupPct(),
+        schemaMismatchesCount: getSchemaMismatchDiagnostics().totalMismatches,
         openSupportTickets: tickets.filter((t) => t.status === 'OPEN' || t.status === 'IN_PROGRESS').length,
       },
       database: db,
@@ -2456,22 +2347,58 @@ export async function createApp(): Promise<express.Express> {
     res.json({ subscriptions: store.listAllSubscriptions() });
   });
 
-  app.get('/api/admin/transactions', adminGuard, (_req, res) => {
-    res.json({ transactions: store.listFinancialTransactions() });
+  // --- Admin App Markup & Commissions Analytics ---
+  app.get('/api/admin/commissions', adminGuard, async (req, res) => {
+    const fromDate = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim().slice(0, 10) : undefined;
+    const toDate = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim().slice(0, 10) : undefined;
+    const statistics = await store.listMarkupStatisticsAsync(fromDate, toDate);
+    const report = buildCommissionsReport({
+      trades: store.listTrades(),
+      statistics,
+      fromDate,
+      toDate,
+    });
+    res.json(report);
   });
 
-  app.post('/api/admin/transactions/:id/status', requireRoles(['ADMIN', 'SUPER_ADMIN']), (req: AuthedRequest, res) => {
+  app.post('/api/admin/commissions/reconcile', requireRoles(['ADMIN', 'SUPER_ADMIN']), async (req: AuthedRequest, res) => {
+    const fromDate = typeof req.body?.from === 'string' && req.body.from.trim() ? req.body.from.trim().slice(0, 10) : undefined;
+    const toDate = typeof req.body?.to === 'string' && req.body.to.trim() ? req.body.to.trim().slice(0, 10) : undefined;
+    const adminConn = store.getDerivConnection(req.auth!.userId);
+    const adminAccessToken =
+      adminConn?.accessToken && adminConn.scopes.includes('application_read')
+        ? adminConn.accessToken
+        : undefined;
+
     try {
-      const tx = transitionFinancialTxStatus({
-        txId: String(req.params.id),
-        actorId: req.auth!.userId,
-        newStatus: req.body?.status,
-        providerReference: req.body?.providerReference,
+      const outcome = await reconcileMarkupStatistics({
+        fromDate,
+        toDate,
+        adminAccessToken,
       });
-      res.json({ transaction: tx });
+      res.json(outcome);
     } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to transition transaction.' });
+      res.status(502).json({
+        reconciled: false,
+        error: err instanceof Error ? err.message : 'Unable to reconcile Deriv markup statistics.',
+      });
     }
+  });
+
+  app.get('/api/admin/commissions/export', adminGuard, async (req, res) => {
+    const fromDate = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim().slice(0, 10) : undefined;
+    const toDate = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim().slice(0, 10) : undefined;
+    const statistics = await store.listMarkupStatisticsAsync(fromDate, toDate);
+    const report = buildCommissionsReport({
+      trades: store.listTrades(),
+      statistics,
+      fromDate,
+      toDate,
+    });
+    const csv = exportCommissionsCsv(report);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="quantis-commissions-report.csv"');
+    res.send(csv);
   });
 
   app.get('/api/admin/audit', adminGuard, (_req, res) => {
@@ -2496,7 +2423,7 @@ export async function createApp(): Promise<express.Express> {
         {
           id: generateId('msg'),
           senderRole: req.auth!.role,
-          senderEmail: req.auth!.email || req.auth!.userId,
+          senderLabel: resolveSenderLabel(req.auth!.userId),
           body,
           createdAt: now,
         },
@@ -2522,20 +2449,25 @@ export async function createApp(): Promise<express.Express> {
         stripeConfigured: Boolean(process.env.STRIPE_SECRET_KEY),
         emailConfigured: notif.emailConfigured,
         telegramConfigured: notif.telegramConfigured,
+        ownerPatConfigured: Boolean(process.env.DERIV_OWNER_PAT?.trim()),
+        walletTransfersEnabled: isWalletTransfersEnabled(),
+        configuredMarkupPct: getConfiguredMarkupPct(),
       },
       feed: derivGateway.getStatus(),
+      schemaMismatches: getSchemaMismatchDiagnostics(),
     });
   });
 
-  app.get('/api/admin/diagnostics', adminGuard, (_req, res) => {
+  app.get('/api/admin/diagnostics', adminGuard, async (_req, res) => {
     const users = store.listUsers();
     const bots = store.listBots();
     const attributions = store.listAllAttributions();
-    const attempts = store.listOAuthAttempts().slice(0, 50);
+    const attempts = await store.listOAuthAttemptsAsync(50);
     const totalAiUsedToday = users.reduce((sum, u) => sum + store.getAiUsage(u.id), 0);
 
     res.json({
       oauthAttempts: attempts,
+      schemaMismatches: getSchemaMismatchDiagnostics(),
       attributionsSummary: {
         totalAttributedUsers: attributions.length,
         partnerSignupsInitiated: attributions.filter((a) => a.derivPartnerReferral?.status === 'INITIATED').length,
@@ -2634,9 +2566,11 @@ async function startServer() {
   let signalEvalRunning = false;
   let alertEvalRunning = false;
   let cleanupRunning = false;
+  let markupReconcileRunning = false;
   let signalTimer: ReturnType<typeof setInterval> | null = null;
   let alertTimer: ReturnType<typeof setInterval> | null = null;
   let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+  let markupReconcileTimer: ReturnType<typeof setInterval> | null = null;
   let loopsActive = false;
 
   const startLeaderLoops = () => {
@@ -2687,6 +2621,21 @@ async function startServer() {
       }
     }, 10 * 60_000);
     cleanupTimer.unref?.();
+
+    if (process.env.DERIV_OWNER_PAT?.trim()) {
+      markupReconcileTimer = setInterval(async () => {
+        if (markupReconcileRunning) return;
+        markupReconcileRunning = true;
+        try {
+          await reconcileMarkupStatistics();
+        } catch {
+          // non-blocking markup reconciliation tick
+        } finally {
+          markupReconcileRunning = false;
+        }
+      }, 60 * 60_000);
+      markupReconcileTimer.unref?.();
+    }
   };
 
   const stopLeaderLoops = () => {
@@ -2703,6 +2652,10 @@ async function startServer() {
     if (cleanupTimer) {
       clearInterval(cleanupTimer);
       cleanupTimer = null;
+    }
+    if (markupReconcileTimer) {
+      clearInterval(markupReconcileTimer);
+      markupReconcileTimer = null;
     }
     botEngine.stopLoop();
     tradeSettler.stopLoop();

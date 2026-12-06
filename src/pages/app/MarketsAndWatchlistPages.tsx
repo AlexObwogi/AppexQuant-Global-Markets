@@ -56,9 +56,9 @@ export function AppMarketsPage() {
         </div>
       </div>
 
-      {symbolsSource === 'FALLBACK' && (
+      {symbolsSource === 'UNAVAILABLE' && (
         <div className="rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 p-3 text-xs text-[#D97706] dark:text-[#F59E0B]">
-          Symbol list unavailable from live Deriv feed — displaying fallback instrument directory.
+          Live Deriv symbol directory unavailable — waiting for Deriv WebSocket active_symbols.
         </div>
       )}
 

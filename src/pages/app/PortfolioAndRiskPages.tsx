@@ -32,7 +32,13 @@ export function PortfolioPage() {
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <StatMetric
           label="Connected Deriv Equity"
-          value={deriv.connected ? `${deriv.balance?.toFixed(2)} ${deriv.currency}` : 'Not connected'}
+          value={
+            deriv.connected
+              ? deriv.balance !== null && deriv.balance !== undefined
+                ? `${deriv.balance.toFixed(2)} ${deriv.currency || ''}`
+                : 'Unavailable'
+              : 'Not connected'
+          }
           subValue={deriv.connected ? `${deriv.accounts.length} account(s) linked` : 'Connect Deriv first'}
         />
         <StatMetric
@@ -63,10 +69,12 @@ export function PortfolioPage() {
                 {deriv.accounts.map((acc) => (
                   <tr key={acc.loginId}>
                     <td className="py-2.5 pr-4 font-mono font-semibold">{acc.loginId}</td>
-                    <td className="py-2.5 pr-4 uppercase font-semibold text-xs">{acc.accountType}</td>
-                    <td className="py-2.5 pr-4 font-mono">{acc.currency}</td>
-                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-semibold">{acc.balance.toFixed(2)}</td>
-                    <td className="py-2.5"><StatusText status={acc.isActive ? 'ACTIVE' : acc.status} /></td>
+                    <td className="py-2.5 pr-4 uppercase font-semibold text-xs">{acc.accountType || 'Unavailable'}</td>
+                    <td className="py-2.5 pr-4 font-mono">{acc.currency || 'Unavailable'}</td>
+                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-semibold">
+                      {acc.balance !== null && acc.balance !== undefined ? acc.balance.toFixed(2) : 'Unavailable'}
+                    </td>
+                    <td className="py-2.5"><StatusText status={acc.isActive ? 'ACTIVE' : acc.status || 'UNKNOWN'} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -132,9 +140,11 @@ export function TradeHistoryPage() {
                   <td className="px-4 py-3 font-mono">{t.contractType}</td>
                   <td className="px-4 py-3 text-xs">{t.executionSource}</td>
                   <td className="px-4 py-3 font-mono text-xs">{t.accountLoginId} ({t.accountMode.toUpperCase()})</td>
-                  <td className="px-4 py-3 text-right font-mono tabular-nums">${t.stake.toFixed(2)}</td>
+                  <td className="px-4 py-3 text-right font-mono tabular-nums">
+                    {t.stake.toFixed(2)} {t.currency || ''}
+                  </td>
                   <td className={`px-4 py-3 text-right font-mono tabular-nums ${t.profit >= 0 ? 'text-[#00B894]' : 'text-[#EF4444]'}`}>
-                    {t.profit >= 0 ? '+' : ''}${t.profit.toFixed(2)}
+                    {t.profit >= 0 ? '+' : ''}{t.profit.toFixed(2)} {t.currency || ''}
                   </td>
                   <td className="px-4 py-3"><StatusText status={t.status} /></td>
                 </tr>

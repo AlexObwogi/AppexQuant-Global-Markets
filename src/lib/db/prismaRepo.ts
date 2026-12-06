@@ -7,11 +7,10 @@ import type {
   BotConfig,
   BotLifecycleState,
   BotRecord,
-  DerivAccountInfo,
   DerivConnectionStatus,
-  FinancialTransactionRecord,
   JournalEntryRecord,
   MarketAlertRule,
+  MarkupStatisticRecord,
   NotificationRecord,
   OAuthAttemptLog,
   PlanId,
@@ -33,6 +32,7 @@ import type {
   StoredAuthUser,
   StoredDerivConnection,
   StoredOAuthTransaction,
+  StoredSession,
   StoredSubscription,
 } from '../../server/store/persistence.ts';
 
@@ -40,37 +40,44 @@ function toJsonInput(value: unknown): Prisma.InputJsonValue {
   return value as Prisma.InputJsonValue;
 }
 
+export function sanitizeStoredUserText(
+  value: string | null | undefined,
+  kind: 'fullName' | 'email' | 'country'
+): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (kind === 'fullName' && trimmed === 'Trader') return null;
+  if (kind === 'country' && trimmed.toUpperCase() === 'GLOBAL') return null;
+  if (kind === 'email' && /^deriv_.*@deriv\.quantis\.app$/i.test(trimmed)) return null;
+  return trimmed;
+}
+
 export async function syncUserToPrisma(user: StoredAuthUser): Promise<void> {
   const prisma = getPrismaClient();
   if (!prisma) return;
   try {
+    const cleanCountry = sanitizeStoredUserText(user.country, 'country');
     await prisma.profile.upsert({
       where: { id: user.id },
       create: {
         id: user.id,
-        email: user.email,
-        fullName: user.fullName,
+        derivSub: user.derivSub ?? null,
+        email: sanitizeStoredUserText(user.email, 'email'),
+        fullName: sanitizeStoredUserText(user.fullName, 'fullName'),
         role: (user.role as 'USER' | 'ADMIN' | 'SUPER_ADMIN' | 'SUPPORT' | 'MODERATOR') || 'USER',
         status: (user.status as 'ACTIVE' | 'SUSPENDED' | 'PENDING_VERIFICATION' | 'DELETED') || 'ACTIVE',
-        emailVerified: user.emailVerified,
-        mfaEnabled: user.mfaEnabled,
-        mfaSecretEncrypted: user.mfaSecretEncrypted ?? null,
-        emailVerificationTokenHash: user.emailVerificationTokenHash ?? null,
-        country: user.country?.slice(0, 8) || 'GLOBAL',
-        passwordHash: user.passwordHash,
+        country: cleanCountry ? cleanCountry.slice(0, 8) : null,
         createdAt: new Date(user.createdAt),
         lastLoginAt: user.lastLoginAt ? new Date(user.lastLoginAt) : null,
       },
       update: {
-        email: user.email,
-        fullName: user.fullName,
+        ...(user.derivSub !== undefined ? { derivSub: user.derivSub } : {}),
+        email: sanitizeStoredUserText(user.email, 'email'),
+        fullName: sanitizeStoredUserText(user.fullName, 'fullName'),
         role: (user.role as 'USER' | 'ADMIN' | 'SUPER_ADMIN' | 'SUPPORT' | 'MODERATOR') || 'USER',
         status: (user.status as 'ACTIVE' | 'SUSPENDED' | 'PENDING_VERIFICATION' | 'DELETED') || 'ACTIVE',
-        emailVerified: user.emailVerified,
-        mfaEnabled: user.mfaEnabled,
-        mfaSecretEncrypted: user.mfaSecretEncrypted ?? null,
-        country: user.country?.slice(0, 8) || 'GLOBAL',
-        passwordHash: user.passwordHash,
+        country: cleanCountry ? cleanCountry.slice(0, 8) : null,
         lastLoginAt: user.lastLoginAt ? new Date(user.lastLoginAt) : undefined,
       },
     });
@@ -165,17 +172,95 @@ export async function saveSubscriptionToPrisma(sub: StoredSubscription): Promise
   }
 }
 
+export async function createSessionInPrisma(session: StoredSession): Promise<void> {
+  const prisma = getPrismaClient();
+  if (!prisma) return;
+  try {
+    await prisma.session.create({
+      data: {
+        id: session.id,
+        userId: session.userId,
+        csrfToken: session.csrfToken,
+        createdAt: new Date(session.createdAt),
+        lastSeenAt: new Date(session.lastSeenAt),
+        expiresAt: new Date(session.expiresAt),
+        ipHash: session.ipHash ?? null,
+        userAgentHash: session.userAgentHash ?? null,
+        revokedAt: session.revokedAt ? new Date(session.revokedAt) : null,
+      },
+    });
+  } catch (err: unknown) {
+    reportPrismaError('Failed to create session in Prisma', err, { userId: session.userId });
+  }
+}
+
+export async function getSessionInPrisma(sid: string): Promise<StoredSession | null> {
+  const prisma = getPrismaClient();
+  if (!prisma) return null;
+  try {
+    const row = await prisma.session.findUnique({ where: { id: sid } });
+    if (!row) return null;
+    return {
+      id: row.id,
+      userId: row.userId,
+      csrfToken: row.csrfToken,
+      createdAt: row.createdAt.toISOString(),
+      lastSeenAt: row.lastSeenAt.toISOString(),
+      expiresAt: row.expiresAt.toISOString(),
+      ipHash: row.ipHash,
+      userAgentHash: row.userAgentHash,
+      revokedAt: row.revokedAt ? row.revokedAt.toISOString() : null,
+    };
+  } catch (err: unknown) {
+    reportPrismaError('Failed reading session from Prisma', err);
+    return null;
+  }
+}
+
+export async function touchSessionInPrisma(sid: string, lastSeenAt: Date): Promise<void> {
+  const prisma = getPrismaClient();
+  if (!prisma) return;
+  try {
+    await prisma.session.updateMany({
+      where: { id: sid, revokedAt: null },
+      data: { lastSeenAt },
+    });
+  } catch (err: unknown) {
+    reportPrismaError('Failed updating session lastSeenAt in Prisma', err);
+  }
+}
+
 export async function revokeSessionInPrisma(sid: string): Promise<void> {
   const prisma = getPrismaClient();
   if (!prisma) return;
   try {
-    await prisma.revokedSession.upsert({
-      where: { sid },
-      create: { sid },
-      update: {},
+    const now = new Date();
+    await Promise.all([
+      prisma.session.updateMany({
+        where: { id: sid, revokedAt: null },
+        data: { revokedAt: now },
+      }),
+      prisma.revokedSession.upsert({
+        where: { sid },
+        create: { sid, revokedAt: now },
+        update: { revokedAt: now },
+      }),
+    ]);
+  } catch (err: unknown) {
+    reportPrismaError('Failed to revoke session in Prisma', err);
+  }
+}
+
+export async function revokeUserSessionsInPrisma(userId: string): Promise<void> {
+  const prisma = getPrismaClient();
+  if (!prisma) return;
+  try {
+    await prisma.session.updateMany({
+      where: { userId, revokedAt: null },
+      data: { revokedAt: new Date() },
     });
   } catch (err: unknown) {
-    reportPrismaError('Failed to revoke session in Prisma', err, { sid });
+    reportPrismaError('Failed revoking user sessions in Prisma', err, { userId });
   }
 }
 
@@ -183,12 +268,55 @@ export async function isSessionRevokedInPrisma(sid: string): Promise<boolean> {
   const prisma = getPrismaClient();
   if (!prisma) return false;
   try {
-    const row = await prisma.revokedSession.findUnique({ where: { sid } });
-    return Boolean(row);
+    const [revokedRow, sessionRow] = await Promise.all([
+      prisma.revokedSession.findUnique({ where: { sid } }),
+      prisma.session.findUnique({ where: { id: sid }, select: { revokedAt: true, expiresAt: true } }),
+    ]);
+    if (revokedRow) return true;
+    if (sessionRow && (sessionRow.revokedAt !== null || sessionRow.expiresAt.getTime() <= Date.now())) {
+      return true;
+    }
+    return false;
   } catch (err: unknown) {
-    reportPrismaError('Failed checking revoked session in Prisma', err, { sid });
+    reportPrismaError('Failed checking revoked session in Prisma', err);
     return false;
   }
+}
+
+function mapPrismaOAuthTx(row: {
+  stateHash: string;
+  correlationId: string;
+  codeVerifier: string;
+  redirectUri: string;
+  origin: string | null;
+  action: string;
+  destination: string;
+  userId: string | null;
+  browserBindHash: string | null;
+  status: string;
+  sessionId: string | null;
+  attribution: unknown;
+  createdAt: Date;
+  expiresAt: Date;
+  completedAt: Date | null;
+}): StoredOAuthTransaction {
+  return {
+    stateHash: row.stateHash,
+    correlationId: row.correlationId,
+    codeVerifier: row.codeVerifier,
+    redirectUri: row.redirectUri,
+    origin: row.origin ?? undefined,
+    action: row.action === 'signup' ? 'signup' : 'connect',
+    destination: row.destination,
+    userId: row.userId ?? undefined,
+    browserBindHash: row.browserBindHash ?? undefined,
+    status: (row.status as StoredOAuthTransaction['status']) || 'PENDING',
+    sessionId: row.sessionId ?? undefined,
+    attribution: (row.attribution as AttributionParams | null) ?? undefined,
+    createdAt: row.createdAt.getTime(),
+    expiresAt: row.expiresAt.getTime(),
+    completedAt: row.completedAt ? row.completedAt.getTime() : undefined,
+  };
 }
 
 export async function saveOAuthTransactionInPrisma(tx: StoredOAuthTransaction): Promise<void> {
@@ -196,13 +324,18 @@ export async function saveOAuthTransactionInPrisma(tx: StoredOAuthTransaction): 
   if (!prisma) return;
   try {
     const now = Date.now();
-    await prisma.oAuthTransaction.deleteMany({
-      where: { expiresAt: { lt: new Date(now) } },
-    }).catch(() => {});
+    await prisma.oAuthTransaction
+      .deleteMany({
+        where: {
+          expiresAt: { lt: new Date(now) },
+        },
+      })
+      .catch(() => {});
+
     await prisma.oAuthTransaction.upsert({
-      where: { state: tx.state },
+      where: { stateHash: tx.stateHash },
       create: {
-        state: tx.state,
+        stateHash: tx.stateHash,
         correlationId: tx.correlationId,
         codeVerifier: tx.codeVerifier,
         redirectUri: tx.redirectUri,
@@ -210,9 +343,13 @@ export async function saveOAuthTransactionInPrisma(tx: StoredOAuthTransaction): 
         action: tx.action,
         destination: tx.destination,
         userId: tx.userId ?? null,
+        browserBindHash: tx.browserBindHash ?? null,
+        status: tx.status || 'PENDING',
+        sessionId: tx.sessionId ?? null,
         attribution: tx.attribution ? toJsonInput(tx.attribution) : Prisma.JsonNull,
         createdAt: new Date(tx.createdAt),
-        expiresAt: new Date(tx.createdAt + 10 * 60 * 1000),
+        expiresAt: new Date(tx.expiresAt || tx.createdAt + 10 * 60 * 1000),
+        completedAt: tx.completedAt ? new Date(tx.completedAt) : null,
       },
       update: {
         codeVerifier: tx.codeVerifier,
@@ -220,7 +357,11 @@ export async function saveOAuthTransactionInPrisma(tx: StoredOAuthTransaction): 
         origin: tx.origin ?? null,
         destination: tx.destination,
         userId: tx.userId ?? null,
-        expiresAt: new Date(tx.createdAt + 10 * 60 * 1000),
+        browserBindHash: tx.browserBindHash ?? null,
+        status: tx.status || 'PENDING',
+        sessionId: tx.sessionId ?? null,
+        expiresAt: new Date(tx.expiresAt || tx.createdAt + 10 * 60 * 1000),
+        completedAt: tx.completedAt ? new Date(tx.completedAt) : null,
       },
     });
   } catch (err: unknown) {
@@ -228,33 +369,72 @@ export async function saveOAuthTransactionInPrisma(tx: StoredOAuthTransaction): 
   }
 }
 
-export async function consumeOAuthTransactionInPrisma(state: string): Promise<StoredOAuthTransaction | null> {
+export type ClaimOAuthTransactionResult =
+  | { outcome: 'NOT_FOUND' }
+  | { outcome: 'EXPIRED'; tx: StoredOAuthTransaction }
+  | { outcome: 'ALREADY_SUCCESS'; tx: StoredOAuthTransaction }
+  | { outcome: 'REPLAY_BLOCKED'; tx: StoredOAuthTransaction }
+  | { outcome: 'CLAIMED'; tx: StoredOAuthTransaction };
+
+export async function claimOAuthTransactionInPrisma(stateHash: string): Promise<ClaimOAuthTransactionResult | null> {
   const prisma = getPrismaClient();
   if (!prisma) return null;
   try {
     return await prisma.$transaction(async (trx) => {
-      const existing = await trx.oAuthTransaction.findUnique({ where: { state } });
-      if (!existing) return null;
-      await trx.oAuthTransaction.delete({ where: { state } });
-      if (existing.expiresAt.getTime() < Date.now()) {
-        return null;
+      const existing = await trx.oAuthTransaction.findUnique({ where: { stateHash } });
+      if (!existing) {
+        return { outcome: 'NOT_FOUND' };
       }
-      return {
-        state: existing.state,
-        correlationId: existing.correlationId,
-        codeVerifier: existing.codeVerifier,
-        redirectUri: existing.redirectUri,
-        origin: existing.origin ?? undefined,
-        action: existing.action === 'signup' ? 'signup' : 'connect',
-        destination: existing.destination,
-        userId: existing.userId ?? undefined,
-        attribution: (existing.attribution as AttributionParams | null) ?? undefined,
-        createdAt: existing.createdAt.getTime(),
-      };
+      const mapped = mapPrismaOAuthTx(existing);
+      if (existing.status === 'SUCCESS') {
+        return { outcome: 'ALREADY_SUCCESS', tx: mapped };
+      }
+      if (existing.status !== 'PENDING') {
+        return { outcome: 'REPLAY_BLOCKED', tx: mapped };
+      }
+      if (existing.expiresAt.getTime() < Date.now()) {
+        await trx.oAuthTransaction.update({
+          where: { stateHash },
+          data: { status: 'FAILED', completedAt: new Date() },
+        });
+        return { outcome: 'EXPIRED', tx: { ...mapped, status: 'FAILED' } };
+      }
+      const res = await trx.oAuthTransaction.updateMany({
+        where: { stateHash, status: 'PENDING' },
+        data: { status: 'PROCESSING' },
+      });
+      if (res.count !== 1) {
+        return { outcome: 'REPLAY_BLOCKED', tx: mapped };
+      }
+      return { outcome: 'CLAIMED', tx: { ...mapped, status: 'PROCESSING' } };
     });
   } catch (err: unknown) {
-    reportPrismaError('Failed to consume OAuth transaction from Prisma', err);
+    reportPrismaError('Failed to claim OAuth transaction in Prisma', err);
     return null;
+  }
+}
+
+export async function completeOAuthTransactionInPrisma(
+  stateHash: string,
+  outcome: { status: 'SUCCESS' | 'FAILED'; sessionId?: string | null; userId?: string | null }
+): Promise<void> {
+  const prisma = getPrismaClient();
+  if (!prisma) return;
+  try {
+    const now = new Date();
+    const replayExpiresAt = outcome.status === 'SUCCESS' ? new Date(now.getTime() + 2 * 60 * 1000) : now;
+    await prisma.oAuthTransaction.updateMany({
+      where: { stateHash },
+      data: {
+        status: outcome.status,
+        sessionId: outcome.sessionId ?? null,
+        ...(outcome.userId ? { userId: outcome.userId } : {}),
+        completedAt: now,
+        expiresAt: replayExpiresAt,
+      },
+    });
+  } catch (err: unknown) {
+    reportPrismaError('Failed completing OAuth transaction in Prisma', err);
   }
 }
 
@@ -317,6 +497,31 @@ export async function saveOAuthAttemptInPrisma(attempt: OAuthAttemptLog): Promis
     });
   } catch (err: unknown) {
     reportPrismaError('Failed to save OAuth attempt to Prisma', err);
+  }
+}
+
+export async function fetchLatestOAuthAttemptsFromPrisma(limit = 50): Promise<OAuthAttemptLog[]> {
+  const prisma = getPrismaClient();
+  if (!prisma) return [];
+  try {
+    const rows = await prisma.oAuthAttempt.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: Math.min(200, Math.max(1, limit)),
+    });
+    return rows.map((r) => ({
+      correlationId: r.correlationId,
+      userId: r.userId ?? undefined,
+      action: r.action === 'signup' ? 'signup' : 'connect',
+      stage: r.stage as OAuthAttemptLog['stage'],
+      success: r.success,
+      errorCode: r.errorCode ?? undefined,
+      errorMessage: r.errorMessage ?? undefined,
+      redirectUri: r.redirectUri,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  } catch (err: unknown) {
+    reportPrismaError('Failed fetching OAuth attempts from Prisma', err);
+    return [];
   }
 }
 
@@ -648,6 +853,7 @@ export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
         id: trade.id,
         userId: trade.userId,
         botId: trade.botId ?? null,
+        strategyId: trade.strategyId ?? null,
         accountLoginId: trade.accountLoginId,
         accountMode: trade.accountMode,
         symbol: trade.symbol,
@@ -655,6 +861,10 @@ export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
         contractId: trade.contractId ?? null,
         transactionRef: trade.transactionRef ?? null,
         stake: trade.stake,
+        buyPrice: trade.buyPrice ?? null,
+        currency: trade.currency ?? null,
+        markupPct: trade.markupPct ?? null,
+        markupEstimate: trade.markupEstimate ?? null,
         payout: trade.payout,
         profit: trade.profit,
         entrySpot: trade.entrySpot ?? null,
@@ -668,6 +878,10 @@ export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
       update: {
         payout: trade.payout,
         profit: trade.profit,
+        buyPrice: trade.buyPrice ?? undefined,
+        currency: trade.currency ?? undefined,
+        markupPct: trade.markupPct ?? undefined,
+        markupEstimate: trade.markupEstimate ?? undefined,
         exitSpot: trade.exitSpot ?? null,
         status: trade.status,
         expiresAt: trade.expiresAt ? new Date(trade.expiresAt) : undefined,
@@ -695,6 +909,7 @@ export async function settleTradeInPrisma(
         status: trade.status,
         payout: trade.payout,
         profit: trade.profit,
+        ...(trade.markupEstimate !== undefined ? { markupEstimate: trade.markupEstimate } : {}),
         exitSpot: trade.exitSpot ?? null,
         settledAt: trade.settledAt ? new Date(trade.settledAt) : null,
       },
@@ -703,40 +918,6 @@ export async function settleTradeInPrisma(
   } catch (err: unknown) {
     reportPrismaError('Failed atomic trade settlement update in Prisma', err, { tradeId: trade.id });
     return false;
-  }
-}
-
-export async function saveFinancialTxToPrisma(tx: FinancialTransactionRecord): Promise<void> {
-  const prisma = getPrismaClient();
-  if (!prisma) return;
-  try {
-    await prisma.financialTransaction.upsert({
-      where: { id: tx.id },
-      create: {
-        id: tx.id,
-        userId: tx.userId,
-        accountLoginId: tx.accountLoginId,
-        idempotencyKey: tx.idempotencyKey,
-        txType: tx.txType,
-        method: tx.method,
-        currency: tx.currency,
-        amount: tx.amount,
-        fee: tx.fee,
-        status: tx.status,
-        providerReference: tx.providerReference,
-        cashierUrl: tx.cashierUrl ?? null,
-        note: tx.note ?? null,
-        createdAt: new Date(tx.createdAt),
-        finalizedAt: tx.finalizedAt ? new Date(tx.finalizedAt) : null,
-      },
-      update: {
-        status: tx.status,
-        providerReference: tx.providerReference,
-        finalizedAt: tx.finalizedAt ? new Date(tx.finalizedAt) : null,
-      },
-    });
-  } catch (err: unknown) {
-    reportPrismaError('Failed to persist financial transaction to Prisma', err, { txId: tx.id });
   }
 }
 
@@ -919,12 +1100,12 @@ export async function deleteAllUserDataFromPrisma(userId: string): Promise<void>
   if (!prisma) return;
   try {
     await prisma.$transaction([
+      prisma.session.deleteMany({ where: { userId } }),
       prisma.oAuthAttempt.deleteMany({ where: { userId } }),
       prisma.userAttribution.deleteMany({ where: { userId } }),
       prisma.watchlist.deleteMany({ where: { userId } }),
       prisma.marketAlertRule.deleteMany({ where: { userId } }),
       prisma.trade.deleteMany({ where: { userId } }),
-      prisma.financialTransaction.deleteMany({ where: { userId } }),
       prisma.journalEntry.deleteMany({ where: { userId } }),
       prisma.riskEvent.deleteMany({ where: { userId } }),
       prisma.aiUsageDaily.deleteMany({ where: { userId } }),
@@ -944,7 +1125,6 @@ export interface HydratedWorkspacePayload {
   strategies: StrategyRecord[];
   bots: BotRecord[];
   trades: TradeRecord[];
-  financialTransactions: FinancialTransactionRecord[];
   notifications: NotificationRecord[];
   journalEntries: JournalEntryRecord[];
   supportTickets: SupportTicketRecord[];
@@ -975,7 +1155,6 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
 
     const [
       trades,
-      financialTransactions,
       journalEntries,
       riskEvents,
       marketAlerts,
@@ -983,7 +1162,6 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
       attribution,
     ] = await Promise.all([
       prisma.trade.findMany({ where: { userId }, orderBy: { openedAt: 'desc' }, take: 500 }),
-      prisma.financialTransaction.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: 300 }),
       prisma.journalEntry.findMany({ where: { userId }, orderBy: { updatedAt: 'desc' } }),
       prisma.riskEvent.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: 200 }),
       prisma.marketAlertRule.findMany({ where: { userId }, orderBy: { createdAt: 'desc' } }),
@@ -993,16 +1171,12 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
 
     const user: StoredAuthUser = {
       id: profile.id,
-      email: profile.email,
-      fullName: profile.fullName || profile.email || profile.id,
+      derivSub: profile.derivSub ?? null,
+      email: sanitizeStoredUserText(profile.email, 'email'),
+      fullName: sanitizeStoredUserText(profile.fullName, 'fullName'),
       role: profile.role as UserRole,
       status: profile.status as UserStatus,
-      emailVerified: profile.emailVerified,
-      mfaEnabled: profile.mfaEnabled,
-      mfaSecretEncrypted: profile.mfaSecretEncrypted ?? undefined,
-      emailVerificationTokenHash: profile.emailVerificationTokenHash ?? undefined,
-      country: profile.country || 'GLOBAL',
-      passwordHash: profile.passwordHash || '',
+      country: sanitizeStoredUserText(profile.country, 'country'),
       createdAt: profile.createdAt.toISOString(),
       updatedAt: profile.updatedAt.toISOString(),
       lastLoginAt: profile.lastLoginAt?.toISOString(),
@@ -1102,6 +1276,7 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
         id: t.id,
         userId: t.userId,
         botId: t.botId ?? undefined,
+        strategyId: t.strategyId ?? undefined,
         accountLoginId: t.accountLoginId,
         accountMode: t.accountMode === 'real' ? 'real' : 'demo',
         symbol: t.symbol,
@@ -1109,6 +1284,10 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
         contractId: t.contractId ?? undefined,
         transactionRef: t.transactionRef ?? undefined,
         stake: Number(t.stake),
+        buyPrice: t.buyPrice !== null ? Number(t.buyPrice) : undefined,
+        currency: t.currency ?? undefined,
+        markupPct: t.markupPct !== null ? Number(t.markupPct) : undefined,
+        markupEstimate: t.markupEstimate !== null ? Number(t.markupEstimate) : undefined,
         payout: Number(t.payout),
         profit: Number(t.profit),
         entrySpot: t.entrySpot !== null ? Number(t.entrySpot) : undefined,
@@ -1118,23 +1297,6 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
         openedAt: t.openedAt.toISOString(),
         expiresAt: t.expiresAt?.toISOString(),
         settledAt: t.settledAt?.toISOString(),
-      })),
-      financialTransactions: financialTransactions.map((tx) => ({
-        id: tx.id,
-        userId: tx.userId,
-        accountLoginId: tx.accountLoginId,
-        idempotencyKey: tx.idempotencyKey,
-        txType: tx.txType as FinancialTransactionRecord['txType'],
-        method: tx.method,
-        currency: tx.currency,
-        amount: Number(tx.amount),
-        fee: Number(tx.fee),
-        status: tx.status as FinancialTransactionRecord['status'],
-        providerReference: tx.providerReference,
-        cashierUrl: tx.cashierUrl ?? undefined,
-        note: tx.note ?? undefined,
-        createdAt: tx.createdAt.toISOString(),
-        finalizedAt: tx.finalizedAt?.toISOString(),
       })),
       notifications: profile.notifications.map((n) => ({
         id: n.id,
@@ -1157,17 +1319,26 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
         createdAt: j.createdAt.toISOString(),
         updatedAt: j.updatedAt.toISOString(),
       })),
-      supportTickets: profile.supportTickets.map((t) => ({
-        id: t.id,
-        userId: t.userId,
-        subject: t.subject,
-        category: t.category,
-        priority: t.priority as SupportTicketRecord['priority'],
-        status: t.status as SupportTicketRecord['status'],
-        messages: (t.messages as unknown as SupportTicketRecord['messages']) || [],
-        createdAt: t.createdAt.toISOString(),
-        updatedAt: t.updatedAt.toISOString(),
-      })),
+      supportTickets: profile.supportTickets.map((t) => {
+        const rawMsgs = Array.isArray(t.messages) ? (t.messages as Array<Record<string, unknown>>) : [];
+        return {
+          id: t.id,
+          userId: t.userId,
+          subject: t.subject,
+          category: t.category,
+          priority: t.priority as SupportTicketRecord['priority'],
+          status: t.status as SupportTicketRecord['status'],
+          messages: rawMsgs.map((m) => ({
+            id: String(m.id || ''),
+            senderRole: String(m.senderRole || 'USER'),
+            senderLabel: String(m.senderLabel || m.senderEmail || 'User'),
+            body: String(m.body || ''),
+            createdAt: String(m.createdAt || new Date().toISOString()),
+          })),
+          createdAt: t.createdAt.toISOString(),
+          updatedAt: t.updatedAt.toISOString(),
+        };
+      }),
       riskEvents: riskEvents.map((e) => ({
         id: e.id,
         userId: e.userId,
@@ -1204,6 +1375,23 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
     };
   } catch (err: unknown) {
     reportPrismaError('Failed to fetch full workspace from Prisma', err, { userId });
+    return null;
+  }
+}
+
+export async function findUserIdByDerivSubInPrisma(derivSub: string): Promise<string | null> {
+  const prisma = getPrismaClient();
+  if (!prisma) return null;
+  try {
+    const clean = derivSub.trim();
+    if (!clean) return null;
+    const profile = await prisma.profile.findFirst({
+      where: { derivSub: clean, status: { not: 'DELETED' } },
+      select: { id: true },
+    });
+    return profile?.id ?? null;
+  } catch (err: unknown) {
+    reportPrismaError('Failed looking up user by derivSub in Prisma', err);
     return null;
   }
 }
@@ -1314,7 +1502,6 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
     strategiesRows,
     botsRows,
     tradesRows,
-    financialTxRows,
     notificationsRows,
     journalRows,
     supportTicketRows,
@@ -1337,11 +1524,6 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
         OR: [{ status: { in: ['OPEN', 'UNCERTAIN'] } }, { openedAt: { gte: recentCutoff } }],
       },
       orderBy: { openedAt: 'desc' },
-    }),
-    prisma.financialTransaction.findMany({
-      where: { userId: { in: userIds } },
-      orderBy: { createdAt: 'desc' },
-      take: 2500,
     }),
     prisma.notification.findMany({
       where: { userId: { in: userIds } },
@@ -1374,7 +1556,6 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
   const strategiesByUser = groupMany(strategiesRows);
   const botsByUser = groupMany(botsRows);
   const tradesByUser = groupMany(tradesRows);
-  const txByUser = groupMany(financialTxRows);
   const notifsByUser = groupMany(notificationsRows);
   const journalByUser = groupMany(journalRows);
   const ticketsByUser = groupMany(supportTicketRows);
@@ -1400,6 +1581,7 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
       id: t.id,
       userId: t.userId,
       botId: t.botId ?? undefined,
+      strategyId: t.strategyId ?? undefined,
       accountLoginId: t.accountLoginId,
       accountMode: t.accountMode === 'real' ? 'real' : 'demo',
       symbol: t.symbol,
@@ -1407,6 +1589,10 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
       contractId: t.contractId ?? undefined,
       transactionRef: t.transactionRef ?? undefined,
       stake: Number(t.stake),
+      buyPrice: t.buyPrice !== null ? Number(t.buyPrice) : undefined,
+      currency: t.currency ?? undefined,
+      markupPct: t.markupPct !== null ? Number(t.markupPct) : undefined,
+      markupEstimate: t.markupEstimate !== null ? Number(t.markupEstimate) : undefined,
       payout: Number(t.payout),
       profit: Number(t.profit),
       entrySpot: t.entrySpot !== null ? Number(t.entrySpot) : undefined,
@@ -1440,16 +1626,12 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
     workspaces.push({
       user: {
         id: profile.id,
-        email: profile.email,
-        fullName: profile.fullName || profile.email || profile.id,
+        derivSub: profile.derivSub ?? null,
+        email: sanitizeStoredUserText(profile.email, 'email'),
+        fullName: sanitizeStoredUserText(profile.fullName, 'fullName'),
         role: profile.role as UserRole,
         status: profile.status as UserStatus,
-        emailVerified: profile.emailVerified,
-        mfaEnabled: profile.mfaEnabled,
-        mfaSecretEncrypted: profile.mfaSecretEncrypted ?? undefined,
-        emailVerificationTokenHash: profile.emailVerificationTokenHash ?? undefined,
-        country: profile.country || 'GLOBAL',
-        passwordHash: profile.passwordHash || '',
+        country: sanitizeStoredUserText(profile.country, 'country'),
         createdAt: profile.createdAt.toISOString(),
         updatedAt: profile.updatedAt.toISOString(),
         lastLoginAt: profile.lastLoginAt?.toISOString(),
@@ -1519,23 +1701,6 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
       })),
       bots: userBots,
       trades: userTrades,
-      financialTransactions: (txByUser.get(uid) || []).map((tx) => ({
-        id: tx.id,
-        userId: tx.userId,
-        accountLoginId: tx.accountLoginId,
-        idempotencyKey: tx.idempotencyKey,
-        txType: tx.txType as FinancialTransactionRecord['txType'],
-        method: tx.method,
-        currency: tx.currency,
-        amount: Number(tx.amount),
-        fee: Number(tx.fee),
-        status: tx.status as FinancialTransactionRecord['status'],
-        providerReference: tx.providerReference,
-        cashierUrl: tx.cashierUrl ?? undefined,
-        note: tx.note ?? undefined,
-        createdAt: tx.createdAt.toISOString(),
-        finalizedAt: tx.finalizedAt?.toISOString(),
-      })),
       notifications: (notifsByUser.get(uid) || []).map((n) => ({
         id: n.id,
         userId: n.userId,
@@ -1557,17 +1722,26 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
         createdAt: j.createdAt.toISOString(),
         updatedAt: j.updatedAt.toISOString(),
       })),
-      supportTickets: (ticketsByUser.get(uid) || []).map((t) => ({
-        id: t.id,
-        userId: t.userId,
-        subject: t.subject,
-        category: t.category,
-        priority: t.priority as SupportTicketRecord['priority'],
-        status: t.status as SupportTicketRecord['status'],
-        messages: (t.messages as unknown as SupportTicketRecord['messages']) || [],
-        createdAt: t.createdAt.toISOString(),
-        updatedAt: t.updatedAt.toISOString(),
-      })),
+      supportTickets: (ticketsByUser.get(uid) || []).map((t) => {
+        const rawMsgs = Array.isArray(t.messages) ? (t.messages as Array<Record<string, unknown>>) : [];
+        return {
+          id: t.id,
+          userId: t.userId,
+          subject: t.subject,
+          category: t.category,
+          priority: t.priority as SupportTicketRecord['priority'],
+          status: t.status as SupportTicketRecord['status'],
+          messages: rawMsgs.map((m) => ({
+            id: String(m.id || ''),
+            senderRole: String(m.senderRole || 'USER'),
+            senderLabel: String(m.senderLabel || m.senderEmail || 'User'),
+            body: String(m.body || ''),
+            createdAt: String(m.createdAt || new Date().toISOString()),
+          })),
+          createdAt: t.createdAt.toISOString(),
+          updatedAt: t.updatedAt.toISOString(),
+        };
+      }),
       riskEvents: (riskEventsByUser.get(uid) || []).map((e) => ({
         id: e.id,
         userId: e.userId,
@@ -1605,15 +1779,22 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
 
     const latestConn = connsByUser.get(uid)?.[0];
     if (latestConn) {
-      const mappedAccounts: DerivAccountInfo[] = (accountsByUser.get(uid) || []).map((acc) => ({
+      const mappedAccounts = (accountsByUser.get(uid) || []).map((acc) => ({
         loginId: acc.loginId,
-        accountType: acc.accountType === 'real' ? 'real' : 'demo',
-        currency: acc.currency,
-        balance: Number(acc.balance),
-        landingCompany: acc.landingCompany || 'svg',
-        status: acc.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
+        accountType:
+          acc.accountType === 'real' || acc.accountType === 'demo'
+            ? (acc.accountType as 'real' | 'demo')
+            : null,
+        currency: acc.currency ?? null,
+        balance: acc.balance !== null && acc.balance !== undefined ? Number(acc.balance) : null,
+        landingCompany: acc.landingCompany ?? null,
+        status:
+          acc.status === 'ACTIVE' || acc.status === 'INACTIVE' || acc.status === 'DISABLED'
+            ? (acc.status as 'ACTIVE' | 'INACTIVE' | 'DISABLED')
+            : null,
         isActive: acc.isActive,
-        lastSyncedAt: acc.lastSyncedAt?.toISOString() || latestConn.lastSyncedAt?.toISOString() || new Date().toISOString(),
+        lastSyncedAt:
+          acc.lastSyncedAt?.toISOString() || latestConn.lastSyncedAt?.toISOString() || new Date().toISOString(),
       }));
       const activeAccount = mappedAccounts.find((a) => a.isActive) || mappedAccounts[0];
       derivConnections.push({
@@ -1649,26 +1830,34 @@ export async function cleanupExpiredPersistenceRowsInPrisma(): Promise<{
   rateLimits: number;
   oauthTransactions: number;
   consumedNonces: number;
+  sessions: number;
 }> {
   const prisma = getPrismaClient();
   if (!prisma) {
-    return { rateLimits: 0, oauthTransactions: 0, consumedNonces: 0 };
+    return { rateLimits: 0, oauthTransactions: 0, consumedNonces: 0, sessions: 0 };
   }
   try {
     const now = new Date();
-    const [rateRes, txRes, nonceRes] = await Promise.all([
+    const sessionPruneCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const [rateRes, txRes, nonceRes, sessionRes] = await Promise.all([
       prisma.rateLimitBucket.deleteMany({ where: { resetAt: { lt: now } } }),
       prisma.oAuthTransaction.deleteMany({ where: { expiresAt: { lt: now } } }),
       prisma.consumedOAuthNonce.deleteMany({ where: { expiresAt: { lt: now } } }),
+      prisma.session.deleteMany({
+        where: {
+          OR: [{ expiresAt: { lt: sessionPruneCutoff } }, { revokedAt: { lt: sessionPruneCutoff } }],
+        },
+      }),
     ]);
     return {
       rateLimits: rateRes.count,
       oauthTransactions: txRes.count,
       consumedNonces: nonceRes.count,
+      sessions: sessionRes.count,
     };
   } catch (err: unknown) {
     reportPrismaError('Failed periodic cleanup of expired persistence rows', err);
-    return { rateLimits: 0, oauthTransactions: 0, consumedNonces: 0 };
+    return { rateLimits: 0, oauthTransactions: 0, consumedNonces: 0, sessions: 0 };
   }
 }
 
@@ -1775,6 +1964,77 @@ export async function fetchSignalsFromPrisma(): Promise<SignalRecord[]> {
     }));
   } catch (err: unknown) {
     reportPrismaError('Failed fetching signals from Prisma', err);
+    return [];
+  }
+}
+
+export async function upsertMarkupStatisticInPrisma(stat: MarkupStatisticRecord): Promise<void> {
+  const prisma = getPrismaClient();
+  if (!prisma) return;
+  try {
+    await prisma.markupStatistic.upsert({
+      where: {
+        date_currency: {
+          date: stat.date,
+          currency: stat.currency,
+        },
+      },
+      create: {
+        id: stat.id,
+        date: stat.date,
+        currency: stat.currency,
+        rawJson: toJsonInput(stat.rawJson ?? {}),
+        estimatedFromTrades: stat.estimatedFromTrades,
+        reportedByDeriv: stat.reportedByDeriv,
+        variance: stat.variance,
+        fetchedAt: new Date(stat.fetchedAt),
+      },
+      update: {
+        rawJson: toJsonInput(stat.rawJson ?? {}),
+        estimatedFromTrades: stat.estimatedFromTrades,
+        reportedByDeriv: stat.reportedByDeriv,
+        variance: stat.variance,
+        fetchedAt: new Date(stat.fetchedAt),
+      },
+    });
+  } catch (err: unknown) {
+    reportPrismaError('Failed upserting markup statistic in Prisma', err, { date: stat.date, currency: stat.currency });
+  }
+}
+
+export async function listMarkupStatisticsFromPrisma(
+  fromDate?: string,
+  toDate?: string
+): Promise<MarkupStatisticRecord[]> {
+  const prisma = getPrismaClient();
+  if (!prisma) return [];
+  try {
+    const rows = await prisma.markupStatistic.findMany({
+      where: {
+        ...(fromDate || toDate
+          ? {
+              date: {
+                ...(fromDate ? { gte: fromDate } : {}),
+                ...(toDate ? { lte: toDate } : {}),
+              },
+            }
+          : {}),
+      },
+      orderBy: { date: 'desc' },
+      take: 365,
+    });
+    return rows.map((r) => ({
+      id: r.id,
+      date: r.date,
+      currency: r.currency,
+      estimatedFromTrades: Number(r.estimatedFromTrades),
+      reportedByDeriv: Number(r.reportedByDeriv),
+      variance: Number(r.variance),
+      fetchedAt: r.fetchedAt.toISOString(),
+      rawJson: r.rawJson,
+    }));
+  } catch (err: unknown) {
+    reportPrismaError('Failed listing markup statistics from Prisma', err);
     return [];
   }
 }

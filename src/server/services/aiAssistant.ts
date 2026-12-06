@@ -65,7 +65,7 @@ export async function runQuantisAiQuery(params: {
   const wins = closedTrades.filter((t) => t.profit > 0).length;
 
   const contextSnapshot = {
-    traderName: user?.fullName || conn.activeLoginId || user?.email || 'Account',
+    traderName: user?.fullName || conn.activeLoginId || 'Unavailable',
     plan: entitlements.name,
     currentWorkspaceRoute: params.context?.route || '/app',
     currentWorkspacePage: params.context?.pageTitle || 'Workspace',
@@ -75,8 +75,8 @@ export async function runQuantisAiQuery(params: {
     liveInstrumentAnalysis: liveScan,
     derivConnected: conn.connected,
     derivStatus: conn.status,
-    activeAccountType: conn.accountType || 'none',
-    activeCurrency: conn.currency || 'USD',
+    activeAccountType: conn.accountType || 'Unavailable',
+    activeCurrency: conn.currency || 'Unavailable',
     activeBalance: conn.balance ?? null,
     riskLimits: {
       maxStakePerTrade: risk.maxStakePerTrade,

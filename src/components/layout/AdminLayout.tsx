@@ -11,7 +11,6 @@ import {
   Link2,
   Receipt,
   Server,
-  ShieldAlert,
   Users,
 } from 'lucide-react';
 import { BrandMark } from '../BrandMark.tsx';
@@ -23,8 +22,7 @@ const ADMIN_LINKS = [
   { to: '/admin/connections', label: 'Deriv Connections', Icon: Link2 },
   { to: '/admin/bots', label: 'Bots & Execution', Icon: Bot },
   { to: '/admin/subscriptions', label: 'Subscriptions', Icon: CreditCard },
-  { to: '/admin/transactions', label: 'Transactions', Icon: Receipt },
-  { to: '/admin/financial-monitoring', label: 'Financial Monitoring', Icon: ShieldAlert },
+  { to: '/admin/commissions', label: 'Commissions', Icon: Receipt },
   { to: '/admin/audit', label: 'Audit Logs', Icon: FileSearch },
   { to: '/admin/support', label: 'Support Queue', Icon: Headphones },
   { to: '/admin/system', label: 'System Health', Icon: Server },

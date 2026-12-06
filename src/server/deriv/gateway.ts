@@ -1,8 +1,10 @@
 import WebSocket from 'ws';
-import type { CandleBar, LiveTick, MarketSymbol } from '../../shared/types.ts';
+import type { CandleBar, DerivProposalQuote, LiveTick, MarketSymbol } from '../../shared/types.ts';
 import { ensureValidDerivAccessToken, handleDerivTokenExpired, mintDerivOtpWebSocketUrl } from './oauth.ts';
 import { store } from '../store/persistence.ts';
 import { recordExecutionSocketResult, updateMarketFeedTelemetry } from './statusRegistry.ts';
+import { computeTradeMarkupEstimate, getConfiguredMarkupPct } from '../services/commissions.ts';
+import { logger } from '../services/logger.ts';
 
 export type GatewayConnectionState = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'DISCONNECTED' | 'ERROR';
 
@@ -11,22 +13,6 @@ interface PendingRpc {
   reject: (err: Error) => void;
   timeout: ReturnType<typeof setTimeout>;
 }
-
-const DEFAULT_FALLBACK_SYMBOLS: MarketSymbol[] = [
-  { symbol: 'R_100', displayName: 'Volatility 100 Index', market: 'synthetic_index', submarket: 'random_index', pip: 0.01, marketDisplayName: 'Derived', exchangeIsOpen: true },
-  { symbol: 'R_75', displayName: 'Volatility 75 Index', market: 'synthetic_index', submarket: 'random_index', pip: 0.0001, marketDisplayName: 'Derived', exchangeIsOpen: true },
-  { symbol: 'R_50', displayName: 'Volatility 50 Index', market: 'synthetic_index', submarket: 'random_index', pip: 0.0001, marketDisplayName: 'Derived', exchangeIsOpen: true },
-  { symbol: 'R_25', displayName: 'Volatility 25 Index', market: 'synthetic_index', submarket: 'random_index', pip: 0.001, marketDisplayName: 'Derived', exchangeIsOpen: true },
-  { symbol: 'R_10', displayName: 'Volatility 10 Index', market: 'synthetic_index', submarket: 'random_index', pip: 0.001, marketDisplayName: 'Derived', exchangeIsOpen: true },
-  { symbol: '1HZ100V', displayName: 'Volatility 100 (1s) Index', market: 'synthetic_index', submarket: 'random_index', pip: 0.01, marketDisplayName: 'Derived', exchangeIsOpen: true },
-  { symbol: '1HZ75V', displayName: 'Volatility 75 (1s) Index', market: 'synthetic_index', submarket: 'random_index', pip: 0.01, marketDisplayName: 'Derived', exchangeIsOpen: true },
-  { symbol: 'frxEURUSD', displayName: 'EUR/USD', market: 'forex', submarket: 'major_pairs', pip: 0.00001, marketDisplayName: 'Forex', exchangeIsOpen: true },
-  { symbol: 'frxGBPUSD', displayName: 'GBP/USD', market: 'forex', submarket: 'major_pairs', pip: 0.00001, marketDisplayName: 'Forex', exchangeIsOpen: true },
-  { symbol: 'frxUSDJPY', displayName: 'USD/JPY', market: 'forex', submarket: 'major_pairs', pip: 0.001, marketDisplayName: 'Forex', exchangeIsOpen: true },
-  { symbol: 'frxXAUUSD', displayName: 'Gold/USD', market: 'commodities', submarket: 'metals', pip: 0.01, marketDisplayName: 'Commodities', exchangeIsOpen: true },
-  { symbol: 'cryBTCUSD', displayName: 'BTC/USD', market: 'cryptocurrency', submarket: 'non_stable_coin', pip: 0.01, marketDisplayName: 'Cryptocurrencies', exchangeIsOpen: true },
-  { symbol: 'cryETHUSD', displayName: 'ETH/USD', market: 'cryptocurrency', submarket: 'non_stable_coin', pip: 0.01, marketDisplayName: 'Cryptocurrencies', exchangeIsOpen: true },
-];
 
 const SERVER_CORE_SYMBOLS = [
   '1HZ100V',
@@ -61,10 +47,11 @@ class DerivMarketGateway {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private startedAt = Date.now();
   private lastTickAt: number | null = null;
+  private symbolLastTickAt = new Map<string, number>();
   private lastLatencyMs = 0;
   private lastError: string | null = null;
 
-  private activeSymbols: MarketSymbol[] = [...DEFAULT_FALLBACK_SYMBOLS];
+  private activeSymbols: MarketSymbol[] = [];
   private symbolsFetchedAt: number | null = null;
   private subscribedSymbols = new Set<string>(SERVER_CORE_SYMBOLS);
   private activeUpstreamSubscriptions = new Set<string>();
@@ -96,6 +83,12 @@ class DerivMarketGateway {
     return Date.now() - this.lastTickAt > 20_000;
   }
 
+  public isSymbolStale(symbol: string, maxAgeMs = 20_000): boolean {
+    const ts = this.symbolLastTickAt.get(symbol);
+    if (!ts) return true;
+    return Date.now() - ts > maxAgeMs;
+  }
+
   public getStatus() {
     return {
       state: this.state,
@@ -103,7 +96,7 @@ class DerivMarketGateway {
       lastTickAt: this.lastTickAt,
       lastError: this.lastError,
       activeSymbolsCount: this.activeSymbols.length,
-      symbolsSource: this.symbolsFetchedAt !== null ? ('DERIV_LIVE' as const) : ('FALLBACK' as const),
+      symbolsSource: this.symbolsFetchedAt !== null ? ('DERIV_LIVE' as const) : ('UNAVAILABLE' as const),
       subscribedSymbolsCount: this.subscribedSymbols.size,
       latencyMs: this.lastLatencyMs,
       uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
@@ -421,6 +414,7 @@ class DerivMarketGateway {
         receivedAt: now,
       };
       this.lastTickAt = now;
+      this.symbolLastTickAt.set(t.symbol, now);
       this.latestTicks.set(t.symbol, liveTick);
       updateMarketFeedTelemetry({ state: 'CONNECTED', lastTickAt: now, lastError: null });
       this.broadcastTick(liveTick);
@@ -503,14 +497,14 @@ class DerivMarketGateway {
 
   public getActiveSymbolsMeta(): {
     symbols: MarketSymbol[];
-    source: 'DERIV_LIVE' | 'FALLBACK';
+    source: 'DERIV_LIVE' | 'UNAVAILABLE';
     stale: boolean;
   } {
-    const isLive = this.symbolsFetchedAt !== null;
+    const isLive = this.symbolsFetchedAt !== null && this.activeSymbols.length > 0;
     const stale = !isLive || Date.now() - this.symbolsFetchedAt! > 15 * 60 * 1000;
     return {
       symbols: this.activeSymbols,
-      source: isLive ? 'DERIV_LIVE' : 'FALLBACK',
+      source: isLive ? 'DERIV_LIVE' : 'UNAVAILABLE',
       stale,
     };
   }
@@ -523,60 +517,13 @@ class DerivMarketGateway {
         this.activeSymbols = parsed;
         this.symbolsFetchedAt = Date.now();
         this.emitStatus();
-        this.hydrateCatalogQuotes(parsed).catch(() => {});
       }
     } catch {
-      // Keep fallback symbol directory cleanly if upstream is unreachable
+      // Upstream active_symbols temporarily unavailable
     }
 
     for (const symbol of this.subscribedSymbols) {
       this.ensureSymbolSubscribed(symbol).catch(() => {});
-    }
-  }
-
-  private async hydrateCatalogQuotes(catalog: MarketSymbol[]): Promise<void> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
-
-    const remaining = catalog
-      .map((s) => s.symbol)
-      .filter((sym) => !this.subscribedSymbols.has(sym) && !this.latestTicks.has(sym));
-
-    const CHUNK_SIZE = 12;
-    for (let i = 0; i < remaining.length; i += CHUNK_SIZE) {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) break;
-      const chunk = remaining.slice(i, i + CHUNK_SIZE);
-      await Promise.allSettled(
-        chunk.map(async (sym) => {
-          const resp = await this.sendRpc(
-            { ticks_history: sym, count: 2, end: 'latest', style: 'ticks' },
-            8_000
-          );
-          const hist = resp.history as { prices?: unknown[]; times?: unknown[] } | undefined;
-          if (!hist || !Array.isArray(hist.prices) || hist.prices.length === 0) return;
-          const quote = Number(hist.prices[hist.prices.length - 1]);
-          if (!Number.isFinite(quote)) return;
-          const prevQuote =
-            hist.prices.length > 1 && Number.isFinite(Number(hist.prices[hist.prices.length - 2]))
-              ? Number(hist.prices[hist.prices.length - 2])
-              : quote;
-          const epoch =
-            Array.isArray(hist.times) && hist.times.length > 0
-              ? Number(hist.times[hist.times.length - 1])
-              : Math.floor(Date.now() / 1000);
-          const changePct = prevQuote > 0 ? ((quote - prevQuote) / prevQuote) * 100 : 0;
-          if (!this.latestTicks.has(sym)) {
-            this.latestTicks.set(sym, {
-              symbol: sym,
-              quote,
-              epoch,
-              changePct,
-              prevQuote,
-              receivedAt: Date.now(),
-            });
-          }
-        })
-      );
     }
   }
 
@@ -745,9 +692,110 @@ class DerivMarketGateway {
     }
   }
 
+  public async getAuthenticatedPriceProposal(params: {
+    userId: string;
+    accountLoginId: string;
+    accountMode: 'demo' | 'real';
+    symbol: string;
+    contractType: 'CALL' | 'PUT';
+    stake: number;
+    duration: number;
+    durationUnit: 't' | 's' | 'm';
+    currency: string;
+  }): Promise<DerivProposalQuote> {
+    const otpWsUrl = await this.mintAuthenticatedWsUrl(params.userId, params.accountLoginId);
+    const markupPct = getConfiguredMarkupPct();
+    const markupEstimate = computeTradeMarkupEstimate({
+      stake: params.stake,
+      accountMode: params.accountMode,
+      status: 'OPEN',
+      markupPct,
+    });
+
+    return new Promise((resolve, reject) => {
+      const authSocket = new WebSocket(otpWsUrl);
+      const timer = setTimeout(() => {
+        try {
+          authSocket.close();
+        } catch {
+          // ignore
+        }
+        reject(new Error('Deriv authenticated proposal timed out.'));
+      }, 10_000);
+
+      authSocket.on('open', () => {
+        authSocket.send(
+          JSON.stringify({
+            proposal: 1,
+            amount: params.stake,
+            basis: 'stake',
+            contract_type: params.contractType,
+            currency: params.currency,
+            duration: params.duration,
+            duration_unit: params.durationUnit,
+            underlying_symbol: params.symbol,
+            req_id: 90,
+          })
+        );
+      });
+
+      authSocket.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(String(raw)) as {
+            error?: { message?: string };
+            proposal?: {
+              id?: string;
+              ask_price?: number | string;
+              payout?: number | string;
+              contract_details?: { app_markup_amount?: number | string };
+            };
+          };
+          if (msg.error) {
+            clearTimeout(timer);
+            authSocket.close();
+            reject(new Error(msg.error.message || 'Deriv rejected proposal request.'));
+            return;
+          }
+          if (msg.proposal?.id) {
+            clearTimeout(timer);
+            authSocket.close();
+            const askPrice = Number(msg.proposal.ask_price ?? params.stake);
+            const payout = Number(msg.proposal.payout ?? 0);
+            const rawReportedMarkup = msg.proposal.contract_details?.app_markup_amount;
+            const appMarkupAmountReported =
+              rawReportedMarkup !== undefined && rawReportedMarkup !== null && Number.isFinite(Number(rawReportedMarkup))
+                ? Number(rawReportedMarkup)
+                : null;
+            resolve({
+              id: msg.proposal.id,
+              askPrice,
+              stake: params.stake,
+              payout,
+              currency: params.currency,
+              markupPct: params.accountMode === 'real' ? markupPct : 0,
+              markupEstimate,
+              totalDebit: askPrice,
+              appMarkupAmountReported,
+            });
+          }
+        } catch (err) {
+          clearTimeout(timer);
+          authSocket.close();
+          reject(err instanceof Error ? err : new Error('Failed parsing Deriv proposal response.'));
+        }
+      });
+
+      authSocket.on('error', (err) => {
+        clearTimeout(timer);
+        reject(new Error(err.message || 'Deriv proposal socket error.'));
+      });
+    });
+  }
+
   public async executeContractOrder(params: {
     userId: string;
     accountLoginId: string;
+    accountMode?: 'demo' | 'real';
     symbol: string;
     contractType: 'CALL' | 'PUT';
     stake: number;
@@ -760,7 +808,19 @@ class DerivMarketGateway {
     buyPrice: number;
     payout: number;
     entrySpot?: number;
+    markupPct: number;
+    markupEstimate: number;
   }> {
+    const accountMode = params.accountMode ?? 'real';
+    const markupPct = accountMode === 'real' ? getConfiguredMarkupPct() : 0;
+    const markupEstimate = computeTradeMarkupEstimate({
+      stake: params.stake,
+      accountMode,
+      status: 'OPEN',
+      markupPct,
+    });
+    const maxAllowedAsk = params.stake + markupEstimate + params.stake * 0.005;
+
     const otpWsUrl = await this.mintAuthenticatedWsUrl(params.userId, params.accountLoginId);
 
     return new Promise((resolve, reject) => {
@@ -815,11 +875,19 @@ class DerivMarketGateway {
           }
           if (msg.proposal?.id) {
             const askPrice = Number(msg.proposal.ask_price);
-            if (!Number.isFinite(askPrice) || askPrice <= 0 || askPrice > params.stake * 1.01) {
+            if (!Number.isFinite(askPrice) || askPrice <= 0 || askPrice > maxAllowedAsk) {
               clearTimeout(timer);
               authSocket.close();
+              logger.warn('Order aborted by ask-price slippage and markup guard', {
+                symbol: params.symbol,
+                stake: params.stake,
+                askPrice: Number.isFinite(askPrice) ? askPrice : null,
+                markupPct,
+                markupEstimate,
+                maxAllowedAsk,
+              });
               const err = new Error(
-                `Order aborted: Deriv proposal ask price (${Number.isFinite(askPrice) ? askPrice : 'invalid'}) exceeds permitted stake limit (${(params.stake * 1.01).toFixed(2)}).`
+                `Order aborted: Deriv ask price (${Number.isFinite(askPrice) ? askPrice : 'invalid'}) exceeds permitted stake + markup limit (${maxAllowedAsk.toFixed(4)}).`
               );
               recordExecutionSocketResult(false, err.message);
               reject(err);
@@ -838,12 +906,15 @@ class DerivMarketGateway {
             clearTimeout(timer);
             authSocket.close();
             recordExecutionSocketResult(true);
+            const buyPrice = Number(msg.buy.buy_price ?? params.stake);
             resolve({
               contractId: String(msg.buy.contract_id || ''),
               transactionRef: String(msg.buy.transaction_id || ''),
-              buyPrice: Number(msg.buy.buy_price || params.stake),
+              buyPrice,
               payout: Number(msg.buy.payout || 0),
               entrySpot: msg.buy.spot !== undefined ? Number(msg.buy.spot) : undefined,
+              markupPct,
+              markupEstimate,
             });
           }
         } catch (err) {
@@ -1012,6 +1083,7 @@ class DerivMarketGateway {
                 sell_price?: number | string;
                 payout?: number | string;
                 profit?: number | string;
+                exit_spot?: number | string;
                 exit_tick?: number | string;
                 current_spot?: number | string;
               };
@@ -1024,6 +1096,7 @@ class DerivMarketGateway {
               const cid = String(poc.contract_id || (reqId ? reqMap.get(reqId) : '') || '');
               if (cid) {
                 const isSold = poc.is_sold === 1 || poc.is_sold === true || poc.status === 'won' || poc.status === 'lost' || poc.status === 'sold';
+                const rawExit = poc.exit_spot ?? poc.exit_tick;
                 results[cid] = {
                   contractId: cid,
                   isSold,
@@ -1031,7 +1104,7 @@ class DerivMarketGateway {
                   sellPrice: poc.sell_price !== undefined ? Number(poc.sell_price) : undefined,
                   payout: poc.payout !== undefined ? Number(poc.payout) : undefined,
                   profit: poc.profit !== undefined ? Number(poc.profit) : undefined,
-                  exitSpot: poc.exit_tick !== undefined ? Number(poc.exit_tick) : undefined,
+                  exitSpot: rawExit !== undefined && rawExit !== null ? Number(rawExit) : undefined,
                   currentSpot: poc.current_spot !== undefined ? Number(poc.current_spot) : undefined,
                 };
               }

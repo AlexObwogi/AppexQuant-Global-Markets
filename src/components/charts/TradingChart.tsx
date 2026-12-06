@@ -1,13 +1,14 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import {
   CandlestickSeries,
   ColorType,
   createChart,
   LineSeries,
   type IChartApi,
+  type ISeriesApi,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import type { CandleBar } from '../../shared/types.ts';
+import type { CandleBar, LiveTick } from '../../shared/types.ts';
 import { useTheme } from '../../context/ThemeContext.tsx';
 
 export interface IndicatorOverlayData {
@@ -22,25 +23,61 @@ export interface IndicatorOverlayData {
   vwap?: Array<number | null>;
 }
 
+export function normalizeAndSortCandles(raw: CandleBar[]): CandleBar[] {
+  const byTime = new Map<number, CandleBar>();
+  for (const c of raw) {
+    if (
+      !Number.isFinite(c.time) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close)
+    ) {
+      continue;
+    }
+    byTime.set(Math.floor(c.time), {
+      time: Math.floor(c.time),
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+    });
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+}
+
 export function TradingChart({
   candles,
   chartType = 'candles',
   overlays = {},
   enabledOverlays = [],
   height = 420,
+  liveTick,
+  granularitySec = 60,
 }: {
   candles: CandleBar[];
   chartType?: 'candles' | 'line';
   overlays?: IndicatorOverlayData;
   enabledOverlays?: Array<'SMA20' | 'EMA9' | 'EMA21' | 'BB' | 'VWAP'>;
   height?: number;
+  liveTick?: LiveTick;
+  granularitySec?: number;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const lineSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const lastBarRef = useRef<CandleBar | null>(null);
   const { resolvedTheme } = useTheme();
+
+  const sortedCandles = useMemo(() => normalizeAndSortCandles(candles), [candles]);
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || candles.length === 0) return;
+    candleSeriesRef.current = null;
+    lineSeriesRef.current = null;
+    lastBarRef.current = null;
+
+    if (!el || sortedCandles.length === 0) return;
 
     const isDark = resolvedTheme === 'dark';
     const chart: IChartApi = createChart(el, {
@@ -77,7 +114,7 @@ export function TradingChart({
         wickDownColor: '#EF4444',
       });
       candleSeries.setData(
-        candles.map((c) => ({
+        sortedCandles.map((c) => ({
           time: c.time as UTCTimestamp,
           open: c.open,
           high: c.high,
@@ -85,18 +122,22 @@ export function TradingChart({
           close: c.close,
         }))
       );
+      candleSeriesRef.current = candleSeries;
     } else {
       const lineSeries = chart.addSeries(LineSeries, {
         color: '#00B894',
         lineWidth: 2,
       });
       lineSeries.setData(
-        candles.map((c) => ({
+        sortedCandles.map((c) => ({
           time: c.time as UTCTimestamp,
           value: c.close,
         }))
       );
+      lineSeriesRef.current = lineSeries;
     }
+
+    lastBarRef.current = { ...sortedCandles[sortedCandles.length - 1] };
 
     const addLineOverlay = (seriesValues: Array<number | null> | undefined, color: string) => {
       if (!seriesValues) return;
@@ -106,13 +147,18 @@ export function TradingChart({
         priceLineVisible: false,
         lastValueVisible: false,
       });
-      const pts: Array<{ time: UTCTimestamp; value: number }> = [];
-      for (let i = 0; i < candles.length; i++) {
+      const ptMap = new Map<number, number>();
+      const len = Math.min(candles.length, seriesValues.length);
+      for (let i = 0; i < len; i++) {
         const val = seriesValues[i];
-        if (val !== null && val !== undefined) {
-          pts.push({ time: candles[i].time as UTCTimestamp, value: val });
+        const t = Math.floor(candles[i]?.time ?? NaN);
+        if (val !== null && val !== undefined && Number.isFinite(val) && Number.isFinite(t)) {
+          ptMap.set(t, val);
         }
       }
+      const pts = Array.from(ptMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
       if (pts.length > 0) line.setData(pts);
     };
 
@@ -135,10 +181,56 @@ export function TradingChart({
     resizeObserver.observe(el);
 
     return () => {
+      candleSeriesRef.current = null;
+      lineSeriesRef.current = null;
+      lastBarRef.current = null;
       resizeObserver.disconnect();
       chart.remove();
     };
-  }, [candles, chartType, enabledOverlays, height, overlays, resolvedTheme]);
+  }, [candles, sortedCandles, chartType, enabledOverlays, height, overlays, resolvedTheme]);
+
+  useEffect(() => {
+    if (!liveTick || !Number.isFinite(liveTick.quote) || !Number.isFinite(liveTick.epoch)) return;
+    const prev = lastBarRef.current;
+    if (!prev) return;
+
+    const gran = Math.max(1, Math.floor(granularitySec || 60));
+    const bucket = Math.floor(liveTick.epoch / gran) * gran;
+    if (bucket < prev.time) return;
+
+    const nextBar: CandleBar =
+      bucket === prev.time
+        ? {
+            time: bucket,
+            open: prev.open,
+            high: Math.max(prev.high, liveTick.quote),
+            low: Math.min(prev.low, liveTick.quote),
+            close: liveTick.quote,
+          }
+        : {
+            time: bucket,
+            open: liveTick.quote,
+            high: liveTick.quote,
+            low: liveTick.quote,
+            close: liveTick.quote,
+          };
+
+    lastBarRef.current = nextBar;
+    if (chartType === 'candles' && candleSeriesRef.current) {
+      candleSeriesRef.current.update({
+        time: nextBar.time as UTCTimestamp,
+        open: nextBar.open,
+        high: nextBar.high,
+        low: nextBar.low,
+        close: nextBar.close,
+      });
+    } else if (chartType === 'line' && lineSeriesRef.current) {
+      lineSeriesRef.current.update({
+        time: nextBar.time as UTCTimestamp,
+        value: nextBar.close,
+      });
+    }
+  }, [liveTick, granularitySec, chartType]);
 
   return (
     <div

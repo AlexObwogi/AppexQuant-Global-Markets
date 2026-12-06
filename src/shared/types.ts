@@ -15,18 +15,17 @@ export interface PlanEntitlements {
   advancedAnalytics: boolean;
   maxDerivConnections: number;
   csvExportLimitPerDay: number;
-  priceMonthlyUsd: number | null; // null if external payment integration pending / custom
+  priceMonthlyUsd: number | null;
 }
 
 export interface UserProfile {
   id: string;
+  derivSub?: string | null;
   email: string | null;
-  fullName: string;
+  fullName: string | null;
   role: UserRole;
   status: UserStatus;
-  emailVerified: boolean;
-  mfaEnabled: boolean;
-  country: string;
+  country: string | null;
   createdAt: string;
   updatedAt: string;
   lastLoginAt?: string;
@@ -56,11 +55,11 @@ export interface UserPreferences {
 
 export interface DerivAccountInfo {
   loginId: string;
-  accountType: 'demo' | 'real';
-  currency: string;
-  balance: number;
-  landingCompany: string;
-  status: 'ACTIVE' | 'DISABLED';
+  accountType: 'demo' | 'real' | null;
+  currency: string | null;
+  balance: number | null;
+  landingCompany: string | null;
+  status: 'ACTIVE' | 'INACTIVE' | 'DISABLED' | null;
   isActive: boolean;
   lastSyncedAt: string;
 }
@@ -83,9 +82,9 @@ export interface SafeDerivConnection {
   status: DerivConnectionStatus;
   primaryLoginId?: string;
   activeLoginId?: string;
-  accountType?: 'demo' | 'real';
-  currency?: string;
-  balance?: number;
+  accountType?: 'demo' | 'real' | null;
+  currency?: string | null;
+  balance?: number | null;
   scopes: string[];
   accounts: DerivAccountInfo[];
   lastSyncedAt?: string;
@@ -93,7 +92,6 @@ export interface SafeDerivConnection {
   lastError?: string | null;
   lastCorrelationId?: string | null;
   redirectUri?: string;
-  registeredCallbacks?: string[];
   subsystems?: {
     oauth: 'HEALTHY' | 'DEGRADED' | 'DISCONNECTED' | 'ACTION_REQUIRED';
     accountDiscovery: 'HEALTHY' | 'DEGRADED' | 'DISCONNECTED';
@@ -105,6 +103,7 @@ export interface SafeDerivConnection {
 export interface AttributionParams {
   affiliate_token?: string;
   t?: string;
+  sidc?: string;
   sidi?: string;
   ca?: string;
   utm_source?: string;
@@ -312,8 +311,8 @@ export interface BotConfig {
   maxDrawdownPct: number;
   maxConsecutiveLosses: number;
   cooldownSeconds: number;
-  scheduleStartUtc: number; // 0-23
-  scheduleEndUtc: number;   // 0-23
+  scheduleStartUtc: number;
+  scheduleEndUtc: number;
   notifyOnTrade: boolean;
   paperMode?: boolean;
 }
@@ -367,6 +366,7 @@ export interface TradeRecord {
   id: string;
   userId: string;
   botId?: string;
+  strategyId?: string;
   accountLoginId: string;
   accountMode: 'demo' | 'real';
   symbol: string;
@@ -374,6 +374,10 @@ export interface TradeRecord {
   contractId?: string;
   transactionRef?: string;
   stake: number;
+  buyPrice?: number;
+  currency?: string;
+  markupPct?: number;
+  markupEstimate?: number;
   payout: number;
   profit: number;
   entrySpot?: number;
@@ -385,36 +389,61 @@ export interface TradeRecord {
   settledAt?: string;
 }
 
-export type FinancialTxType = 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' | 'TRADE_BUY' | 'TRADE_SETTLE' | 'FEE' | 'ADJUSTMENT';
-export type FinancialTxStatus = 'INITIATED' | 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'REJECTED' | 'CANCELLED' | 'FAILED';
+export interface DerivWalletBalanceEntry {
+  balance: string | null;
+  input: string | null;
+  output: string | null;
+}
 
-export interface FinancialTransactionRecord {
+export interface DerivWalletRecord {
+  walletId: string;
+  type: string;
+  balances: Record<string, DerivWalletBalanceEntry>;
+  totalBalance: string | null;
+}
+
+export interface DerivWalletTransactionRecord {
   id: string;
-  userId: string;
-  accountLoginId: string;
-  idempotencyKey: string;
-  txType: FinancialTxType;
-  method: string;
+  walletType: string;
+  txType: string;
+  amount: string | null;
+  currency: string | null;
+  status: string | null;
+  referenceId: string | null;
+  description: string | null;
+  createdAt: string | null;
+}
+
+export interface DerivProposalQuote {
+  id: string;
+  askPrice: number;
+  stake: number;
+  payout: number;
   currency: string;
-  amount: number;
-  fee: number;
-  status: FinancialTxStatus;
-  providerReference: string;
-  cashierUrl?: string;
-  note?: string;
-  createdAt: string;
-  finalizedAt?: string;
+  markupPct: number;
+  markupEstimate: number;
+  totalDebit: number;
+  appMarkupAmountReported: number | null;
+}
+
+export interface MarkupStatisticRecord {
+  id: string;
+  date: string;
+  currency: string;
+  estimatedFromTrades: number;
+  reportedByDeriv: number;
+  variance: number;
+  fetchedAt: string;
+  rawJson?: unknown;
 }
 
 export interface WalletAccountSummary {
   accountLoginId: string;
-  accountType: 'demo' | 'real';
-  currency: string;
-  availableBalance: number;
+  accountType: 'demo' | 'real' | null;
+  currency: string | null;
+  availableBalance: number | null;
   reservedBalance: number;
-  pendingDeposit: number;
-  pendingWithdrawal: number;
-  tradingAccountBalance: number;
+  tradingAccountBalance: number | null;
 }
 
 export interface NotificationRecord {
@@ -461,7 +490,7 @@ export interface SupportTicketRecord {
   messages: Array<{
     id: string;
     senderRole: string;
-    senderEmail: string;
+    senderLabel: string;
     body: string;
     createdAt: string;
   }>;

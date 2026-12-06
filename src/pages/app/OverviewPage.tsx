@@ -127,12 +127,12 @@ export function OverviewPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">
-            Welcome, {user?.fullName || deriv.activeLoginId || user?.email || 'Account'}
+            Welcome, {user?.fullName || deriv.activeLoginId || user?.email || 'QUANTIS Account'}
           </h1>
           <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF]">
             {subscription?.entitlements.name || 'Free'} Plan ·{' '}
             {deriv.connected
-              ? `Connected to ${deriv.activeLoginId} (${deriv.accountType?.toUpperCase()})`
+              ? `Connected to ${deriv.activeLoginId} (${deriv.accountType ? deriv.accountType.toUpperCase() : 'UNKNOWN'})`
               : 'Connect Deriv to activate live execution'}
           </p>
         </div>
@@ -221,11 +221,17 @@ export function OverviewPage() {
         <StatMetric
           label="Active Account Balance"
           value={
-            deriv.connected && deriv.balance !== undefined
-              ? `${deriv.balance.toFixed(2)} ${deriv.currency || 'USD'}`
+            deriv.connected
+              ? deriv.balance !== null && deriv.balance !== undefined
+                ? `${deriv.balance.toFixed(2)} ${deriv.currency || ''}`
+                : 'Unavailable'
               : 'Not connected'
           }
-          subValue={deriv.connected ? `${deriv.accountType?.toUpperCase()} · ${deriv.activeLoginId}` : 'Deriv OAuth pending'}
+          subValue={
+            deriv.connected
+              ? `${deriv.accountType ? deriv.accountType.toUpperCase() : 'UNKNOWN'} · ${deriv.activeLoginId}`
+              : 'Deriv OAuth pending'
+          }
         />
         <StatMetric
           label="Realized Session P&L"

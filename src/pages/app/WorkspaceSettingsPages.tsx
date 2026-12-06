@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Check, ChevronDown, ExternalLink, Link2, RefreshCw, Shield, Unplug } from 'lucide-react';
+import { Bell, Check, ChevronDown, ExternalLink, Link2, RefreshCw, Unplug } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useMarket } from '../../context/MarketContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
@@ -20,7 +20,6 @@ export function ConnectionsPage() {
   const [oauthConfigured, setOauthConfigured] = useState(true);
   const [oauthMeta, setOauthMeta] = useState<{
     activeRedirectUri?: string;
-    registeredCallbacks?: string[];
     scopes?: string;
     droppedLegacyScopes?: string[];
     tokenEndpointAuthMethod?: string;
@@ -36,7 +35,6 @@ export function ConnectionsPage() {
       oauthConfigured: boolean;
       oauthConfig?: {
         activeRedirectUri?: string;
-        registeredCallbacks?: string[];
         scopes?: string;
         droppedLegacyScopes?: string[];
         tokenEndpointAuthMethod?: string;
@@ -58,7 +56,6 @@ export function ConnectionsPage() {
       await startDerivOAuth('/app/connections', action);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to start Deriv OAuth.');
-    } finally {
       setBusy(false);
     }
   };
@@ -69,10 +66,8 @@ export function ConnectionsPage() {
     setBusy(true);
     try {
       await reauthorizeDeriv('/app/connections');
-      setNotice('Deriv OAuth PKCE authorization renewed cleanly.');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to reauthorize Deriv.');
-    } finally {
       setBusy(false);
     }
   };
@@ -102,7 +97,7 @@ export function ConnectionsPage() {
           ) : (
             <>
               <PrimaryButton type="button" onClick={() => connect('connect')} disabled={busy || !oauthConfigured}>
-                <Link2 className="w-4 h-4" /> {busy ? 'Authorizing...' : 'Connect Existing Deriv Account'}
+                <Link2 className="w-4 h-4" /> {busy ? 'Redirecting...' : 'Connect Existing Deriv Account'}
               </PrimaryButton>
               <SecondaryButton type="button" onClick={() => connect('signup')} disabled={busy || !oauthConfigured}>
                 <ExternalLink className="w-4 h-4" /> Create New Deriv Account
@@ -241,37 +236,41 @@ export function ConnectionsPage() {
           <p className="text-sm text-[#6B7280]">No Deriv trading accounts authorized yet.</p>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {deriv.accounts.map((acc) => (
-              <div
-                key={acc.loginId}
-                className={`rounded-lg border p-4 flex items-center justify-between gap-4 ${
-                  acc.isActive
-                    ? 'border-[#00B894] bg-[#00B894]/5'
-                    : 'border-[#E5E7EB] dark:border-[#222834]'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono font-bold">{acc.loginId}</span>
-                    <span className="text-[11px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#F7F8FA] dark:bg-[#171C24]">
-                      {acc.accountType}
+            {deriv.accounts.map((acc) => {
+              const balText =
+                acc.balance !== null && acc.balance !== undefined
+                  ? `${acc.balance.toFixed(2)} ${acc.currency || ''}`
+                  : 'Unavailable';
+              return (
+                <div
+                  key={acc.loginId}
+                  className={`rounded-lg border p-4 flex items-center justify-between gap-4 ${
+                    acc.isActive
+                      ? 'border-[#00B894] bg-[#00B894]/5'
+                      : 'border-[#E5E7EB] dark:border-[#222834]'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-bold">{acc.loginId}</span>
+                      <span className="text-[11px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#F7F8FA] dark:bg-[#171C24]">
+                        {acc.accountType || 'Unavailable'}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-sm font-mono tabular-nums">{balText}</div>
+                  </div>
+                  {acc.isActive ? (
+                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#00B894]">
+                      <Check className="w-4 h-4" /> Active
                     </span>
-                  </div>
-                  <div className="mt-1 text-sm font-mono tabular-nums">
-                    {acc.balance.toFixed(2)} {acc.currency}
-                  </div>
+                  ) : (
+                    <SecondaryButton type="button" onClick={() => switchDerivAccount(acc.loginId)} className="px-3 py-1.5 text-xs">
+                      Switch Active
+                    </SecondaryButton>
+                  )}
                 </div>
-                {acc.isActive ? (
-                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#00B894]">
-                    <Check className="w-4 h-4" /> Active
-                  </span>
-                ) : (
-                  <SecondaryButton type="button" onClick={() => switchDerivAccount(acc.loginId)} className="px-3 py-1.5 text-xs">
-                    Switch Active
-                  </SecondaryButton>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Surface>
@@ -384,7 +383,7 @@ export function BillingPage() {
 export function SettingsPage() {
   const { user, preferences, refreshMe, logout } = useAuth();
   const [fullName, setFullName] = useState(user?.fullName || '');
-  const [country, setCountry] = useState(user?.country || 'KE');
+  const [country, setCountry] = useState(user?.country || '');
   const [quietHoursEnabled, setQuietHoursEnabled] = useState(Boolean(preferences?.quietHoursEnabled));
   const [quietStartUtc, setQuietStartUtc] = useState(preferences?.quietStartUtc ?? 22);
   const [quietEndUtc, setQuietEndUtc] = useState(preferences?.quietEndUtc ?? 6);
@@ -393,15 +392,14 @@ export function SettingsPage() {
   );
   const [notifySignals, setNotifySignals] = useState(preferences?.notifySignals ?? true);
 
-  const [mfaSecret, setMfaSecret] = useState('');
-  const [mfaCode, setMfaCode] = useState('');
-  const [deletePass, setDeletePass] = useState('');
+  const [deleteConfirm, setDeleteConfirm] = useState('');
   const [status, setStatus] = useState('');
+  const [deleteErr, setDeleteErr] = useState('');
 
   useEffect(() => {
     if (user) {
       setFullName(user.fullName || '');
-      setCountry(user.country || 'KE');
+      setCountry(user.country || '');
     }
   }, [user]);
 
@@ -437,43 +435,43 @@ export function SettingsPage() {
     setStatus('Guided Onboarding checklist restored on Workspace Overview.');
   };
 
-  const initMfa = async () => {
-    const res = await apiFetch<{ secret: string }>('/api/auth/mfa/setup', { method: 'POST' });
-    setMfaSecret(res.secret);
-  };
-
-  const confirmMfa = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/auth/mfa/enable', { method: 'POST', body: JSON.stringify({ code: mfaCode }) });
-      setMfaSecret('');
-      setMfaCode('');
-      await refreshMe();
-      setStatus('Two-Factor Authentication enabled.');
-    } catch (err: unknown) {
-      setStatus(err instanceof Error ? err.message : 'Invalid TOTP code.');
-    }
-  };
-
   const deleteAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/auth/account', { method: 'DELETE', body: JSON.stringify({ password: deletePass }) });
+    setDeleteErr('');
+    if (deleteConfirm.trim().toUpperCase() !== 'DELETE') {
+      setDeleteErr('Type DELETE to permanently delete your QUANTIS workspace.');
+      return;
+    }
+    await apiFetch('/api/auth/account', {
+      method: 'DELETE',
+      body: JSON.stringify({ confirmDelete: true }),
+    });
     await logout();
   };
 
   return (
     <div className="max-w-3xl space-y-6">
-      <h1 className="text-2xl font-bold">Account Settings & Security</h1>
+      <h1 className="text-2xl font-bold">Account Settings</h1>
       {status && <div className="rounded-lg border border-[#00B894]/35 bg-[#00B894]/10 p-3 text-xs text-[#00B894]">{status}</div>}
 
       <Surface className="p-6 space-y-4">
         <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold">Profile & Appearance</h2>
+          <h2 className="text-base font-semibold">Deriv Identity & Appearance</h2>
           {preferences?.onboardingDismissed && (
             <SecondaryButton type="button" onClick={restoreOnboarding} className="text-xs px-3 py-1">
               Show Onboarding Guide
             </SecondaryButton>
           )}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono rounded-lg border border-[#E5E7EB] dark:border-[#222834] p-3">
+          <div>
+            <span className="text-[#6B7280]">Deriv Subject: </span>
+            <span>{user?.derivSub || 'Unavailable'}</span>
+          </div>
+          <div>
+            <span className="text-[#6B7280]">Deriv Email: </span>
+            <span>{user?.email || 'Unavailable'}</span>
+          </div>
         </div>
         <div className="flex items-center justify-between">
           <span className="text-sm">Theme Mode</span>
@@ -481,12 +479,12 @@ export function SettingsPage() {
         </div>
         <form onSubmit={saveProfile} className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
           <div>
-            <label className="block text-xs font-medium mb-1">Full Name</label>
-            <FieldInput value={fullName} onChange={(e) => setFullName(e.target.value)} />
+            <label className="block text-xs font-medium mb-1">Display Name</label>
+            <FieldInput value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder="Unavailable" />
           </div>
           <div>
             <label className="block text-xs font-medium mb-1">Country Code</label>
-            <FieldInput value={country} onChange={(e) => setCountry(e.target.value)} />
+            <FieldInput value={country} onChange={(e) => setCountry(e.target.value)} placeholder="Unavailable" />
           </div>
           <div className="sm:col-span-2">
             <PrimaryButton type="submit">Save Profile</PrimaryButton>
@@ -547,34 +545,18 @@ export function SettingsPage() {
         </form>
       </Surface>
 
-      <Surface className="p-6 space-y-4">
-        <h2 className="text-base font-semibold flex items-center gap-2">
-          <Shield className="w-4 h-4 text-[#00B894]" /> Two-Factor Authentication (TOTP)
-        </h2>
-        <p className="text-xs text-[#6B7280]">Status: {user?.mfaEnabled ? 'Enabled' : 'Disabled'}</p>
-        {!user?.mfaEnabled && !mfaSecret && (
-          <SecondaryButton type="button" onClick={initMfa}>Set Up Authenticator App</SecondaryButton>
-        )}
-        {mfaSecret && (
-          <form onSubmit={confirmMfa} className="space-y-3">
-            <div className="rounded bg-[#F7F8FA] dark:bg-[#0B0E11] p-3 font-mono text-xs">
-              Secret Key: {mfaSecret}
-            </div>
-            <FieldInput value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="Enter 6-digit authenticator code" required />
-            <PrimaryButton type="submit">Verify & Enable MFA</PrimaryButton>
-          </form>
-        )}
-      </Surface>
-
       <Surface className="p-6 space-y-3 border-[#EF4444]/30">
-        <h2 className="text-base font-semibold text-[#EF4444]">Delete Account</h2>
-        <p className="text-xs text-[#6B7280]">Permanently remove your QUANTIS profile, strategies, and credentials.</p>
+        <h2 className="text-base font-semibold text-[#EF4444]">Delete Workspace Account</h2>
+        <p className="text-xs text-[#6B7280]">
+          Permanently remove your QUANTIS workspace, strategies, bots, and stored Deriv credentials. Type <span className="font-mono font-bold">DELETE</span> to confirm.
+        </p>
+        {deleteErr && <p className="text-xs text-[#EF4444]">{deleteErr}</p>}
         <form onSubmit={deleteAccount} className="flex flex-wrap gap-3">
           <FieldInput
-            type="password"
-            value={deletePass}
-            onChange={(e) => setDeletePass(e.target.value)}
-            placeholder="Confirm password"
+            type="text"
+            value={deleteConfirm}
+            onChange={(e) => setDeleteConfirm(e.target.value)}
+            placeholder="Type DELETE to confirm"
             className="max-w-xs"
             required
           />
@@ -640,7 +622,7 @@ export function SupportPage() {
             <div className="mt-2 space-y-1 text-xs text-[#6B7280]">
               {t.messages.map((m) => (
                 <div key={m.id}>
-                  <span className="font-semibold">{m.senderRole}:</span> {m.body}
+                  <span className="font-semibold">{m.senderLabel} ({m.senderRole}):</span> {m.body}
                 </div>
               ))}
             </div>

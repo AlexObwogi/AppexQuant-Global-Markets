@@ -1,7 +1,11 @@
 import type { BotLifecycleState, BotRecord, TradeRecord } from '../../shared/types.ts';
 import { computeTradeExpiresAt } from '../../lib/db/prismaRepo.ts';
 import { derivGateway } from '../deriv/gateway.ts';
-import { getSafeDerivConnection, syncDerivConnectionAccounts } from '../deriv/oauth.ts';
+import {
+  DerivApiAuthError,
+  getSafeDerivConnection,
+  syncDerivConnectionAccounts,
+} from '../deriv/oauth.ts';
 import { generateId } from '../services/crypto.ts';
 import { evaluateStrategySignalAtBar } from '../services/indicators.ts';
 import { evaluateTradeRisk, validateBotRiskBounds } from '../services/riskEngine.ts';
@@ -151,6 +155,18 @@ class BotWorkerEngine {
       return;
     }
 
+    if (
+      !bot.config.paperMode &&
+      activeAccount &&
+      ((activeAccount.accountType !== 'demo' && activeAccount.accountType !== 'real') ||
+        activeAccount.balance === null ||
+        !Number.isFinite(activeAccount.balance) ||
+        !activeAccount.currency)
+    ) {
+      syncDerivConnectionAccounts(bot.userId).catch(() => {});
+      return;
+    }
+
     if (bot.tradesCount >= bot.config.maxTradesPerSession) {
       store.saveBot({
         ...bot,
@@ -163,7 +179,11 @@ class BotWorkerEngine {
 
     const granularity = Number(bot.config.dsl.timeframe) || 60;
     const { candles, source } = await derivGateway.getCandles(bot.config.symbol, granularity, 120);
-    if (source !== 'DERIV_LIVE' || candles.length < 30 || derivGateway.isMarketDataStale()) {
+    const liveTick = derivGateway.getTick(bot.config.symbol);
+    const symbolStale =
+      derivGateway.isSymbolStale(bot.config.symbol) &&
+      !(liveTick && Date.now() - liveTick.receivedAt <= 20_000);
+    if (source !== 'DERIV_LIVE' || candles.length < 30 || symbolStale) {
       return;
     }
 
@@ -203,14 +223,18 @@ class BotWorkerEngine {
       return;
     }
 
+    const accountType = activeAccount!.accountType as 'demo' | 'real';
+    const accountCurrency = activeAccount!.currency!;
+    const accountBalance = activeAccount!.balance as number;
+
     const risk = evaluateTradeRisk({
       userId: bot.userId,
       botId: bot.id,
       symbol: bot.config.symbol,
       stake: bot.config.stake,
-      accountMode: activeAccount!.accountType,
+      accountMode: accountType,
       executionSource: 'AUTOMATED',
-      accountBalance: activeAccount!.balance,
+      accountBalance,
       connectionConnected: conn.connected,
       consecutiveLossesOverride: bot.consecutiveLosses,
     });
@@ -241,11 +265,13 @@ class BotWorkerEngine {
       id: tradeId,
       userId: bot.userId,
       botId: bot.id,
+      strategyId: bot.config.strategyId,
       accountLoginId: activeAccount!.loginId,
-      accountMode: activeAccount!.accountType,
+      accountMode: accountType,
       symbol: bot.config.symbol,
       contractType: direction,
       stake: bot.config.stake,
+      currency: accountCurrency,
       payout: 0,
       profit: 0,
       status: 'OPEN',
@@ -258,18 +284,22 @@ class BotWorkerEngine {
       const exec = await derivGateway.executeContractOrder({
         userId: bot.userId,
         accountLoginId: activeAccount!.loginId,
+        accountMode: accountType,
         symbol: bot.config.symbol,
         contractType: direction,
         stake: bot.config.stake,
         duration: bot.config.dsl.duration,
         durationUnit: bot.config.dsl.durationUnit,
-        currency: activeAccount!.currency,
+        currency: accountCurrency,
       });
 
       store.saveTrade({
         ...pendingTrade,
         contractId: exec.contractId,
         transactionRef: exec.transactionRef,
+        buyPrice: exec.buyPrice,
+        markupPct: exec.markupPct,
+        markupEstimate: exec.markupEstimate,
         payout: exec.payout,
         entrySpot: exec.entrySpot,
       });
@@ -281,21 +311,24 @@ class BotWorkerEngine {
           bot.userId,
           'TRADE_EXECUTION',
           `Automated ${direction} Opened`,
-          `${bot.config.name} opened ${direction} on ${bot.config.symbol} ($${bot.config.stake.toFixed(2)}).`
+          `${bot.config.name} opened ${direction} on ${bot.config.symbol} (${bot.config.stake.toFixed(2)} ${accountCurrency}).`
         );
       }
 
       syncDerivConnectionAccounts(bot.userId).catch(() => {});
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Automated execution error.';
+      const isAuthErr = err instanceof DerivApiAuthError;
       store.saveTrade({
         ...pendingTrade,
-        status: 'UNCERTAIN',
+        status: isAuthErr ? 'FAILED' : 'UNCERTAIN',
+        markupPct: 0,
+        markupEstimate: 0,
       });
       const latestBot = store.getBot(bot.userId, bot.id) || bot;
       store.saveBot({
         ...latestBot,
-        state: 'FAILED',
+        state: isAuthErr ? 'REQUIRES_REAUTHORIZATION' : 'FAILED',
         haltReason: message,
         updatedAt: new Date().toISOString(),
       });

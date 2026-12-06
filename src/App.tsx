@@ -20,11 +20,8 @@ import {
 import {
   AuthCallbackPage,
   AuthErrorPage,
-  ForgotPasswordPage,
   LoginPage,
   RegisterPage,
-  ResetPasswordPage,
-  VerifyEmailPage,
 } from './pages/public/AuthPages.tsx';
 import { LearningPage, PartnersPage } from './pages/app/PartnersAndLearningPages.tsx';
 
@@ -57,13 +54,12 @@ import {
 import {
   AdminAuditPage,
   AdminBotsPage,
+  AdminCommissionsPage,
   AdminConnectionsPage,
-  AdminFinancialMonitoringPage,
   AdminOverviewPage,
   AdminSubscriptionsPage,
   AdminSupportPage,
   AdminSystemPage,
-  AdminTransactionsPage,
   AdminUsersPage,
 } from './pages/admin/AdminPages.tsx';
 
@@ -240,8 +236,8 @@ export function App() {
                       subtitle="Defense-in-depth protections for trader accounts, tokens, and operational governance."
                       sections={[
                         {
-                          heading: 'Credential Encryption & Session Isolation',
-                          body: 'Deriv tokens are encrypted at rest using AES-256-GCM. Passwords use salted scrypt hashing, and accounts support RFC 6238 TOTP Two-Factor Authentication.',
+                          heading: 'Deriv OAuth 2.0 PKCE & Session Isolation',
+                          body: 'QUANTIS delegates user sign-in exclusively to Deriv OAuth 2.0 with PKCE and OIDC token verification. Deriv credentials are encrypted at rest using AES-256-GCM with HKDF-derived keys and opaque HttpOnly Postgres-backed sessions.',
                         },
                         {
                           heading: 'Role-Based Access & Audit Logging',
@@ -280,7 +276,11 @@ export function App() {
                       sections={[
                         {
                           heading: 'Platform Scope',
-                          body: 'QUANTIS provides software tools for quantitative analysis, automated execution orchestration via third-party broker APIs, and financial record tracking. QUANTIS does not act as a custodian or provide individualized investment advice.',
+                          body: 'QUANTIS provides software tools for quantitative analysis, automated execution orchestration via third-party broker APIs, and wallet reporting. QUANTIS does not act as a custodian or provide individualized investment advice.',
+                        },
+                        {
+                          heading: 'Deriv App Markup Disclosure',
+                          body: 'Options contracts executed through QUANTIS may include a configured application markup fee (up to 3% of contract stake) processed directly by Deriv via app_markup_percentage. Each trade preview itemizes the exact stake, configured markup rate, estimated markup fee, and total debit before confirmation.',
                         },
                       ]}
                     />
@@ -318,9 +318,7 @@ export function App() {
                 />
                 <Route path="/login" element={<LoginPage />} />
                 <Route path="/register" element={<RegisterPage />} />
-                <Route path="/forgot-password" element={<ForgotPasswordPage />} />
-                <Route path="/reset-password" element={<ResetPasswordPage />} />
-                <Route path="/verify-email" element={<VerifyEmailPage />} />
+                <Route path="/signup" element={<RegisterPage />} />
                 <Route path="/auth/error" element={<AuthErrorPage />} />
                 <Route path="/auth/callback" element={<AuthCallbackPage />} />
               </Route>
@@ -376,8 +374,7 @@ export function App() {
                 <Route path="connections" element={<AdminConnectionsPage />} />
                 <Route path="bots" element={<AdminBotsPage />} />
                 <Route path="subscriptions" element={<AdminSubscriptionsPage />} />
-                <Route path="transactions" element={<AdminTransactionsPage />} />
-                <Route path="financial-monitoring" element={<AdminFinancialMonitoringPage />} />
+                <Route path="commissions" element={<AdminCommissionsPage />} />
                 <Route path="audit" element={<AdminAuditPage />} />
                 <Route path="support" element={<AdminSupportPage />} />
                 <Route path="system" element={<AdminSystemPage />} />

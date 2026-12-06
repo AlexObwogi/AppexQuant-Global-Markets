@@ -20,21 +20,7 @@ function record(name, passed, detail) {
   console.log(`[${tag}] ${name} — ${detail}`);
 }
 
-function extractCookies(res) {
-  if (typeof res.headers.getSetCookie === 'function') {
-    return res.headers.getSetCookie();
-  }
-  const single = res.headers.get('set-cookie');
-  return single ? [single] : [];
-}
-
 async function run() {
-  const email = `smoke.${Date.now()}.${Math.random().toString(36).slice(2, 7)}@quantis-smoke.invalid`;
-  const password = `Smk!${Math.random().toString(36).slice(2, 10)}9A`;
-  let accessToken = '';
-  let csrfToken = '';
-  let cookiePair = '';
-
   // 1. GET /api/health
   try {
     const res = await fetch(`${baseUrl}/api/health`);
@@ -61,126 +47,73 @@ async function run() {
     record(
       '2. GET /api/ready',
       ok,
-      `status=${res.status}, ready=${Boolean(body?.ready)}, leader=${Boolean(body?.leader)}, migrationsVerified=${Boolean(body?.migrationsVerified)}`
+      `status=${res.status}, ready=${Boolean(body?.ready)}, leader=${Boolean(body?.leader)}`
     );
   } catch (err) {
     record('2. GET /api/ready', false, err instanceof Error ? err.message : 'Request failed');
   }
 
-  // 3. GET /api/market/symbols
+  // 3. GET /api/market/config & GET /api/market/symbols
   try {
-    const res = await fetch(`${baseUrl}/api/market/symbols`);
-    const body = await res.json();
-    const count = Array.isArray(body?.symbols) ? body.symbols.length : 0;
-    const validSource = body?.source === 'DERIV_LIVE' || body?.source === 'FALLBACK';
-    const ok = res.status === 200 && count > 0 && validSource && typeof body?.stale === 'boolean';
-    record(
-      '3. GET /api/market/symbols',
-      ok,
-      `status=${res.status}, count=${count}, source=${String(body?.source)}, stale=${String(body?.stale)}`
-    );
-  } catch (err) {
-    record('3. GET /api/market/symbols', false, err instanceof Error ? err.message : 'Request failed');
-  }
-
-  // 4. GET /api/deriv/stream (removed relay MUST return 404)
-  try {
-    const res = await fetch(`${baseUrl}/api/deriv/stream`);
-    record('4. GET /api/deriv/stream removed (404)', res.status === 404, `status=${res.status}`);
-  } catch (err) {
-    record('4. GET /api/deriv/stream removed (404)', false, err instanceof Error ? err.message : 'Request failed');
-  }
-
-  // 5. POST /api/auth/register + CSRF enforcement check
-  try {
-    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password, fullName: 'Smoke Verifier', country: 'KE' }),
-    });
-    const regBody = await regRes.json();
-    accessToken = String(regBody?.accessToken || '');
-    csrfToken = String(regBody?.csrfToken || '');
-    const setCookies = extractCookies(regRes);
-    const sessCookie = setCookies.find((c) => c.startsWith('quantis_session=')) || '';
-    cookiePair = sessCookie ? sessCookie.split(';')[0] : '';
-
-    let csrfBlockedWithoutHeader = false;
-    let csrfAllowedWithHeader = false;
-    if (cookiePair && csrfToken) {
-      const noCsrf = await fetch(`${baseUrl}/api/auth/preferences`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
-        body: JSON.stringify({ defaultSymbol: 'R_100' }),
-      });
-      csrfBlockedWithoutHeader = noCsrf.status === 403;
-
-      const withCsrf = await fetch(`${baseUrl}/api/auth/preferences`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Cookie: cookiePair, 'X-CSRF-Token': csrfToken },
-        body: JSON.stringify({ defaultSymbol: 'R_100' }),
-      });
-      csrfAllowedWithHeader = withCsrf.status === 200;
-    }
-
+    const cfgRes = await fetch(`${baseUrl}/api/market/config`);
+    const cfgBody = await cfgRes.json();
+    const symRes = await fetch(`${baseUrl}/api/market/symbols`);
+    const symBody = await symRes.json();
+    const count = Array.isArray(symBody?.symbols) ? symBody.symbols.length : 0;
+    const validSource = symBody?.source === 'DERIV_LIVE' || symBody?.source === 'UNAVAILABLE';
     const ok =
-      regRes.status === 201 &&
-      Boolean(accessToken) &&
-      regBody?.verificationToken === undefined &&
-      (!cookiePair || (csrfBlockedWithoutHeader && csrfAllowedWithHeader));
-
+      cfgRes.status === 200 &&
+      typeof cfgBody?.publicWsUrl === 'string' &&
+      symRes.status === 200 &&
+      validSource &&
+      typeof symBody?.stale === 'boolean';
     record(
-      '5. POST /api/auth/register + CSRF enforcement',
+      '3. GET /api/market/config & /api/market/symbols',
       ok,
-      `status=${regRes.status}, hasToken=${Boolean(accessToken)}, hasCookie=${Boolean(cookiePair)}, csrfEnforced=${csrfBlockedWithoutHeader && csrfAllowedWithHeader}`
+      `cfgStatus=${cfgRes.status}, symStatus=${symRes.status}, count=${count}, source=${String(symBody?.source)}, stale=${String(symBody?.stale)}`
     );
   } catch (err) {
-    record('5. POST /api/auth/register + CSRF enforcement', false, err instanceof Error ? err.message : 'Request failed');
+    record('3. GET /api/market/config & /api/market/symbols', false, err instanceof Error ? err.message : 'Request failed');
   }
 
-  // 6. POST /api/auth/login (valid + invalid password)
+  // 4. Removed routes MUST return 404 (legacy password auth, /api/deriv/stream, /api/deriv/otp)
   try {
-    const badRes = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password: 'WrongPassword123!' }),
-    });
-    const goodRes = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    });
-    const goodBody = await goodRes.json();
-    if (goodBody?.accessToken) {
-      accessToken = String(goodBody.accessToken);
-    }
-    const ok = badRes.status === 401 && goodRes.status === 200 && Boolean(goodBody?.user?.id);
-    record('6. POST /api/auth/login (wrong=401, valid=200)', ok, `badStatus=${badRes.status}, goodStatus=${goodRes.status}`);
+    const [streamRes, otpRes, loginRes, regRes] = await Promise.all([
+      fetch(`${baseUrl}/api/deriv/stream`),
+      fetch(`${baseUrl}/api/deriv/otp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
+      fetch(`${baseUrl}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
+      fetch(`${baseUrl}/api/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
+    ]);
+    const ok =
+      streamRes.status === 404 &&
+      otpRes.status === 404 &&
+      loginRes.status === 404 &&
+      regRes.status === 404;
+    record(
+      '4. Removed endpoints return 404',
+      ok,
+      `stream=${streamRes.status}, otp=${otpRes.status}, login=${loginRes.status}, register=${regRes.status}`
+    );
   } catch (err) {
-    record('6. POST /api/auth/login (wrong=401, valid=200)', false, err instanceof Error ? err.message : 'Request failed');
+    record('4. Removed endpoints return 404', false, err instanceof Error ? err.message : 'Request failed');
   }
 
-  // 7. GET /api/auth/session
+  // 5. GET /api/auth/session unauthenticated
   try {
-    const res = await fetch(`${baseUrl}/api/auth/session`, {
-      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
-    });
+    const res = await fetch(`${baseUrl}/api/auth/session`);
     const body = await res.json();
-    const ok = res.status === 200 && body?.authenticated === true && body?.user?.email === email;
-    record('7. GET /api/auth/session', ok, `status=${res.status}, authenticated=${Boolean(body?.authenticated)}`);
+    const ok = res.status === 200 && body?.authenticated === false;
+    record('5. GET /api/auth/session (unauthenticated)', ok, `status=${res.status}, authenticated=${Boolean(body?.authenticated)}`);
   } catch (err) {
-    record('7. GET /api/auth/session', false, err instanceof Error ? err.message : 'Request failed');
+    record('5. GET /api/auth/session (unauthenticated)', false, err instanceof Error ? err.message : 'Request failed');
   }
 
-  // 8. POST /api/deriv/oauth/start (authorizeUrl structure check without exposing state/tokens)
+  // 6. POST /api/deriv/oauth/start (PKCE authorizeUrl check without exposing secrets)
   try {
     const res = await fetch(`${baseUrl}/api/deriv/oauth/start`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-      },
-      body: JSON.stringify({ action: 'connect', destination: '/app/connections' }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'connect', destination: '/app' }),
     });
     const body = await res.json();
     let validAuthorizeUrl = false;
@@ -192,33 +125,38 @@ async function run() {
         Boolean(parsed.searchParams.get('code_challenge')) &&
         Boolean(parsed.searchParams.get('redirect_uri'));
     }
-    record('8. POST /api/deriv/oauth/start (PKCE authorizeUrl)', res.status === 200 && validAuthorizeUrl, `status=${res.status}, validUrl=${validAuthorizeUrl}`);
+    record(
+      '6. POST /api/deriv/oauth/start (PKCE authorizeUrl)',
+      res.status === 200 && validAuthorizeUrl,
+      `status=${res.status}, validUrl=${validAuthorizeUrl}`
+    );
   } catch (err) {
-    record('8. POST /api/deriv/oauth/start (PKCE authorizeUrl)', false, err instanceof Error ? err.message : 'Request failed');
+    record('6. POST /api/deriv/oauth/start (PKCE authorizeUrl)', false, err instanceof Error ? err.message : 'Request failed');
   }
 
-  // 9. DELETE /api/auth/account (cleanup smoke user)
+  // 7. Protected routes fail closed with 401 when unauthenticated
   try {
-    const res = await fetch(`${baseUrl}/api/auth/account`, {
-      method: 'DELETE',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-      },
-      body: JSON.stringify({ password }),
-    });
-    const ok = res.status === 200;
-    record('9. DELETE /api/auth/account (cleanup)', ok, `status=${res.status}`);
+    const [balRes, walletRes, adminCommRes] = await Promise.all([
+      fetch(`${baseUrl}/api/deriv/balance`),
+      fetch(`${baseUrl}/api/wallet/summary`),
+      fetch(`${baseUrl}/api/admin/commissions/summary`),
+    ]);
+    const ok = balRes.status === 401 && walletRes.status === 401 && adminCommRes.status === 401;
+    record(
+      '7. Protected endpoints require auth (401)',
+      ok,
+      `balance=${balRes.status}, wallet=${walletRes.status}, commissions=${adminCommRes.status}`
+    );
   } catch (err) {
-    record('9. DELETE /api/auth/account (cleanup)', false, err instanceof Error ? err.message : 'Request failed');
+    record('7. Protected endpoints require auth (401)', false, err instanceof Error ? err.message : 'Request failed');
   }
 
   const passedCount = results.filter((r) => r.passed).length;
   console.log(`\nSummary: ${passedCount}/${results.length} automated checks passed.`);
-  console.log('\nManual Post-Deploy Deriv Live Checklist (cannot be automated safely without a real user session):');
-  console.log('  [ ] 1. Open /app/connections and click "Connect Existing Deriv Account" -> verify redirect to Deriv OAuth and clean return to ?oauth=success (no duplicate query param).');
-  console.log('  [ ] 2. Confirm REAL account (CR...) is selected as active when present alongside Demo (VRTC...).');
-  console.log('  [ ] 3. Place one minimum-stake real or demo trade on /app/trade -> verify open trade appears and settles automatically via worker (~2.5s after expiry).');
+  console.log('\nManual Post-Deploy Deriv Live Checklist:');
+  console.log('  [ ] 1. Open /login and click "Continue with Deriv" -> verify full-page redirect to auth.deriv.com and clean return to /app.');
+  console.log('  [ ] 2. Confirm REAL account is selected as active when present alongside Demo, and balance + wallet transactions match Deriv.');
+  console.log('  [ ] 3. Place one minimum-stake trade on /app/trade -> verify proposal markup preview, trade execution, and automatic settlement.');
   console.log('  [ ] 4. Verify live balance & trade history persist across a hard browser reload and container restart.');
 
   if (passedCount !== results.length) {

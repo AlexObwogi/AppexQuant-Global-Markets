@@ -75,8 +75,11 @@ export async function scanSingleInstrument(
   const macdHistogram = lastNonNull(macd.histogram);
   const latestClose = closes[closes.length - 1];
   const quote = tick?.quote ?? latestClose;
+  const symbolStale =
+    derivGateway.isSymbolStale(symbol) &&
+    !(tick && Date.now() - tick.receivedAt <= 20_000);
 
-  if (gatewayStatus.stale && !tick) {
+  if (symbolStale) {
     return {
       symbol,
       displayName,
@@ -280,6 +283,11 @@ export async function evaluateMarketAlertsForUser(userId: string): Promise<{
   for (const alert of alerts) {
     if (!alert.active) continue;
     const tick = derivGateway.getTick(alert.symbol);
+    const symbolStale =
+      derivGateway.isSymbolStale(alert.symbol) &&
+      !(tick && Date.now() - tick.receivedAt <= 20_000);
+    if (symbolStale) continue;
+
     let met = false;
     let detail = '';
 

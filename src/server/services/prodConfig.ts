@@ -1,8 +1,19 @@
 import { logger } from './logger.ts';
+import { OFFICIAL_DERIV_OAUTH2_SCOPES } from '../deriv/scopes.ts';
 
 export interface ProductionEnvValidationResult {
   ok: boolean;
   invalidVars: string[];
+}
+
+export function getValidatedMarkupPct(env: Record<string, string | undefined> = process.env): number {
+  const raw = env.DERIV_MARKUP_PCT;
+  if (raw === undefined || raw.trim() === '') return 0;
+  const num = Number(raw.trim());
+  if (!Number.isFinite(num) || num < 0 || num > 3) {
+    throw new Error('DERIV_MARKUP_PCT must be a finite number between 0 and 3.');
+  }
+  return num;
 }
 
 export function validateProductionEnv(env: Record<string, string | undefined> = process.env): ProductionEnvValidationResult {
@@ -55,6 +66,22 @@ export function validateProductionEnv(env: Record<string, string | undefined> = 
   const rawTrustProxy = (env.TRUST_PROXY_HOPS ?? '').trim();
   if (!/^\d+$/.test(rawTrustProxy) || Number(rawTrustProxy) < 0) {
     invalidVars.push('TRUST_PROXY_HOPS');
+  }
+
+  if (env.DERIV_MARKUP_PCT !== undefined && env.DERIV_MARKUP_PCT.trim() !== '') {
+    try {
+      getValidatedMarkupPct(env);
+    } catch {
+      invalidVars.push('DERIV_MARKUP_PCT');
+    }
+  }
+
+  if (env.DERIV_OAUTH_SCOPES && env.DERIV_OAUTH_SCOPES.trim() !== '') {
+    const tokens = env.DERIV_OAUTH_SCOPES.split(/[\s,+]+/).map((t) => t.trim().toLowerCase()).filter(Boolean);
+    const officialSet = new Set<string>(OFFICIAL_DERIV_OAUTH2_SCOPES);
+    if (tokens.some((t) => !officialSet.has(t) || t === 'application_read')) {
+      invalidVars.push('DERIV_OAUTH_SCOPES');
+    }
   }
 
   if (env.VITEST) {

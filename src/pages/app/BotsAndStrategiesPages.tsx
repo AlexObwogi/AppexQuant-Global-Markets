@@ -163,11 +163,18 @@ export function BotsPage() {
                 {deriv.accounts.length === 0 ? (
                   <option value="">Connect Deriv account first</option>
                 ) : (
-                  deriv.accounts.map((acc) => (
-                    <option key={acc.loginId} value={acc.loginId}>
-                      {acc.accountType.toUpperCase()} · {acc.loginId} ({acc.balance.toFixed(2)} {acc.currency})
-                    </option>
-                  ))
+                  deriv.accounts.map((acc) => {
+                    const typeTag = acc.accountType ? acc.accountType.toUpperCase() : 'UNKNOWN';
+                    const balStr =
+                      acc.balance !== null && acc.balance !== undefined
+                        ? `${acc.balance.toFixed(2)} ${acc.currency || ''}`
+                        : 'Unavailable';
+                    return (
+                      <option key={acc.loginId} value={acc.loginId}>
+                        {typeTag} · {acc.loginId} ({balStr})
+                      </option>
+                    );
+                  })
                 )}
               </FieldSelect>
             </div>

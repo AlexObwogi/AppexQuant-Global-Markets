@@ -6,35 +6,64 @@ import type {
   SafeDerivConnection,
   UserRole,
 } from '../../shared/types.ts';
-import { decryptSensitive, encryptSensitive, generateId, hashPassword } from '../services/crypto.ts';
-import { store, type StoredAuthUser, type StoredOAuthTransaction } from '../store/persistence.ts';
+import {
+  generateId,
+  generateOpaqueToken,
+  sha256Hex,
+  timingSafeEqualStrings,
+} from '../services/crypto.ts';
+import {
+  store,
+  type StoredAuthUser,
+  type StoredOAuthTransaction,
+  type StoredSession,
+} from '../store/persistence.ts';
 import { resolveDerivOAuthScopes } from './scopes.ts';
+import {
+  parseDerivNicknamePayload,
+  parseDerivOptionsAccountsPayload,
+} from './schemas.ts';
 import { getPrismaClient, reportPrismaError } from '../../lib/db/client.ts';
-import { findUserIdByDerivAccountsInPrisma, saveAttributionToPrisma, syncUserToPrisma } from '../../lib/db/prismaRepo.ts';
+import {
+  findUserIdByDerivAccountsInPrisma,
+  findUserIdByDerivSubInPrisma,
+  sanitizeStoredUserText,
+  saveAttributionToPrisma,
+  syncUserToPrisma,
+} from '../../lib/db/prismaRepo.ts';
 import { getRealExecutionSocketHealth, getRealMarketFeedHealth } from './statusRegistry.ts';
 import { logger } from '../services/logger.ts';
-
-export const REGISTERED_CALLBACK_PATHS = [
-  '/api/auth/deriv/callback',
-  '/api/deriv/callback',
-  '/auth/callback',
-  '/auth/deriv/callback',
-  '/callback',
-] as const;
 
 export interface DerivOAuthConfig {
   clientId: string;
   tokenEndpointAuthMethod: 'none';
   authUrl: string;
   tokenUrl: string;
+  apiRootUrl: string;
   apiBaseUrl: string;
   scopes: string;
   scopeList: string[];
   droppedLegacyScopes: string[];
   redirectUri: string;
-  registeredCallbacks: string[];
   affiliateToken?: string;
   utmMedium?: string;
+}
+
+export class DerivOAuthFlowError extends Error {
+  public readonly code: string;
+  public readonly correlationId: string;
+
+  constructor(code: string, correlationId: string, message: string) {
+    super(message);
+    this.name = 'DerivOAuthFlowError';
+    this.code = code;
+    this.correlationId = correlationId;
+  }
+}
+
+export function normalizeDerivApiRoot(raw?: string): string {
+  const clean = (raw || 'https://api.derivws.com').trim().replace(/\/+$/, '');
+  return clean.replace(/\/trading\/v1\/options$/i, '');
 }
 
 function normalizeOrigin(raw?: string): string | null {
@@ -48,66 +77,7 @@ function normalizeOrigin(raw?: string): string | null {
   }
 }
 
-function normalizeCallbackPath(pathname: string): string {
-  const cleaned = pathname.replace(/\/+$/, '') || '/';
-  return cleaned;
-}
-
-export function isAllowedCallbackPath(pathname: string): boolean {
-  const norm = normalizeCallbackPath(pathname);
-  return (REGISTERED_CALLBACK_PATHS as readonly string[]).includes(norm);
-}
-
-export function buildRegisteredCallbacksForOrigin(origin: string): string[] {
-  const cleanOrigin = origin.replace(/\/+$/, '');
-  return REGISTERED_CALLBACK_PATHS.map((p) => `${cleanOrigin}${p}`);
-}
-
-export function isAllowedRedirectUri(candidate: string, requestOrigin?: string): boolean {
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    if (!isAllowedCallbackPath(parsed.pathname)) return false;
-
-    const allowedOrigins = new Set<string>();
-    const pushOrigin = (v?: string) => {
-      const o = normalizeOrigin(v);
-      if (o) allowedOrigins.add(o);
-    };
-
-    pushOrigin(requestOrigin);
-    pushOrigin(process.env.APP_URL);
-    pushOrigin(process.env.NEXT_PUBLIC_SITE_URL);
-    pushOrigin(process.env.VITE_REDIRECT_URI);
-    pushOrigin(process.env.DERIV_REDIRECT_URI);
-
-    const extraAllowed = (process.env.DERIV_ALLOWED_REDIRECT_URIS || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    for (const item of extraAllowed) {
-      if (item === candidate) return true;
-      pushOrigin(item);
-    }
-
-    if (allowedOrigins.has(parsed.origin)) return true;
-
-    // Allow local or Vercel preview runtimes when matching requestOrigin
-    if (
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname.endsWith('.vercel.app')
-    ) {
-      return requestOrigin ? parsed.origin === normalizeOrigin(requestOrigin) : true;
-    }
-
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-export function getDerivOAuthConfig(requestOrigin?: string, preferredCallbackPath?: string): DerivOAuthConfig {
+export function getDerivOAuthConfig(requestOrigin?: string): DerivOAuthConfig {
   const clientId = (
     process.env.DERIV_CLIENT_ID ||
     process.env.DERIV_APP_ID ||
@@ -116,64 +86,37 @@ export function getDerivOAuthConfig(requestOrigin?: string, preferredCallbackPat
   ).trim();
   const authUrl = (process.env.DERIV_AUTH_URL || 'https://auth.deriv.com/oauth2/auth').trim();
   const tokenUrl = (process.env.DERIV_TOKEN_URL || 'https://auth.deriv.com/oauth2/token').trim();
-  const apiBaseUrl = (process.env.DERIV_API_BASE_URL || 'https://api.derivws.com/trading/v1/options').trim();
-  const resolvedScopes = resolveDerivOAuthScopes();
-  const scopes = resolvedScopes.scopeString;
+  const apiRootUrl = normalizeDerivApiRoot(process.env.DERIV_API_BASE_URL);
+  const apiBaseUrl = `${apiRootUrl}/trading/v1/options`;
+
+  // End-user OAuth flows strictly exclude application_read
+  const resolvedScopes = resolveDerivOAuthScopes(process.env.DERIV_OAUTH_SCOPES, {
+    allowApplicationRead: false,
+  });
+
   const affiliateToken = process.env.DERIV_AFFILIATE_TOKEN?.trim() || undefined;
   const utmMedium = process.env.DERIV_UTM_MEDIUM?.trim() || undefined;
 
-  const normalizedRequestOrigin = normalizeOrigin(requestOrigin);
-  const appOrigin = normalizeOrigin(process.env.APP_URL) || normalizeOrigin(process.env.NEXT_PUBLIC_SITE_URL);
-  const baseOrigin = normalizedRequestOrigin || appOrigin || 'http://localhost:3000';
+  const configuredRedirect = process.env.DERIV_REDIRECT_URI?.trim() || process.env.VITE_REDIRECT_URI?.trim();
+  const fallbackOrigin =
+    normalizeOrigin(requestOrigin) ||
+    normalizeOrigin(process.env.APP_URL) ||
+    normalizeOrigin(process.env.NEXT_PUBLIC_SITE_URL) ||
+    'http://localhost:3000';
 
-  const configuredRedirect = process.env.DERIV_REDIRECT_URI?.trim();
-  const viteRedirect = process.env.VITE_REDIRECT_URI?.trim();
-  let callbackPath = '/api/auth/deriv/callback';
-
-  if (preferredCallbackPath && isAllowedCallbackPath(preferredCallbackPath)) {
-    callbackPath = normalizeCallbackPath(preferredCallbackPath);
-  } else if (configuredRedirect) {
-    try {
-      const parsedConfigured = new URL(configuredRedirect);
-      if (isAllowedCallbackPath(parsedConfigured.pathname)) {
-        callbackPath = normalizeCallbackPath(parsedConfigured.pathname);
-      }
-    } catch {
-      // ignore invalid URL syntax in env
-    }
-  }
-
-  let redirectUri = `${baseOrigin}${callbackPath}`;
-
-  // If explicit DERIV_REDIRECT_URI shares the active origin (or no requestOrigin provided), use it verbatim
-  if (configuredRedirect && !preferredCallbackPath) {
-    const cfgOrigin = normalizeOrigin(configuredRedirect);
-    if (cfgOrigin && (!normalizedRequestOrigin || cfgOrigin === normalizedRequestOrigin)) {
-      redirectUri = configuredRedirect;
-    }
-  } else if (viteRedirect && !preferredCallbackPath) {
-    const vOrigin = normalizeOrigin(viteRedirect);
-    if (vOrigin && (!normalizedRequestOrigin || vOrigin === normalizedRequestOrigin)) {
-      redirectUri = viteRedirect;
-    }
-  }
-
-  const registeredCallbacks = buildRegisteredCallbacksForOrigin(baseOrigin);
-  if (configuredRedirect && !registeredCallbacks.includes(configuredRedirect)) {
-    registeredCallbacks.push(configuredRedirect);
-  }
+  const redirectUri = configuredRedirect || `${fallbackOrigin}/api/auth/deriv/callback`;
 
   return {
     clientId,
     tokenEndpointAuthMethod: 'none',
     authUrl,
     tokenUrl,
+    apiRootUrl,
     apiBaseUrl,
-    scopes,
+    scopes: resolvedScopes.scopeString,
     scopeList: resolvedScopes.scopes,
-    droppedLegacyScopes: resolvedScopes.droppedLegacyScopes,
+    droppedLegacyScopes: resolvedScopes.droppedScopes,
     redirectUri,
-    registeredCallbacks,
     affiliateToken,
     utmMedium,
   };
@@ -183,42 +126,60 @@ export function isDerivOAuthConfigured(): boolean {
   return Boolean(getDerivOAuthConfig().clientId);
 }
 
+export function isAllowedRedirectUri(candidate: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return parsed.pathname.replace(/\/+$/, '') === '/api/auth/deriv/callback';
+  } catch {
+    return false;
+  }
+}
+
 function createPkcePair(): { codeVerifier: string; codeChallenge: string } {
   const codeVerifier = crypto.randomBytes(48).toString('base64url');
   const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
   return { codeVerifier, codeChallenge };
 }
 
-export function sanitizeDestinationPath(raw?: string, fallback = '/app/connections'): string {
+export function sanitizeDestinationPath(raw?: string, fallback = '/app'): string {
   if (!raw) return fallback;
   const trimmed = raw.trim();
-  // Only allow strict relative paths inside QUANTIS (prevent open redirects / protocol-relative URLs)
   if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('://')) {
     return trimmed;
   }
   return fallback;
 }
 
-export function initiateDerivOAuth(params: {
+function pickSinglePartnerParam(attribution?: AttributionParams): [string, string] | null {
+  if (!attribution) return null;
+  const order: Array<keyof AttributionParams> = ['affiliate_token', 't', 'sidc', 'sidi', 'ca'];
+  for (const key of order) {
+    const val = attribution[key]?.trim();
+    if (val) return [key, val];
+  }
+  return null;
+}
+
+export async function initiateDerivOAuthAsync(params: {
   origin: string;
   userId?: string;
   action?: 'connect' | 'signup';
   destination?: string;
-  callbackPath?: string;
   attribution?: AttributionParams;
-}): {
+}): Promise<{
   configured: boolean;
   authorizationUrl?: string;
   state?: string;
-  txCookieToken?: string;
+  browserBindSecret?: string;
   correlationId: string;
   redirectUri: string;
   scopes?: string;
   error?: string;
-} {
+}> {
   const correlationId = generateId('oauth');
   const action: 'connect' | 'signup' = params.action === 'signup' ? 'signup' : 'connect';
-  const cfg = getDerivOAuthConfig(params.origin, params.callbackPath);
+  const cfg = getDerivOAuthConfig(params.origin);
 
   if (!cfg.clientId) {
     store.addOAuthAttempt({
@@ -228,7 +189,7 @@ export function initiateDerivOAuth(params: {
       stage: 'FAILED',
       success: false,
       errorCode: 'DERIV_NOT_CONFIGURED',
-      errorMessage: 'DERIV_CLIENT_ID / DERIV_APP_ID is not configured on the server.',
+      errorMessage: 'DERIV_CLIENT_ID is not configured on the server.',
       redirectUri: cfg.redirectUri,
       createdAt: new Date().toISOString(),
     });
@@ -236,11 +197,11 @@ export function initiateDerivOAuth(params: {
       configured: false,
       correlationId,
       redirectUri: cfg.redirectUri,
-      error: 'DERIV_CLIENT_ID / DERIV_APP_ID is not configured on the server.',
+      error: 'DERIV_CLIENT_ID is not configured on the server.',
     };
   }
 
-  if (!isAllowedRedirectUri(cfg.redirectUri, params.origin)) {
+  if (!isAllowedRedirectUri(cfg.redirectUri)) {
     store.addOAuthAttempt({
       correlationId,
       userId: params.userId,
@@ -248,7 +209,7 @@ export function initiateDerivOAuth(params: {
       stage: 'FAILED',
       success: false,
       errorCode: 'INVALID_REDIRECT_URI',
-      errorMessage: 'Resolved redirect URI is not on the allowlist.',
+      errorMessage: 'Configured redirect URI must point to /api/auth/deriv/callback.',
       redirectUri: cfg.redirectUri,
       createdAt: new Date().toISOString(),
     });
@@ -256,30 +217,40 @@ export function initiateDerivOAuth(params: {
       configured: true,
       correlationId,
       redirectUri: cfg.redirectUri,
-      error: 'Redirect URI is not allowlisted for Deriv OAuth.',
+      error: 'Configured redirect URI must point to /api/auth/deriv/callback.',
     };
   }
 
   const state = crypto.randomBytes(24).toString('base64url');
+  const stateHash = sha256Hex(state);
+  const browserBindSecret = generateOpaqueToken(24);
+  const browserBindHash = sha256Hex(browserBindSecret);
   const { codeVerifier, codeChallenge } = createPkcePair();
-  const destination = sanitizeDestinationPath(params.destination, params.userId ? '/app/connections' : '/app');
+  const destination = sanitizeDestinationPath(
+    params.destination,
+    params.userId ? '/app/connections' : '/app'
+  );
 
   const userAttr = params.userId ? store.getUserAttribution(params.userId)?.firstTouch : undefined;
   const mergedAttribution: AttributionParams | undefined =
     action === 'signup'
       ? {
-          affiliate_token: params.attribution?.affiliate_token || userAttr?.affiliate_token || cfg.affiliateToken,
+          affiliate_token:
+            params.attribution?.affiliate_token || userAttr?.affiliate_token || cfg.affiliateToken,
           t: params.attribution?.t || userAttr?.t,
+          sidc: params.attribution?.sidc || userAttr?.sidc,
           sidi: params.attribution?.sidi || userAttr?.sidi,
           ca: params.attribution?.ca || userAttr?.ca,
           utm_source: params.attribution?.utm_source || userAttr?.utm_source || 'quantis',
-          utm_medium: params.attribution?.utm_medium || userAttr?.utm_medium || cfg.utmMedium || 'partner_app',
+          utm_medium:
+            params.attribution?.utm_medium || userAttr?.utm_medium || cfg.utmMedium || 'partner_app',
           utm_campaign: params.attribution?.utm_campaign || userAttr?.utm_campaign,
         }
       : params.attribution;
 
+  const now = Date.now();
   const txRecord: StoredOAuthTransaction = {
-    state,
+    stateHash,
     correlationId,
     codeVerifier,
     redirectUri: cfg.redirectUri,
@@ -287,23 +258,20 @@ export function initiateDerivOAuth(params: {
     action,
     destination,
     userId: params.userId,
+    browserBindHash,
+    status: 'PENDING',
     attribution: mergedAttribution,
-    createdAt: Date.now(),
+    createdAt: now,
+    expiresAt: now + 10 * 60 * 1000,
   };
 
-  store.saveOAuthTransaction(txRecord);
-  const txCookieToken = encryptSensitive(
-    JSON.stringify({
-      ...txRecord,
-      exp: Date.now() + 10 * 60 * 1000,
-    })
-  );
+  await store.saveOAuthTransactionAsync(txRecord);
 
   if (params.userId && action === 'signup') {
     store.updateDerivPartnerReferral(params.userId, {
-      initiatedAt: new Date().toISOString(),
+      initiatedAt: new Date(now).toISOString(),
       status: 'INITIATED',
-      affiliateTokenPresent: Boolean(mergedAttribution?.affiliate_token || mergedAttribution?.t),
+      affiliateTokenPresent: Boolean(pickSinglePartnerParam(mergedAttribution)),
       utmCampaign: mergedAttribution?.utm_campaign,
     });
   }
@@ -317,15 +285,12 @@ export function initiateDerivOAuth(params: {
   url.searchParams.set('state', state);
   url.searchParams.set('scope', cfg.scopes);
 
-  // Strictly apply registration prompt and partner attribution only for new Deriv account registrations
   if (action === 'signup') {
     url.searchParams.set('prompt', 'registration');
-    if (mergedAttribution?.affiliate_token) {
-      url.searchParams.set('affiliate_token', mergedAttribution.affiliate_token);
+    const singlePartner = pickSinglePartnerParam(mergedAttribution);
+    if (singlePartner) {
+      url.searchParams.set(singlePartner[0], singlePartner[1]);
     }
-    if (mergedAttribution?.t) url.searchParams.set('t', mergedAttribution.t);
-    if (mergedAttribution?.sidi) url.searchParams.set('sidi', mergedAttribution.sidi);
-    if (mergedAttribution?.ca) url.searchParams.set('ca', mergedAttribution.ca);
     if (mergedAttribution?.utm_source) url.searchParams.set('utm_source', mergedAttribution.utm_source);
     if (mergedAttribution?.utm_medium) url.searchParams.set('utm_medium', mergedAttribution.utm_medium);
     if (mergedAttribution?.utm_campaign) url.searchParams.set('utm_campaign', mergedAttribution.utm_campaign);
@@ -345,102 +310,10 @@ export function initiateDerivOAuth(params: {
     configured: true,
     authorizationUrl: url.toString(),
     state,
-    txCookieToken,
+    browserBindSecret,
     correlationId,
     redirectUri: cfg.redirectUri,
     scopes: cfg.scopes,
-  };
-}
-
-export async function initiateDerivOAuthAsync(params: {
-  origin: string;
-  userId?: string;
-  action?: 'connect' | 'signup';
-  destination?: string;
-  callbackPath?: string;
-  attribution?: AttributionParams;
-}) {
-  const result = initiateDerivOAuth(params);
-  if (result.configured && result.state) {
-    const tx = store.peekOAuthTransaction(result.state);
-    if (tx) {
-      await store.saveOAuthTransactionAsync(tx);
-    }
-  }
-  return result;
-}
-
-export function classifyDerivAccountType(
-  loginId: string,
-  rawType?: string,
-  isVirtual?: boolean | number | string
-): 'demo' | 'real' {
-  if (isVirtual === true || isVirtual === 1 || String(isVirtual).toLowerCase() === 'true') {
-    return 'demo';
-  }
-  const normalizedType = (rawType || '').toLowerCase().trim();
-  if (normalizedType === 'demo' || normalizedType === 'virtual') return 'demo';
-  if (normalizedType === 'real') return 'real';
-  const upper = loginId.toUpperCase();
-  if (upper.startsWith('VRTC') || upper.startsWith('VRW')) return 'demo';
-  return 'real';
-}
-
-export interface DerivAccountDiscoveryResult {
-  accounts: DerivAccountInfo[];
-  identity: {
-    fullName?: string;
-    email?: string;
-    country?: string;
-  };
-}
-
-function decodeJwtPayloadUnsafe(token?: string): Record<string, unknown> | null {
-  if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  try {
-    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
-    const parsed = JSON.parse(json) as unknown;
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
-function pickNonEmptyString(...candidates: unknown[]): string | undefined {
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim().length > 0) {
-      return c.trim();
-    }
-  }
-  return undefined;
-}
-
-function extractIdentityFromRecord(record: Record<string, unknown> | null | undefined): {
-  fullName?: string;
-  email?: string;
-  country?: string;
-} {
-  if (!record) return {};
-  const firstName = pickNonEmptyString(record.first_name, record.given_name);
-  const lastName = pickNonEmptyString(record.last_name, record.family_name);
-  const combinedName = firstName && lastName ? `${firstName} ${lastName}` : firstName || lastName;
-  const fullName = pickNonEmptyString(
-    record.fullname,
-    record.full_name,
-    record.name,
-    combinedName,
-    record.nickname,
-    record.account_nickname,
-    record.preferred_username
-  );
-  const email = pickNonEmptyString(record.email);
-  const country = pickNonEmptyString(record.country, record.residence, record.country_code);
-  return {
-    ...(fullName ? { fullName } : {}),
-    ...(email && email.includes('@') ? { email: email.toLowerCase() } : {}),
-    ...(country ? { country: country.toUpperCase().slice(0, 6) } : {}),
   };
 }
 
@@ -462,10 +335,21 @@ async function runWithDerivAccountConcurrencyCap<T>(fn: () => Promise<T>): Promi
   }
 }
 
-export async function fetchDerivAccountsWithIdentityFromApi(
+export class DerivApiAuthError extends Error {
+  public readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'DerivApiAuthError';
+    this.status = status;
+  }
+}
+
+export async function fetchDerivAccountsFromApi(
   accessToken: string,
-  apiBaseUrl: string
-): Promise<DerivAccountDiscoveryResult> {
+  apiBaseUrl: string,
+  existingActiveLoginId?: string | null
+): Promise<DerivAccountInfo[]> {
   return runWithDerivAccountConcurrencyCap(async () => {
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -478,11 +362,19 @@ export async function fetchDerivAccountsWithIdentityFromApi(
           },
         });
 
+        if (resp.status === 401 || resp.status === 403) {
+          throw new DerivApiAuthError(
+            resp.status,
+            `Deriv rejected OAuth token (${resp.status}); reauthorization required.`
+          );
+        }
+
         if (resp.status === 429) {
           const retryAfterSec = Number(resp.headers.get('retry-after') || '0');
-          const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
-            ? Math.min(5000, retryAfterSec * 1000)
-            : 1500 * (attempt + 1);
+          const waitMs =
+            Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? Math.min(5000, retryAfterSec * 1000)
+              : 1500 * (attempt + 1);
           lastError = new Error('Deriv API rate limit (429) temporarily reached while syncing accounts.');
           if (attempt === 0) {
             await new Promise((r) => setTimeout(r, waitMs));
@@ -492,8 +384,7 @@ export async function fetchDerivAccountsWithIdentityFromApi(
         }
 
         if (!resp.ok) {
-          const bodyText = await resp.text().catch(() => '');
-          const err = new Error(`Deriv account discovery failed (${resp.status}): ${bodyText || resp.statusText}`);
+          const err = new Error(`Deriv account discovery failed (${resp.status}): ${resp.statusText}`);
           if (resp.status >= 500 && attempt === 0) {
             lastError = err;
             await new Promise((r) => setTimeout(r, 400));
@@ -502,69 +393,11 @@ export async function fetchDerivAccountsWithIdentityFromApi(
           throw err;
         }
 
-      const json = (await resp.json()) as Record<string, unknown> & {
-        data?: Array<
-          Record<string, unknown> & {
-            account_id?: string;
-            loginid?: string;
-            account_type?: string;
-            currency?: string;
-            balance?: number | string;
-            landing_company?: string;
-            status?: string;
-            is_virtual?: boolean | number;
-          }
-        >;
-      };
-
-      const rows = Array.isArray(json?.data) ? json.data : [];
-      logger.info('Deriv account discovery schema keys', {
-        rootKeys: json && typeof json === 'object' ? Object.keys(json) : [],
-        firstRowKeys: rows[0] && typeof rows[0] === 'object' ? Object.keys(rows[0]) : [],
-        accountCount: rows.length,
-      });
-
-      const accounts: DerivAccountInfo[] = rows.map((row, idx) => {
-        const loginId = String(row.account_id || row.loginid || '');
-        const isVirtual = Boolean(
-          row.is_virtual === true ||
-          row.is_virtual === 1 ||
-          String(row.is_virtual).toLowerCase() === 'true'
-        );
-        const rawType = String(row.account_type || '').toLowerCase().trim();
-        const inferredType = isVirtual || rawType === 'demo' || rawType === 'virtual'
-          ? 'demo'
-          : classifyDerivAccountType(loginId, row.account_type, row.is_virtual);
-        return {
-          loginId,
-          accountType: inferredType,
-          currency: String(row.currency || 'USD').toUpperCase(),
-          balance: Number(row.balance || 0),
-          landingCompany: String(row.landing_company || 'svg'),
-          status: String(row.status || 'ACTIVE').toUpperCase() === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
-          isActive: idx === 0,
-          lastSyncedAt: new Date().toISOString(),
-        };
-      });
-
-      const rootId = extractIdentityFromRecord(json);
-      let rowId: { fullName?: string; email?: string; country?: string } = {};
-      for (const r of rows) {
-        const candidate = extractIdentityFromRecord(r);
-        if (!rowId.fullName && candidate.fullName) rowId.fullName = candidate.fullName;
-        if (!rowId.email && candidate.email) rowId.email = candidate.email;
-        if (!rowId.country && candidate.country) rowId.country = candidate.country;
-      }
-
-        return {
-          accounts,
-          identity: {
-            fullName: rootId.fullName || rowId.fullName,
-            email: rootId.email || rowId.email,
-            country: rootId.country || rowId.country,
-          },
-        };
+        const json = (await resp.json()) as unknown;
+        const parsed = parseDerivOptionsAccountsPayload(json, existingActiveLoginId);
+        return parsed.accounts;
       } catch (err: unknown) {
+        if (err instanceof DerivApiAuthError) throw err;
         lastError = err instanceof Error ? err : new Error('Deriv account discovery network error.');
         if (attempt === 0 && !lastError.message.includes('(429)')) {
           await new Promise((r) => setTimeout(r, 400));
@@ -576,26 +409,14 @@ export async function fetchDerivAccountsWithIdentityFromApi(
   });
 }
 
-export async function fetchDerivAccountsFromApi(
+export async function fetchDerivNicknameFromApi(
   accessToken: string,
-  apiBaseUrl: string
-): Promise<DerivAccountInfo[]> {
-  const result = await fetchDerivAccountsWithIdentityFromApi(accessToken, apiBaseUrl);
-  return result.accounts;
-}
-
-async function fetchDerivUserInfoBestEffort(
-  accessToken: string,
-  authUrl: string
-): Promise<{ fullName?: string; email?: string; country?: string }> {
-  if (process.env.VITEST || process.env.NODE_ENV === 'test') {
-    return {};
-  }
+  apiRootUrl: string
+): Promise<{ nickname: string | null; externalReferenceId: string | null }> {
   try {
-    const userinfoUrl = new URL('/oauth2/userinfo', authUrl).toString();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1800);
-    const resp = await fetch(userinfoUrl, {
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const resp = await fetch(`${apiRootUrl}/account/v1/nickname`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -603,15 +424,139 @@ async function fetchDerivUserInfoBestEffort(
       },
       signal: controller.signal,
     }).finally(() => clearTimeout(timer));
-    if (!resp.ok) return {};
-    const payload = (await resp.json()) as Record<string, unknown>;
-    logger.info('Deriv userinfo schema keys', {
-      keys: payload && typeof payload === 'object' ? Object.keys(payload) : [],
-    });
-    return extractIdentityFromRecord(payload);
+
+    if (!resp.ok) {
+      return { nickname: null, externalReferenceId: null };
+    }
+    const payload = (await resp.json()) as unknown;
+    return parseDerivNicknamePayload(payload);
   } catch {
-    return {};
+    return { nickname: null, externalReferenceId: null };
   }
+}
+
+interface CachedOidcJwks {
+  keys: Array<Record<string, unknown>>;
+  issuer?: string;
+  fetchedAt: number;
+}
+
+let oidcJwksCache: CachedOidcJwks | null = null;
+
+async function verifyIdTokenClaims(
+  idToken: string | undefined,
+  authUrl: string,
+  clientId: string
+): Promise<{
+  verified: boolean;
+  sub: string | null;
+  email: string | null;
+  country: string | null;
+  name: string | null;
+}> {
+  if (!idToken || typeof idToken !== 'string') {
+    return { verified: false, sub: null, email: null, country: null, name: null };
+  }
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    return { verified: false, sub: null, email: null, country: null, name: null };
+  }
+
+  let header: { alg?: string; kid?: string };
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+  } catch {
+    return { verified: false, sub: null, email: null, country: null, name: null };
+  }
+
+  // Attempt OIDC JWKS verification (cached 1h)
+  let signatureVerified = false;
+  if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+    try {
+      if (!oidcJwksCache || Date.now() - oidcJwksCache.fetchedAt > 3600_000) {
+        const wellKnownUrl = new URL('/.well-known/openid-configuration', authUrl).toString();
+        const cfgResp = await fetch(wellKnownUrl, { signal: AbortSignal.timeout(2000) });
+        if (cfgResp.ok) {
+          const cfgJson = (await cfgResp.json()) as { jwks_uri?: string; issuer?: string };
+          if (cfgJson.jwks_uri) {
+            const jwksResp = await fetch(cfgJson.jwks_uri, { signal: AbortSignal.timeout(2000) });
+            if (jwksResp.ok) {
+              const jwksJson = (await jwksResp.json()) as { keys?: Array<Record<string, unknown>> };
+              if (Array.isArray(jwksJson.keys)) {
+                oidcJwksCache = {
+                  keys: jwksJson.keys,
+                  issuer: cfgJson.issuer,
+                  fetchedAt: Date.now(),
+                };
+              }
+            }
+          }
+        }
+      }
+
+      if (oidcJwksCache?.keys?.length) {
+        const jwk =
+          oidcJwksCache.keys.find((k) => !header.kid || k.kid === header.kid) ||
+          oidcJwksCache.keys[0];
+        if (jwk) {
+          const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+          const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
+          const signature = Buffer.from(parts[2], 'base64url');
+          const alg = header.alg === 'ES256' ? 'sha256' : 'RSA-SHA256';
+          signatureVerified = crypto.verify(alg, signingInput, keyObj, signature);
+        }
+      }
+    } catch {
+      signatureVerified = false;
+    }
+  }
+
+  if (!signatureVerified) {
+    return { verified: false, sub: null, email: null, country: null, name: null };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp === 'number' && payload.exp < nowSec - 30) {
+    return { verified: false, sub: null, email: null, country: null, name: null };
+  }
+  const aud = payload.aud;
+  const audMatches =
+    !aud ||
+    aud === clientId ||
+    (Array.isArray(aud) && aud.includes(clientId));
+  if (!audMatches) {
+    return { verified: false, sub: null, email: null, country: null, name: null };
+  }
+
+  const sub = typeof payload.sub === 'string' && payload.sub.trim() ? payload.sub.trim() : null;
+  const rawEmail = typeof payload.email === 'string' && payload.email.includes('@') ? payload.email.trim().toLowerCase() : null;
+  const rawCountry = typeof payload.country === 'string' && payload.country.trim() ? payload.country.trim().toUpperCase().slice(0, 8) : null;
+  const rawName = typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : null;
+
+  return { verified: true, sub, email: rawEmail, country: rawCountry, name: rawName };
+}
+
+function getDerivAdminLoginIdAllowList(): Set<string> {
+  return new Set(
+    (process.env.DERIV_ADMIN_LOGIN_IDS || '')
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+  );
+}
+
+function isDerivUserAdmin(loginIds: string[]): boolean {
+  const allowList = getDerivAdminLoginIdAllowList();
+  if (allowList.size === 0) return false;
+  return loginIds.some((id) => allowList.has(id.trim().toUpperCase()));
 }
 
 export async function mintDerivOtpWebSocketUrl(params: {
@@ -627,10 +572,15 @@ export async function mintDerivOtpWebSocketUrl(params: {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${params.accessToken}`,
+      'Content-Type': 'application/json',
       Accept: 'application/json',
     },
+    body: JSON.stringify({}),
   });
 
+  if (resp.status === 401 || resp.status === 403) {
+    throw new DerivApiAuthError(resp.status, `Deriv OTP mint unauthorized (${resp.status}).`);
+  }
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
     throw new Error(`Failed to mint Deriv OTP WebSocket URL (${resp.status}): ${errText}`);
@@ -642,72 +592,42 @@ export async function mintDerivOtpWebSocketUrl(params: {
   return payload.data.url;
 }
 
-function verifyCookieTransaction(cookieToken: string | undefined, expectedState: string): StoredOAuthTransaction | null {
-  if (!cookieToken || !expectedState) return null;
-  try {
-    const raw = decryptSensitive(cookieToken);
-    const parsed = JSON.parse(raw) as StoredOAuthTransaction & { exp?: number };
-    if (!parsed || typeof parsed.state !== 'string' || typeof parsed.codeVerifier !== 'string') {
-      return null;
-    }
-    const a = Buffer.from(parsed.state);
-    const b = Buffer.from(expectedState);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      return null;
-    }
-    const exp = parsed.exp || parsed.createdAt + 10 * 60 * 1000;
-    if (Date.now() > exp) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-export async function exchangeDerivAuthorizationCode(params: {
-  code: string;
-  state: string;
-  origin: string;
-  fallbackUserId?: string;
-  cookieTxToken?: string;
-}): Promise<{
+export interface ExchangeDerivCallbackResult {
+  idempotentReplay: boolean;
   userId: string;
   user: StoredAuthUser;
+  session: StoredSession;
   isNewUser: boolean;
   action: 'connect' | 'signup';
   destination: string;
   correlationId: string;
   origin?: string;
   connection: SafeDerivConnection;
-}> {
+}
+
+export async function exchangeDerivAuthorizationCode(params: {
+  code: string;
+  state: string;
+  origin: string;
+  browserBindSecret?: string;
+  existingSessionId?: string;
+  fallbackUserId?: string;
+  ipHash?: string | null;
+  userAgentHash?: string | null;
+}): Promise<ExchangeDerivCallbackResult> {
   if (!params.state || !params.code) {
-    throw new Error('Missing Deriv authorization code or state parameter.');
-  }
-
-  // Enforce single-use replay protection even across stateless serverless requests / instances
-  if (await store.isOAuthNonceConsumedAsync(params.state)) {
     const cid = generateId('oauth');
-    store.addOAuthAttempt({
-      correlationId: cid,
-      userId: params.fallbackUserId,
-      action: 'connect',
-      stage: 'FAILED',
-      success: false,
-      errorCode: 'REPLAY_BLOCKED',
-      errorMessage: 'OAuth state parameter was already consumed.',
-      redirectUri: params.origin,
-      createdAt: new Date().toISOString(),
-    });
-    throw new Error('OAuth state token is invalid, already used, or expired. Please restart authorization.');
+    throw new DerivOAuthFlowError(
+      'MISSING_PARAMS',
+      cid,
+      'Missing Deriv authorization code or state parameter.'
+    );
   }
 
-  let tx = await store.consumeOAuthTransactionAsync(params.state);
-  if (!tx) {
-    tx = verifyCookieTransaction(params.cookieTxToken, params.state);
-  }
+  const stateHash = sha256Hex(params.state);
+  const claim = await store.claimOAuthTransactionAsync(stateHash);
 
-  if (!tx) {
+  if (claim.outcome === 'NOT_FOUND') {
     const cid = generateId('oauth');
     store.addOAuthAttempt({
       correlationId: cid,
@@ -716,22 +636,134 @@ export async function exchangeDerivAuthorizationCode(params: {
       stage: 'FAILED',
       success: false,
       errorCode: 'INVALID_OR_EXPIRED_STATE',
-      errorMessage: 'OAuth state token is invalid, already used, or expired.',
+      errorMessage: 'OAuth state hash not found.',
       redirectUri: params.origin,
       createdAt: new Date().toISOString(),
     });
-    throw new Error('OAuth state token is invalid, already used, or expired. Please restart authorization.');
+    throw new DerivOAuthFlowError(
+      'INVALID_OR_EXPIRED_STATE',
+      cid,
+      'OAuth state token is invalid or expired. Please restart sign-in.'
+    );
   }
 
-  await store.markOAuthNonceConsumedAsync(params.state);
+  if (claim.outcome === 'EXPIRED') {
+    store.addOAuthAttempt({
+      correlationId: claim.tx.correlationId,
+      userId: claim.tx.userId || params.fallbackUserId,
+      action: claim.tx.action,
+      stage: 'FAILED',
+      success: false,
+      errorCode: 'STATE_EXPIRED',
+      errorMessage: 'OAuth transaction exceeded the 10-minute TTL.',
+      redirectUri: claim.tx.redirectUri,
+      createdAt: new Date().toISOString(),
+    });
+    throw new DerivOAuthFlowError(
+      'STATE_EXPIRED',
+      claim.tx.correlationId,
+      'Sign-in session timed out before completion. Please try again.'
+    );
+  }
+
+  if (claim.outcome === 'ALREADY_SUCCESS') {
+    const tx = claim.tx;
+    const withinReplayWindow =
+      Boolean(tx.completedAt) && Date.now() - (tx.completedAt || 0) <= 2 * 60 * 1000;
+    const sessionMatches =
+      Boolean(params.existingSessionId) &&
+      Boolean(tx.sessionId) &&
+      timingSafeEqualStrings(params.existingSessionId!, tx.sessionId!);
+
+    if (withinReplayWindow && sessionMatches && params.existingSessionId) {
+      const validSession = await store.validateSessionAsync(params.existingSessionId);
+      if (validSession) {
+        await hydrateUserFromPrisma(validSession.userId);
+        const existingUser = store.findUserById(validSession.userId);
+        if (existingUser) {
+          return {
+            idempotentReplay: true,
+            userId: existingUser.id,
+            user: existingUser,
+            session: validSession,
+            isNewUser: false,
+            action: tx.action,
+            destination: tx.destination,
+            correlationId: tx.correlationId,
+            origin: tx.origin,
+            connection: getSafeDerivConnection(existingUser.id, params.origin),
+          };
+        }
+      }
+    }
+
+    store.addOAuthAttempt({
+      correlationId: tx.correlationId,
+      userId: tx.userId || params.fallbackUserId,
+      action: tx.action,
+      stage: 'FAILED',
+      success: false,
+      errorCode: 'REPLAY_BLOCKED',
+      errorMessage: 'OAuth state parameter was already consumed.',
+      redirectUri: tx.redirectUri,
+      createdAt: new Date().toISOString(),
+    });
+    throw new DerivOAuthFlowError(
+      'REPLAY_BLOCKED',
+      tx.correlationId,
+      'This authorization callback was already used.'
+    );
+  }
+
+  if (claim.outcome === 'REPLAY_BLOCKED') {
+    store.addOAuthAttempt({
+      correlationId: claim.tx.correlationId,
+      userId: claim.tx.userId || params.fallbackUserId,
+      action: claim.tx.action,
+      stage: 'FAILED',
+      success: false,
+      errorCode: 'REPLAY_BLOCKED',
+      errorMessage: 'OAuth state parameter was already consumed or invalidated.',
+      redirectUri: claim.tx.redirectUri,
+      createdAt: new Date().toISOString(),
+    });
+    throw new DerivOAuthFlowError(
+      'REPLAY_BLOCKED',
+      claim.tx.correlationId,
+      'OAuth authorization state was already used or cancelled.'
+    );
+  }
+
+  const tx = claim.tx;
+
+  // Verify pre-login HttpOnly browser-binding cookie
+  const presentedBindHash = params.browserBindSecret ? sha256Hex(params.browserBindSecret) : null;
+  if (!tx.browserBindHash || !presentedBindHash || !timingSafeEqualStrings(presentedBindHash, tx.browserBindHash)) {
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
+    store.addOAuthAttempt({
+      correlationId: tx.correlationId,
+      userId: tx.userId || params.fallbackUserId,
+      action: tx.action,
+      stage: 'FAILED',
+      success: false,
+      errorCode: 'BROWSER_BIND_MISMATCH',
+      errorMessage: 'Browser session binding cookie missing or mismatched.',
+      redirectUri: tx.redirectUri,
+      createdAt: new Date().toISOString(),
+    });
+    throw new DerivOAuthFlowError(
+      'BROWSER_BIND_MISMATCH',
+      tx.correlationId,
+      'Browser verification failed. Ensure cookies are enabled and start login from the same browser tab.'
+    );
+  }
 
   const cfg = getDerivOAuthConfig(params.origin);
   if (!cfg.clientId) {
-    throw new Error('DERIV_CLIENT_ID is not configured on the server.');
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
+    throw new DerivOAuthFlowError('DERIV_NOT_CONFIGURED', tx.correlationId, 'DERIV_CLIENT_ID is missing.');
   }
 
-  // Public-client OAuth 2.0 PKCE token exchange (token_endpoint_auth_method=none):
-  // Never send client_secret, client_secret_post, or Authorization Basic headers.
   const form = new URLSearchParams({
     grant_type: 'authorization_code',
     client_id: cfg.clientId,
@@ -755,11 +787,12 @@ export async function exchangeDerivAuthorizationCode(params: {
     try {
       const parsed = JSON.parse(rawDetail) as { error?: string; error_description?: string };
       if (parsed.error_description || parsed.error) {
-        safeMessage = `Deriv OAuth rejected authorization (${parsed.error || tokenResp.status}): ${parsed.error_description || 'Verify client_id, token_endpoint_auth_method=none, PKCE verifier, and allowlisted redirect_uri.'}`;
+        safeMessage = `Deriv OAuth rejected authorization (${parsed.error || tokenResp.status}): ${parsed.error_description || 'Verify client_id, PKCE verifier, and registered redirect_uri.'}`;
       }
     } catch {
-      if (rawDetail) safeMessage = `Deriv OAuth token exchange failed (${tokenResp.status}): ${rawDetail.slice(0, 180)}`;
+      if (rawDetail) safeMessage = `Deriv OAuth token exchange failed (${tokenResp.status}).`;
     }
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
     store.addOAuthAttempt({
       correlationId: tx.correlationId,
       userId: tx.userId || params.fallbackUserId,
@@ -774,7 +807,7 @@ export async function exchangeDerivAuthorizationCode(params: {
     if (tx.userId || params.fallbackUserId) {
       store.updateDerivStatus((tx.userId || params.fallbackUserId)!, 'FAILED', safeMessage, tx.correlationId);
     }
-    throw new Error(`${safeMessage} [Ref: ${tx.correlationId}]`);
+    throw new DerivOAuthFlowError('TOKEN_EXCHANGE_FAILED', tx.correlationId, safeMessage);
   }
 
   const tokenJson = (await tokenResp.json()) as {
@@ -787,6 +820,7 @@ export async function exchangeDerivAuthorizationCode(params: {
   };
 
   if (!tokenJson.access_token) {
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
     store.addOAuthAttempt({
       correlationId: tx.correlationId,
       userId: tx.userId || params.fallbackUserId,
@@ -798,14 +832,28 @@ export async function exchangeDerivAuthorizationCode(params: {
       redirectUri: tx.redirectUri,
       createdAt: new Date().toISOString(),
     });
-    throw new Error(`Deriv OAuth token response missing access_token. [Ref: ${tx.correlationId}]`);
+    throw new DerivOAuthFlowError(
+      'MISSING_ACCESS_TOKEN',
+      tx.correlationId,
+      'Deriv OAuth token response omitted access_token.'
+    );
   }
 
-  let discovery: DerivAccountDiscoveryResult;
+  const idClaims = await verifyIdTokenClaims(tokenJson.id_token, cfg.authUrl, cfg.clientId);
+  logger.info('Deriv OAuth token exchange response flags', {
+    correlationId: tx.correlationId,
+    hasIdToken: Boolean(tokenJson.id_token),
+    hasSub: Boolean(idClaims.sub),
+    hasExpiresIn: typeof tokenJson.expires_in === 'number' && Number.isFinite(tokenJson.expires_in),
+    hasRefreshToken: Boolean(tokenJson.refresh_token),
+  });
+
+  let accounts: DerivAccountInfo[];
   try {
-    discovery = await fetchDerivAccountsWithIdentityFromApi(tokenJson.access_token, cfg.apiBaseUrl);
+    accounts = await fetchDerivAccountsFromApi(tokenJson.access_token, cfg.apiBaseUrl);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Account discovery failed.';
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
     store.addOAuthAttempt({
       correlationId: tx.correlationId,
       userId: tx.userId || params.fallbackUserId,
@@ -817,31 +865,30 @@ export async function exchangeDerivAuthorizationCode(params: {
       redirectUri: tx.redirectUri,
       createdAt: new Date().toISOString(),
     });
-    throw new Error(`${msg} [Ref: ${tx.correlationId}]`);
+    throw new DerivOAuthFlowError('ACCOUNT_DISCOVERY_FAILED', tx.correlationId, msg);
   }
 
-  const accounts = discovery.accounts;
   if (accounts.length === 0) {
-    throw new Error(`Deriv returned zero trading accounts for this authorization. [Ref: ${tx.correlationId}]`);
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
+    store.addOAuthAttempt({
+      correlationId: tx.correlationId,
+      userId: tx.userId || params.fallbackUserId,
+      action: tx.action,
+      stage: 'FAILED',
+      success: false,
+      errorCode: 'ZERO_ACCOUNTS',
+      errorMessage: 'Deriv returned zero options trading accounts.',
+      redirectUri: tx.redirectUri,
+      createdAt: new Date().toISOString(),
+    });
+    throw new DerivOAuthFlowError(
+      'ZERO_ACCOUNTS',
+      tx.correlationId,
+      'Deriv returned zero options trading accounts for this authorization.'
+    );
   }
 
-  const jwtIdentity = {
-    ...extractIdentityFromRecord(decodeJwtPayloadUnsafe(tokenJson.access_token)),
-    ...extractIdentityFromRecord(decodeJwtPayloadUnsafe(tokenJson.id_token)),
-  };
-  let resolvedIdentity = {
-    fullName: discovery.identity.fullName || jwtIdentity.fullName,
-    email: discovery.identity.email || jwtIdentity.email,
-    country: discovery.identity.country || jwtIdentity.country,
-  };
-  if (!resolvedIdentity.fullName || !resolvedIdentity.email) {
-    const userInfo = await fetchDerivUserInfoBestEffort(tokenJson.access_token, cfg.authUrl);
-    resolvedIdentity = {
-      fullName: resolvedIdentity.fullName || userInfo.fullName,
-      email: resolvedIdentity.email || userInfo.email,
-      country: resolvedIdentity.country || userInfo.country,
-    };
-  }
+  const nicknameResult = await fetchDerivNicknameFromApi(tokenJson.access_token, cfg.apiRootUrl);
 
   const sortedAccounts = [...accounts].sort((a, b) => {
     if (a.accountType === 'real' && b.accountType !== 'real') return -1;
@@ -850,14 +897,19 @@ export async function exchangeDerivAuthorizationCode(params: {
     if (b.status === 'ACTIVE' && a.status !== 'ACTIVE') return 1;
     return 0;
   });
-  // REAL account is always the default selected account whenever a user connects their Deriv account
+
   const preferred =
     sortedAccounts.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') ||
     sortedAccounts.find((a) => a.accountType === 'real') ||
     sortedAccounts[0];
-  const mappedAccounts = sortedAccounts.map((a) => ({ ...a, isActive: a.loginId === preferred.loginId }));
+  const mappedAccounts = sortedAccounts.map((a) => ({
+    ...a,
+    isActive: a.loginId === preferred.loginId,
+  }));
+  const allLoginIds = mappedAccounts.map((a) => a.loginId);
+  const adminMatched = isDerivUserAdmin(allLoginIds);
 
-  // Match authenticated QUANTIS user, OR match existing user via stable Deriv loginId or email (including Prisma), OR create new profile cleanly
+  // Match authenticated QUANTIS user -> derivSub -> overlapping Deriv account_id -> new Profile
   let targetUserId = tx.userId || params.fallbackUserId;
   let user = targetUserId ? store.findUserById(targetUserId) : undefined;
   if (!user && targetUserId) {
@@ -866,10 +918,18 @@ export async function exchangeDerivAuthorizationCode(params: {
   }
   let isNewUser = false;
 
+  if (!user && idClaims.sub) {
+    const matchedBySub = await store.findUserByDerivSubAsync(idClaims.sub);
+    if (matchedBySub) {
+      user = matchedBySub;
+      targetUserId = matchedBySub.id;
+    }
+  }
+
   if (!user) {
-    const loginIds = accounts.map((a) => a.loginId);
     const matchedUserId =
-      store.findUserIdByDerivAccounts(loginIds) || (await findUserIdByDerivAccountsInPrisma(loginIds));
+      store.findUserIdByDerivAccounts(allLoginIds) ||
+      (await findUserIdByDerivAccountsInPrisma(allLoginIds));
     if (matchedUserId) {
       await hydrateUserFromPrisma(matchedUserId);
       user = store.findUserById(matchedUserId);
@@ -877,36 +937,22 @@ export async function exchangeDerivAuthorizationCode(params: {
     }
   }
 
-  if (!user && resolvedIdentity.email) {
-    const matchedByEmail = await store.findUserByEmailAsync(resolvedIdentity.email);
-    if (matchedByEmail) {
-      await hydrateUserFromPrisma(matchedByEmail.id);
-      user = store.findUserById(matchedByEmail.id) || matchedByEmail;
-      targetUserId = matchedByEmail.id;
-    }
-  }
+  const displayName = nicknameResult.nickname || idClaims.name || preferred.loginId;
 
   if (!user) {
     isNewUser = true;
     const now = new Date().toISOString();
     const newId = generateId('usr');
-    const accountEmail = resolvedIdentity.email || null;
-    const adminAllowList = (process.env.ADMIN_EMAILS || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-    const role: UserRole = accountEmail && adminAllowList.includes(accountEmail) ? 'SUPER_ADMIN' : 'USER';
+    const role: UserRole = adminMatched ? 'SUPER_ADMIN' : 'USER';
 
     user = await store.upsertUserAsync({
       id: newId,
-      email: accountEmail,
-      fullName: resolvedIdentity.fullName || preferred.loginId,
+      derivSub: idClaims.sub ?? null,
+      email: idClaims.email ?? null,
+      fullName: displayName,
       role,
       status: 'ACTIVE',
-      emailVerified: Boolean(accountEmail),
-      mfaEnabled: false,
-      country: resolvedIdentity.country || 'GLOBAL',
-      passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
+      country: idClaims.country ?? null,
       createdAt: now,
       updatedAt: now,
       lastLoginAt: now,
@@ -923,29 +969,36 @@ export async function exchangeDerivAuthorizationCode(params: {
     });
   } else {
     targetUserId = user.id;
-    const isGenericFallback =
-      !user.fullName ||
-      user.fullName === 'Trader' ||
-      user.fullName.startsWith('Deriv Trader (') ||
-      user.fullName === preferred.loginId;
-    const isPlaceholderEmail = !user.email || user.email.endsWith('@deriv.quantis.app');
+    const cleanedExistingName = sanitizeStoredUserText(user.fullName, 'fullName');
+    const cleanedExistingEmail = sanitizeStoredUserText(user.email, 'email');
+    const cleanedExistingCountry = sanitizeStoredUserText(user.country, 'country');
+    const nextRole: UserRole =
+      adminMatched && user.role === 'USER' ? 'SUPER_ADMIN' : user.role;
+
     user = await store.upsertUserAsync({
       ...user,
-      email: isPlaceholderEmail ? (resolvedIdentity.email || null) : user.email,
-      fullName: isGenericFallback && resolvedIdentity.fullName ? resolvedIdentity.fullName : user.fullName || preferred.loginId,
-      country: user.country === 'GLOBAL' && resolvedIdentity.country ? resolvedIdentity.country : user.country,
+      derivSub: user.derivSub || idClaims.sub || null,
+      email: cleanedExistingEmail || idClaims.email || null,
+      fullName: nicknameResult.nickname || idClaims.name || cleanedExistingName || preferred.loginId,
+      country: cleanedExistingCountry || idClaims.country || null,
+      role: nextRole,
       lastLoginAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
   }
 
   const expiresInSeconds =
-    typeof tokenJson.expires_in === 'number' && Number.isFinite(tokenJson.expires_in) && tokenJson.expires_in > 0
+    typeof tokenJson.expires_in === 'number' &&
+    Number.isFinite(tokenJson.expires_in) &&
+    tokenJson.expires_in > 0
       ? tokenJson.expires_in
       : null;
-  const expiresAt = expiresInSeconds ? new Date(Date.now() + expiresInSeconds * 1000).toISOString() : null;
+  const expiresAt = expiresInSeconds
+    ? new Date(Date.now() + expiresInSeconds * 1000).toISOString()
+    : null;
+
   const scopes = tokenJson.scope
-    ? resolveDerivOAuthScopes(tokenJson.scope).scopes
+    ? resolveDerivOAuthScopes(tokenJson.scope, { allowApplicationRead: true }).scopes
     : cfg.scopeList;
 
   store.setDerivConnection({
@@ -953,7 +1006,7 @@ export async function exchangeDerivAuthorizationCode(params: {
     primaryLoginId: mappedAccounts[0].loginId,
     activeLoginId: preferred.loginId,
     accessToken: tokenJson.access_token,
-    refreshToken: tokenJson.refresh_token ?? null,
+    refreshToken: null,
     scopes,
     status: 'CONNECTED',
     expiresAt,
@@ -965,11 +1018,34 @@ export async function exchangeDerivAuthorizationCode(params: {
   });
 
   await syncDerivToPrisma(targetUserId);
-  logger.info('Deriv OAuth token exchange completed', {
+
+  // Rotate any prior session and create a fresh Postgres-backed opaque session capped by Deriv expires_in
+  if (params.existingSessionId) {
+    await store.revokeSessionAsync(params.existingSessionId);
+  }
+  const nowMs = Date.now();
+  const maxSessionTtlMs = 24 * 60 * 60 * 1000;
+  const sessionTtlMs = expiresInSeconds
+    ? Math.min(maxSessionTtlMs, Math.max(60_000, expiresInSeconds * 1000))
+    : 12 * 60 * 60 * 1000;
+
+  const session: StoredSession = {
+    id: generateOpaqueToken(32),
     userId: targetUserId,
-    hasRefreshToken: Boolean(tokenJson.refresh_token),
-    expiresIn: expiresInSeconds,
-    correlationId: tx.correlationId,
+    csrfToken: generateOpaqueToken(24),
+    createdAt: new Date(nowMs).toISOString(),
+    lastSeenAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + sessionTtlMs).toISOString(),
+    ipHash: params.ipHash ?? null,
+    userAgentHash: params.userAgentHash ?? null,
+    revokedAt: null,
+  };
+  await store.createSessionAsync(session);
+
+  await store.completeOAuthTransactionAsync(stateHash, {
+    status: 'SUCCESS',
+    sessionId: session.id,
+    userId: targetUserId,
   });
 
   if (tx.action === 'signup') {
@@ -978,7 +1054,7 @@ export async function exchangeDerivAuthorizationCode(params: {
       completedAt: new Date().toISOString(),
       loginId: preferred.loginId,
       status: 'CONNECTED',
-      affiliateTokenPresent: Boolean(tx.attribution?.affiliate_token || tx.attribution?.t),
+      affiliateTokenPresent: Boolean(pickSinglePartnerParam(tx.attribution)),
       utmCampaign: tx.attribution?.utm_campaign,
     });
   }
@@ -1009,8 +1085,10 @@ export async function exchangeDerivAuthorizationCode(params: {
   });
 
   return {
+    idempotentReplay: false,
     userId: targetUserId,
     user,
+    session,
     isNewUser,
     action: tx.action,
     destination: tx.destination,
@@ -1058,7 +1136,9 @@ export async function syncDerivToPrisma(userId: string): Promise<void> {
         update: {
           activeLoginId: conn.activeLoginId,
           encryptedToken: conn.encryptedAccessToken,
-          ...(conn.encryptedRefreshToken !== undefined ? { encryptedRefresh: conn.encryptedRefreshToken } : {}),
+          ...(conn.encryptedRefreshToken !== undefined
+            ? { encryptedRefresh: conn.encryptedRefreshToken }
+            : {}),
           scopes: conn.scopes,
           status: conn.status,
           expiresAt: conn.expiresAt ? new Date(conn.expiresAt) : null,
@@ -1134,7 +1214,7 @@ export async function syncDerivToPrisma(userId: string): Promise<void> {
 
 export async function hydrateUserFromPrisma(userId: string): Promise<boolean> {
   if (!userId) return false;
-  if (store.findUserById(userId)) return true;
+  if (store.findUserById(userId) && store.getDerivConnection(userId)) return true;
   const hydratedWorkspace = await store.hydrateWorkspaceFromPrisma(userId);
   const prisma = getPrismaClient();
   if (!prisma) return hydratedWorkspace;
@@ -1149,33 +1229,36 @@ export async function hydrateUserFromPrisma(userId: string): Promise<boolean> {
         derivAccounts: true,
       },
     });
-    if (!profile) return false;
+    if (!profile || profile.status === 'DELETED') return false;
 
     const latestConn = profile.derivConnections[0];
     const mappedAccounts: DerivAccountInfo[] = profile.derivAccounts.map((acc) => ({
       loginId: acc.loginId,
-      accountType: acc.accountType === 'real' ? 'real' : 'demo',
-      currency: acc.currency,
-      balance: Number(acc.balance),
-      landingCompany: acc.landingCompany || 'svg',
-      status: acc.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
+      accountType:
+        acc.accountType === 'real' || acc.accountType === 'demo' ? acc.accountType : null,
+      currency: acc.currency ?? null,
+      balance: acc.balance !== null && acc.balance !== undefined ? Number(acc.balance) : null,
+      landingCompany: acc.landingCompany ?? null,
+      status:
+        acc.status === 'ACTIVE' || acc.status === 'INACTIVE' || acc.status === 'DISABLED'
+          ? acc.status
+          : null,
       isActive: acc.isActive,
-      lastSyncedAt: acc.lastSyncedAt?.toISOString() || latestConn?.lastSyncedAt?.toISOString() || new Date().toISOString(),
+      lastSyncedAt:
+        acc.lastSyncedAt?.toISOString() ||
+        latestConn?.lastSyncedAt?.toISOString() ||
+        new Date().toISOString(),
     }));
     const activeAccount = mappedAccounts.find((a) => a.isActive) || mappedAccounts[0];
 
     store.upsertUser({
       id: profile.id,
-      email: profile.email ?? null,
-      fullName: profile.fullName || activeAccount?.loginId || profile.id,
+      derivSub: profile.derivSub ?? null,
+      email: sanitizeStoredUserText(profile.email, 'email'),
+      fullName: sanitizeStoredUserText(profile.fullName, 'fullName'),
       role: profile.role as UserRole,
       status: profile.status as 'ACTIVE' | 'SUSPENDED' | 'PENDING_VERIFICATION' | 'DELETED',
-      emailVerified: profile.emailVerified,
-      mfaEnabled: profile.mfaEnabled,
-      mfaSecretEncrypted: profile.mfaSecretEncrypted ?? undefined,
-      emailVerificationTokenHash: profile.emailVerificationTokenHash ?? undefined,
-      country: profile.country || 'GLOBAL',
-      passwordHash: profile.passwordHash || hashPassword(crypto.randomBytes(24).toString('hex')),
+      country: sanitizeStoredUserText(profile.country, 'country'),
       createdAt: profile.createdAt.toISOString(),
       updatedAt: profile.updatedAt.toISOString(),
       lastLoginAt: profile.lastLoginAt?.toISOString(),
@@ -1185,13 +1268,16 @@ export async function hydrateUserFromPrisma(userId: string): Promise<boolean> {
       store.hydrateDerivConnection({
         userId: profile.id,
         primaryLoginId: latestConn.primaryLoginId,
-        activeLoginId: latestConn.activeLoginId || activeAccount?.loginId || latestConn.primaryLoginId,
+        activeLoginId:
+          latestConn.activeLoginId || activeAccount?.loginId || latestConn.primaryLoginId,
         encryptedAccessToken: latestConn.encryptedToken,
         encryptedRefreshToken: latestConn.encryptedRefresh ?? null,
         scopes: latestConn.scopes,
         status: latestConn.status as DerivConnectionStatus,
         expiresAt: latestConn.expiresAt ? latestConn.expiresAt.toISOString() : null,
-        lastSyncedAt: latestConn.lastSyncedAt ? latestConn.lastSyncedAt.toISOString() : new Date().toISOString(),
+        lastSyncedAt: latestConn.lastSyncedAt
+          ? latestConn.lastSyncedAt.toISOString()
+          : new Date().toISOString(),
         lastError: latestConn.lastError ?? null,
         lastCorrelationId: latestConn.lastCorrelationId ?? null,
         redirectUri: latestConn.redirectUri ?? undefined,
@@ -1216,136 +1302,38 @@ export async function deleteDerivFromPrisma(userId: string): Promise<void> {
   }
 }
 
-const inFlightTokenRefreshes = new Map<string, Promise<string>>();
-
-export async function refreshDerivAccessToken(userId: string): Promise<string> {
-  const existing = inFlightTokenRefreshes.get(userId);
-  if (existing) return existing;
-
-  const flight = (async () => {
-    const conn = store.getDerivConnection(userId);
-    if (!conn || !conn.refreshToken) {
-      handleDerivTokenExpired(userId, 'Deriv authorization expired and no refresh token is available.');
-      throw new Error('Deriv OAuth token expired. Please reauthorize your Deriv account.');
-    }
-    const cfg = getDerivOAuthConfig();
-    if (!cfg.clientId) {
-      throw new Error('DERIV_CLIENT_ID is not configured on the server.');
-    }
-
-    const form = new URLSearchParams({
-      grant_type: 'refresh_token',
-      client_id: cfg.clientId,
-      refresh_token: conn.refreshToken,
-    });
-
-    const resp = await fetch(cfg.tokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: form.toString(),
-    });
-
-    if (!resp.ok) {
-      const detail = await resp.text().catch(() => '');
-      if (resp.status === 400 || resp.status === 401 || resp.status === 403 || detail.includes('invalid_grant')) {
-        handleDerivTokenExpired(userId, 'Deriv OAuth refresh token rejected or expired; please reauthorize.');
-      }
-      throw new Error(`Deriv OAuth token refresh failed (${resp.status}).`);
-    }
-
-    const tokenJson = (await resp.json()) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-      scope?: string;
-    };
-
-    if (!tokenJson.access_token) {
-      handleDerivTokenExpired(userId, 'Deriv refresh response omitted access_token; please reauthorize.');
-      throw new Error('Deriv OAuth refresh response missing access_token.');
-    }
-
-    const expiresInSeconds =
-      typeof tokenJson.expires_in === 'number' && Number.isFinite(tokenJson.expires_in) && tokenJson.expires_in > 0
-        ? tokenJson.expires_in
-        : null;
-    const expiresAt = expiresInSeconds ? new Date(Date.now() + expiresInSeconds * 1000).toISOString() : conn.expiresAt ?? null;
-    const scopes = tokenJson.scope ? resolveDerivOAuthScopes(tokenJson.scope).scopes : conn.scopes;
-
-    store.setDerivConnection({
-      userId,
-      primaryLoginId: conn.primaryLoginId,
-      activeLoginId: conn.activeLoginId,
-      accessToken: tokenJson.access_token,
-      refreshToken: tokenJson.refresh_token ?? conn.refreshToken,
-      scopes,
-      status: 'CONNECTED',
-      expiresAt,
-      lastSyncedAt: new Date().toISOString(),
-      lastError: null,
-      lastCorrelationId: conn.lastCorrelationId,
-      redirectUri: conn.redirectUri,
-      accounts: conn.accounts,
-    });
-
-    await syncDerivToPrisma(userId);
-    logger.info('Deriv OAuth access token refreshed proactively', {
-      userId,
-      hasRefreshToken: Boolean(tokenJson.refresh_token),
-      expiresIn: expiresInSeconds,
-    });
-    return tokenJson.access_token;
-  })().finally(() => {
-    inFlightTokenRefreshes.delete(userId);
-  });
-
-  inFlightTokenRefreshes.set(userId, flight);
-  return flight;
-}
-
 export async function ensureValidDerivAccessToken(userId: string): Promise<string> {
   const conn = store.getDerivConnection(userId);
   if (!conn || !conn.accessToken) {
     throw new Error('No Deriv connection found for this account.');
   }
+  if (
+    conn.status === 'REQUIRES_REAUTHORIZATION' ||
+    conn.status === 'EXPIRED' ||
+    conn.status === 'DISCONNECTED'
+  ) {
+    throw new DerivApiAuthError(401, 'Deriv OAuth authorization expired. Please reconnect Deriv.');
+  }
   const expMs = conn.expiresAt ? new Date(conn.expiresAt).getTime() : null;
-  const now = Date.now();
-  const REFRESH_BUFFER_MS = 5 * 60 * 1000;
-
-  if (expMs !== null) {
-    if (now >= expMs) {
-      if (conn.refreshToken) {
-        return refreshDerivAccessToken(userId);
-      }
-      handleDerivTokenExpired(userId, 'Deriv OAuth token expired; initiate fresh PKCE authorization.');
-      throw new Error('Deriv OAuth token expired. Please reauthorize your Deriv account.');
-    }
-    if (now >= expMs - REFRESH_BUFFER_MS && conn.refreshToken) {
-      try {
-        return await refreshDerivAccessToken(userId);
-      } catch {
-        // Current access token has not hit expMs yet; continue using it if transient network issue occurred
-        return conn.accessToken;
-      }
-    }
+  if (expMs !== null && Date.now() >= expMs) {
+    handleDerivTokenExpired(userId, 'Deriv OAuth token expired; reconnect Deriv to continue.');
+    throw new DerivApiAuthError(401, 'Deriv OAuth token expired. Please reconnect Deriv.');
   }
   return conn.accessToken;
 }
 
 export function handleDerivTokenExpired(
   userId: string,
-  reason = 'Deriv OAuth token expired; initiate a fresh Authorization Code + PKCE login to continue.'
+  reason = 'Deriv OAuth authorization expired; reconnect via Deriv to continue.'
 ): void {
   store.updateDerivStatus(userId, 'REQUIRES_REAUTHORIZATION', reason);
   pauseUserBotsForReauth(userId, 'Deriv authorization expired; reconnect to resume automation.');
+  void syncDerivToPrisma(userId);
   store.addNotification(
     userId,
     'TOKEN_EXPIRY',
     'Deriv Reauthorization Required',
-    'Your Deriv OAuth authorization expired. Reconnect via Deriv OAuth to continue live sync and trading. Your QUANTIS workspace stays signed in.'
+    'Your Deriv authorization expired or was revoked. Reconnect via Deriv to resume trading and wallet updates.'
   );
 }
 
@@ -1374,7 +1362,6 @@ export function getSafeDerivConnection(userId: string, requestOrigin?: string): 
       scopes: [],
       accounts: [],
       redirectUri: cfg.redirectUri,
-      registeredCallbacks: cfg.registeredCallbacks,
       subsystems: {
         oauth: 'DISCONNECTED',
         accountDiscovery: 'DISCONNECTED',
@@ -1385,18 +1372,19 @@ export function getSafeDerivConnection(userId: string, requestOrigin?: string): 
   }
 
   const active = conn.accounts.find((a) => a.loginId === conn.activeLoginId) || conn.accounts[0];
-  const isExpired = conn.expiresAt ? Date.now() > new Date(conn.expiresAt).getTime() : false;
-  const effectivelyExpired = isExpired && !conn.refreshToken;
+  const isExpired = conn.expiresAt ? Date.now() >= new Date(conn.expiresAt).getTime() : false;
   let effectiveStatus: DerivConnectionStatus = conn.status;
-  if (effectivelyExpired && conn.status === 'CONNECTED') {
-    effectiveStatus = 'EXPIRED';
+  if (isExpired && conn.status === 'CONNECTED') {
+    effectiveStatus = 'REQUIRES_REAUTHORIZATION';
   }
 
   const connected = effectiveStatus === 'CONNECTED';
   const oauthSubsystem =
     connected
       ? 'HEALTHY'
-      : effectiveStatus === 'EXPIRED' || effectiveStatus === 'REQUIRES_REAUTHORIZATION' || effectiveStatus === 'RECONNECT_REQUIRED'
+      : effectiveStatus === 'EXPIRED' ||
+          effectiveStatus === 'REQUIRES_REAUTHORIZATION' ||
+          effectiveStatus === 'RECONNECT_REQUIRED'
         ? 'ACTION_REQUIRED'
         : effectiveStatus === 'FAILED'
           ? 'DEGRADED'
@@ -1407,9 +1395,9 @@ export function getSafeDerivConnection(userId: string, requestOrigin?: string): 
     status: effectiveStatus,
     primaryLoginId: conn.primaryLoginId,
     activeLoginId: active?.loginId || conn.activeLoginId,
-    accountType: active?.accountType,
-    currency: active?.currency,
-    balance: active?.balance,
+    accountType: active?.accountType ?? null,
+    currency: active?.currency ?? null,
+    balance: active?.balance ?? null,
     scopes: conn.scopes,
     accounts: conn.accounts,
     lastSyncedAt: conn.lastSyncedAt,
@@ -1417,11 +1405,14 @@ export function getSafeDerivConnection(userId: string, requestOrigin?: string): 
     lastError: conn.lastError ?? null,
     lastCorrelationId: conn.lastCorrelationId ?? null,
     redirectUri: conn.redirectUri || cfg.redirectUri,
-    registeredCallbacks: cfg.registeredCallbacks,
     subsystems: {
       oauth: oauthSubsystem,
-      accountDiscovery: connected && conn.accounts.length > 0 ? 'HEALTHY' : connected ? 'DEGRADED' : 'DISCONNECTED',
-      executionSocket: getRealExecutionSocketHealth(connected, !effectivelyExpired && Boolean(conn.accessToken)),
+      accountDiscovery:
+        connected && conn.accounts.length > 0 ? 'HEALTHY' : connected ? 'DEGRADED' : 'DISCONNECTED',
+      executionSocket: getRealExecutionSocketHealth(
+        connected,
+        !isExpired && Boolean(conn.accessToken)
+      ),
       marketFeed: marketFeedHealth,
     },
   };
@@ -1446,7 +1437,7 @@ function didDerivAccountsOrStatusChange(
     if (
       prevAcc.accountType !== nextAcc.accountType ||
       prevAcc.currency !== nextAcc.currency ||
-      Number(prevAcc.balance) !== Number(nextAcc.balance) ||
+      prevAcc.balance !== nextAcc.balance ||
       prevAcc.status !== nextAcc.status ||
       Boolean(prevAcc.isActive) !== Boolean(nextAcc.isActive)
     ) {
@@ -1473,19 +1464,27 @@ export async function syncDerivConnectionAccounts(userId: string): Promise<SafeD
     const validAccessToken = await ensureValidDerivAccessToken(userId);
 
     try {
-      const freshAccounts = await fetchDerivAccountsFromApi(validAccessToken, cfg.apiBaseUrl);
+      const freshAccounts = await fetchDerivAccountsFromApi(
+        validAccessToken,
+        cfg.apiBaseUrl,
+        conn.activeLoginId
+      );
       if (freshAccounts.length > 0) {
         const sortedFresh = [...freshAccounts].sort((a, b) => {
           if (a.accountType === 'real' && b.accountType !== 'real') return -1;
           if (b.accountType === 'real' && a.accountType !== 'real') return 1;
           return 0;
         });
-        const preferredReal = sortedFresh.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') || sortedFresh[0];
+        const preferredReal =
+          sortedFresh.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') ||
+          sortedFresh.find((a) => a.accountType === 'real') ||
+          sortedFresh[0];
         const latestConn = store.getDerivConnection(userId) || conn;
-        const currentActiveObj = latestConn.accounts.find((a) => a.loginId === latestConn.activeLoginId);
-        const userExplicitDemo = currentActiveObj?.accountType === 'demo';
+        const preserveExisting =
+          latestConn.activeLoginId &&
+          sortedFresh.some((a) => a.loginId === latestConn.activeLoginId);
 
-        const nextActive = userExplicitDemo && sortedFresh.some((a) => a.loginId === latestConn.activeLoginId)
+        const nextActive = preserveExisting
           ? latestConn.activeLoginId
           : preferredReal.loginId;
 
@@ -1507,11 +1506,10 @@ export async function syncDerivConnectionAccounts(userId: string): Promise<SafeD
         }
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('401') || msg.includes('403')) {
-        handleDerivTokenExpired(userId, 'Deriv token rejected or expired; reauthorize to resume.');
-      } else if (!msg.includes('(429)')) {
-        store.updateDerivStatus(userId, conn.status, msg);
+      if (err instanceof DerivApiAuthError || (err instanceof Error && (err.message.includes('401') || err.message.includes('403')))) {
+        handleDerivTokenExpired(userId, 'Deriv token rejected or expired; reconnect to resume.');
+      } else if (!(err instanceof Error && err.message.includes('(429)'))) {
+        store.updateDerivStatus(userId, conn.status, err instanceof Error ? err.message : 'Sync failed');
       }
       throw err;
     }
@@ -1568,81 +1566,4 @@ export function disconnectDerivConnection(userId: string): void {
     resourceType: 'deriv_connection',
     resourceId: conn.primaryLoginId,
   });
-}
-
-export function renderOAuthPopupHtml(params: {
-  success: boolean;
-  message: string;
-  destination: string;
-  activeLoginId?: string;
-  correlationId?: string;
-  targetOrigin?: string;
-}): string {
-  const cleanDest = sanitizeDestinationPath(params.destination, '/app/connections');
-  let redirectTarget: string;
-  if (params.success) {
-    try {
-      const parsed = new URL(cleanDest, 'http://localhost');
-      parsed.searchParams.set('oauth', 'success');
-      redirectTarget = `${parsed.pathname}${parsed.search}${parsed.hash}`;
-    } catch {
-      redirectTarget = `${cleanDest.split('?')[0]}?oauth=success`;
-    }
-  } else {
-    redirectTarget = `/auth/error?message=${encodeURIComponent(params.message)}${params.correlationId ? `&cid=${encodeURIComponent(params.correlationId)}` : ''}&next=${encodeURIComponent(cleanDest)}`;
-  }
-
-  const safePayload = JSON.stringify({
-    type: params.success ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
-    provider: 'deriv',
-    success: params.success,
-    message: params.message,
-    destination: cleanDest,
-    activeLoginId: params.activeLoginId || null,
-    correlationId: params.correlationId || null,
-  });
-  const safeRedirectTarget = JSON.stringify(redirectTarget);
-  const safeTargetOrigin = JSON.stringify(params.targetOrigin || '*');
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>QUANTIS — Deriv Authorization</title>
-  <style>
-    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0B0E11; color:#F5F7FA; display:flex; align-items:center; justify-content:center; min-height:100vh; }
-    .card { max-width:440px; width:90%; background:#12161C; border:1px solid #222834; border-radius:12px; padding:28px; text-align:center; }
-    h1 { margin:0 0 8px; font-size:18px; font-weight:600; }
-    p { margin:0 0 16px; font-size:14px; color:#9CA3AF; line-height:1.5; }
-    .cid { font-family: monospace; font-size:11px; color:#6B7280; margin-bottom:18px; }
-    .btn { display:inline-block; background:#00B894; color:#0B0E11; text-decoration:none; font-weight:600; font-size:14px; padding:10px 18px; border-radius:8px; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>${params.success ? 'Deriv Account Connected' : 'Authorization Incomplete'}</h1>
-    <p>${params.message.replace(/[<>&"]/g, '')}</p>
-    ${params.correlationId ? `<div class="cid">Reference: ${params.correlationId.replace(/[^a-zA-Z0-9_-]/g, '')}</div>` : ''}
-    <a class="btn" href=${safeRedirectTarget}>Return to QUANTIS</a>
-  </div>
-  <script>
-    (function () {
-      var payload = ${safePayload};
-      try {
-        if (window.opener && !window.opener.closed) {
-          try {
-            window.opener.postMessage(payload, ${safeTargetOrigin});
-          } catch (inner) {
-            window.opener.postMessage(payload, '*');
-          }
-          setTimeout(function () { window.close(); }, 300);
-          return;
-        }
-      } catch (e) {}
-      setTimeout(function () { window.location.replace(${safeRedirectTarget}); }, 650);
-    })();
-  </script>
-</body>
-</html>`;
 }

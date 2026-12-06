@@ -8,9 +8,9 @@ import type {
   BotRecord,
   DerivAccountInfo,
   DerivConnectionStatus,
-  FinancialTransactionRecord,
   JournalEntryRecord,
   MarketAlertRule,
+  MarkupStatisticRecord,
   NotificationRecord,
   OAuthAttemptLog,
   PlanId,
@@ -27,26 +27,33 @@ import type {
 } from '../../shared/types.ts';
 import { decryptSensitive, encryptSensitive, generateId } from '../services/crypto.ts';
 import {
-  consumeOAuthTransactionInPrisma,
+  claimOAuthTransactionInPrisma,
+  type ClaimOAuthTransactionResult,
+  completeOAuthTransactionInPrisma,
+  createSessionInPrisma,
   deleteAllUserDataFromPrisma,
   deleteBotFromPrisma,
   deleteJournalEntryFromPrisma,
   deleteMarketAlertFromPrisma,
   deleteStrategyFromPrisma,
   fetchFullWorkspaceFromPrisma,
+  fetchLatestOAuthAttemptsFromPrisma,
   fetchSignalsFromPrisma,
+  findUserIdByDerivSubInPrisma,
   findUserIdByEmailInPrisma,
+  getSessionInPrisma,
   type HydratedWorkspacePayload,
   incrementAiUsageInPrisma,
   isOAuthNonceConsumedInPrisma,
   isSessionRevokedInPrisma,
+  listMarkupStatisticsFromPrisma,
   markNotificationReadInPrisma,
   markOAuthNonceConsumedInPrisma,
   revokeSessionInPrisma,
+  revokeUserSessionsInPrisma,
   saveAttributionToPrisma,
   saveAuditLogToPrisma,
   saveBotToPrisma,
-  saveFinancialTxToPrisma,
   saveJournalEntryToPrisma,
   saveMarketAlertToPrisma,
   saveNotificationToPrisma,
@@ -62,14 +69,22 @@ import {
   saveTradeToPrisma,
   saveWatchlistToPrisma,
   syncUserToPrisma,
+  touchSessionInPrisma,
+  upsertMarkupStatisticInPrisma,
 } from '../../lib/db/prismaRepo.ts';
 
-export interface StoredAuthUser extends UserProfile {
-  passwordHash: string;
-  mfaSecretEncrypted?: string;
-  emailVerificationTokenHash?: string;
-  passwordResetTokenHash?: string;
-  passwordResetExpiresAt?: string;
+export type StoredAuthUser = UserProfile;
+
+export interface StoredSession {
+  id: string;
+  userId: string;
+  csrfToken: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  ipHash?: string | null;
+  userAgentHash?: string | null;
+  revokedAt?: string | null;
 }
 
 export interface StoredDerivConnection {
@@ -97,7 +112,7 @@ export interface StoredSubscription {
 }
 
 export interface StoredOAuthTransaction {
-  state: string;
+  stateHash: string;
   correlationId: string;
   codeVerifier: string;
   redirectUri: string;
@@ -105,12 +120,18 @@ export interface StoredOAuthTransaction {
   action: 'connect' | 'signup';
   destination: string;
   userId?: string;
+  browserBindHash?: string;
+  status: 'PENDING' | 'PROCESSING' | 'SUCCESS' | 'FAILED';
+  sessionId?: string;
   attribution?: AttributionParams;
   createdAt: number;
+  expiresAt: number;
+  completedAt?: number;
 }
 
 export interface QuantisStoreData {
   users: StoredAuthUser[];
+  sessions: Record<string, StoredSession>;
   preferences: Record<string, UserPreferences>;
   revokedSessionIds: string[];
   derivConnections: Record<string, StoredDerivConnection>;
@@ -123,7 +144,7 @@ export interface QuantisStoreData {
   riskLimits: Record<string, RiskLimitConfig>;
   riskEvents: RiskEventRecord[];
   trades: TradeRecord[];
-  financialTransactions: FinancialTransactionRecord[];
+  markupStatistics: MarkupStatisticRecord[];
   notifications: NotificationRecord[];
   journalEntries: JournalEntryRecord[];
   subscriptions: Record<string, StoredSubscription>;
@@ -215,6 +236,7 @@ export async function checkDatabaseReadiness(): Promise<{
 function emptyStore(): QuantisStoreData {
   return {
     users: [],
+    sessions: {},
     preferences: {},
     revokedSessionIds: [],
     derivConnections: {},
@@ -227,7 +249,7 @@ function emptyStore(): QuantisStoreData {
     riskLimits: {},
     riskEvents: [],
     trades: [],
-    financialTransactions: [],
+    markupStatistics: [],
     notifications: [],
     journalEntries: [],
     subscriptions: {},
@@ -328,6 +350,21 @@ class PersistenceStore {
     return this.data.users.find((u) => u.id === userId && u.status !== 'DELETED');
   }
 
+  public findUserByDerivSub(derivSub: string): StoredAuthUser | undefined {
+    const clean = derivSub.trim();
+    if (!clean) return undefined;
+    return this.data.users.find((u) => u.derivSub === clean && u.status !== 'DELETED');
+  }
+
+  public async findUserByDerivSubAsync(derivSub: string): Promise<StoredAuthUser | undefined> {
+    const local = this.findUserByDerivSub(derivSub);
+    if (local) return local;
+    const foundId = await findUserIdByDerivSubInPrisma(derivSub);
+    if (!foundId) return undefined;
+    await this.hydrateWorkspaceFromPrisma(foundId);
+    return this.findUserById(foundId);
+  }
+
   public async hydrateWorkspaceFromPrisma(userId: string): Promise<boolean> {
     if (!userId) return false;
     const payload = await fetchFullWorkspaceFromPrisma(userId);
@@ -353,7 +390,6 @@ class PersistenceStore {
     this.data.strategies = mergeById(this.data.strategies, payload.strategies, 'userId');
     this.data.bots = mergeById(this.data.bots, payload.bots, 'userId');
     this.data.trades = mergeById(this.data.trades, payload.trades, 'userId');
-    this.data.financialTransactions = mergeById(this.data.financialTransactions, payload.financialTransactions, 'userId');
     this.data.notifications = mergeById(this.data.notifications, payload.notifications, 'userId');
     this.data.journalEntries = mergeById(this.data.journalEntries, payload.journalEntries, 'userId');
     this.data.supportTickets = mergeById(this.data.supportTickets, payload.supportTickets, 'userId');
@@ -389,12 +425,6 @@ class PersistenceStore {
       this.data.strategies = mergeById(this.data.strategies, payload.strategies, userId, 'userId');
       this.data.bots = mergeById(this.data.bots, payload.bots, userId, 'userId');
       this.data.trades = mergeById(this.data.trades, payload.trades, userId, 'userId');
-      this.data.financialTransactions = mergeById(
-        this.data.financialTransactions,
-        payload.financialTransactions,
-        userId,
-        'userId'
-      );
       this.data.notifications = mergeById(this.data.notifications, payload.notifications, userId, 'userId');
       this.data.journalEntries = mergeById(this.data.journalEntries, payload.journalEntries, userId, 'userId');
       this.data.supportTickets = mergeById(this.data.supportTickets, payload.supportTickets, userId, 'userId');
@@ -507,23 +537,110 @@ class PersistenceStore {
     return next;
   }
 
-  public revokeSession(sid: string): void {
+  // --- Sessions ---
+  public createSession(session: StoredSession): StoredSession {
+    this.data.sessions[session.id] = session;
+    this.scheduleSave();
+    void createSessionInPrisma(session);
+    return session;
+  }
+
+  public async createSessionAsync(session: StoredSession): Promise<StoredSession> {
+    this.data.sessions[session.id] = session;
+    this.scheduleSave();
+    await createSessionInPrisma(session);
+    return session;
+  }
+
+  public async validateSessionAsync(sid: string): Promise<StoredSession | null> {
+    if (!sid) return null;
+    if (this.data.revokedSessionIds.includes(sid)) return null;
+
+    let session: StoredSession | null = this.data.sessions[sid] ?? null;
+    const remote = await getSessionInPrisma(sid);
+    if (remote) {
+      session = remote;
+      this.data.sessions[sid] = remote;
+    } else if (!session) {
+      return null;
+    }
+
+    if (session.revokedAt) {
+      this.revokeSessionLocal(sid);
+      return null;
+    }
+    if (new Date(session.expiresAt).getTime() <= Date.now()) {
+      return null;
+    }
+    if (await isSessionRevokedInPrisma(sid)) {
+      this.revokeSessionLocal(sid);
+      return null;
+    }
+    return session;
+  }
+
+  public async touchSessionAsync(sid: string): Promise<void> {
+    const existing = this.data.sessions[sid];
+    const now = new Date();
+    if (existing) {
+      const prevSeenMs = new Date(existing.lastSeenAt).getTime();
+      if (Number.isFinite(prevSeenMs) && now.getTime() - prevSeenMs < 60_000) {
+        return;
+      }
+      existing.lastSeenAt = now.toISOString();
+      this.scheduleSave();
+    }
+    await touchSessionInPrisma(sid, now);
+  }
+
+  private revokeSessionLocal(sid: string): void {
     if (!this.data.revokedSessionIds.includes(sid)) {
       this.data.revokedSessionIds.push(sid);
       if (this.data.revokedSessionIds.length > 5000) {
         this.data.revokedSessionIds = this.data.revokedSessionIds.slice(-2500);
       }
-      this.scheduleSave();
     }
+    if (this.data.sessions[sid]) {
+      this.data.sessions[sid] = {
+        ...this.data.sessions[sid],
+        revokedAt: this.data.sessions[sid].revokedAt || new Date().toISOString(),
+      };
+    }
+    this.scheduleSave();
+  }
+
+  public revokeSession(sid: string): void {
+    this.revokeSessionLocal(sid);
     void revokeSessionInPrisma(sid);
   }
 
+  public async revokeSessionAsync(sid: string): Promise<void> {
+    this.revokeSessionLocal(sid);
+    await revokeSessionInPrisma(sid);
+  }
+
+  public async revokeUserSessionsAsync(userId: string): Promise<void> {
+    const nowIso = new Date().toISOString();
+    for (const [sid, session] of Object.entries(this.data.sessions)) {
+      if (session.userId === userId) {
+        session.revokedAt = session.revokedAt || nowIso;
+        if (!this.data.revokedSessionIds.includes(sid)) {
+          this.data.revokedSessionIds.push(sid);
+        }
+      }
+    }
+    this.scheduleSave();
+    await revokeUserSessionsInPrisma(userId);
+  }
+
   public isSessionRevoked(sid: string): boolean {
-    return this.data.revokedSessionIds.includes(sid);
+    if (this.data.revokedSessionIds.includes(sid)) return true;
+    const s = this.data.sessions[sid];
+    return Boolean(s && (s.revokedAt || new Date(s.expiresAt).getTime() <= Date.now()));
   }
 
   public async isSessionRevokedAsync(sid: string): Promise<boolean> {
-    if (this.data.revokedSessionIds.includes(sid)) return true;
+    if (this.isSessionRevoked(sid)) return true;
     const remote = await isSessionRevokedInPrisma(sid);
     if (remote && !this.data.revokedSessionIds.includes(sid)) {
       this.data.revokedSessionIds.push(sid);
@@ -531,13 +648,17 @@ class PersistenceStore {
     return remote;
   }
 
-  // --- OAuth Transactions ---
+  // --- OAuth Transactions (hashed stateHash PK + 2m post-SUCCESS replay) ---
   public saveOAuthTransaction(tx: StoredOAuthTransaction): void {
-    const cutoff = Date.now() - 10 * 60 * 1000;
+    const now = Date.now();
     for (const [key, item] of Object.entries(this.data.oauthTransactions)) {
-      if (item.createdAt < cutoff) delete this.data.oauthTransactions[key];
+      const keepReplay =
+        item.status === 'SUCCESS' && item.completedAt && now - item.completedAt <= 2 * 60 * 1000;
+      if (!keepReplay && (item.expiresAt || item.createdAt + 10 * 60 * 1000) < now) {
+        delete this.data.oauthTransactions[key];
+      }
     }
-    this.data.oauthTransactions[tx.state] = tx;
+    this.data.oauthTransactions[tx.stateHash] = tx;
     this.scheduleSave();
     void saveOAuthTransactionInPrisma(tx);
   }
@@ -547,30 +668,60 @@ class PersistenceStore {
     await saveOAuthTransactionInPrisma(tx);
   }
 
-  public peekOAuthTransaction(state: string): StoredOAuthTransaction | null {
-    const tx = this.data.oauthTransactions[state];
+  public peekOAuthTransaction(stateHash: string): StoredOAuthTransaction | null {
+    const tx = this.data.oauthTransactions[stateHash];
     if (!tx) return null;
-    if (Date.now() - tx.createdAt > 10 * 60 * 1000) return null;
+    if (Date.now() > (tx.expiresAt || tx.createdAt + 10 * 60 * 1000)) return null;
     return tx;
   }
 
-  public consumeOAuthTransaction(state: string): StoredOAuthTransaction | null {
-    const tx = this.data.oauthTransactions[state];
-    if (!tx) return null;
-    delete this.data.oauthTransactions[state];
-    this.scheduleSave();
-    if (Date.now() - tx.createdAt > 10 * 60 * 1000) return null;
-    return tx;
-  }
-
-  public async consumeOAuthTransactionAsync(state: string): Promise<StoredOAuthTransaction | null> {
-    const remote = await consumeOAuthTransactionInPrisma(state);
+  public async claimOAuthTransactionAsync(stateHash: string): Promise<ClaimOAuthTransactionResult> {
+    const remote = await claimOAuthTransactionInPrisma(stateHash);
     if (remote) {
-      delete this.data.oauthTransactions[state];
-      this.scheduleSave();
+      if (remote.outcome === 'CLAIMED' || remote.outcome === 'ALREADY_SUCCESS') {
+        this.data.oauthTransactions[stateHash] = remote.tx;
+      } else if (remote.outcome === 'EXPIRED' || remote.outcome === 'REPLAY_BLOCKED') {
+        this.data.oauthTransactions[stateHash] = remote.tx;
+      }
       return remote;
     }
-    return this.consumeOAuthTransaction(state);
+
+    const existing = this.data.oauthTransactions[stateHash];
+    if (!existing) {
+      return { outcome: 'NOT_FOUND' };
+    }
+    if (existing.status === 'SUCCESS') {
+      return { outcome: 'ALREADY_SUCCESS', tx: existing };
+    }
+    if (existing.status !== 'PENDING') {
+      return { outcome: 'REPLAY_BLOCKED', tx: existing };
+    }
+    if (Date.now() > (existing.expiresAt || existing.createdAt + 10 * 60 * 1000)) {
+      existing.status = 'FAILED';
+      existing.completedAt = Date.now();
+      this.scheduleSave();
+      return { outcome: 'EXPIRED', tx: existing };
+    }
+    existing.status = 'PROCESSING';
+    this.scheduleSave();
+    return { outcome: 'CLAIMED', tx: existing };
+  }
+
+  public async completeOAuthTransactionAsync(
+    stateHash: string,
+    outcome: { status: 'SUCCESS' | 'FAILED'; sessionId?: string | null; userId?: string | null }
+  ): Promise<void> {
+    const now = Date.now();
+    const existing = this.data.oauthTransactions[stateHash];
+    if (existing) {
+      existing.status = outcome.status;
+      existing.sessionId = outcome.sessionId ?? existing.sessionId;
+      if (outcome.userId) existing.userId = outcome.userId;
+      existing.completedAt = now;
+      existing.expiresAt = outcome.status === 'SUCCESS' ? now + 2 * 60 * 1000 : now;
+      this.scheduleSave();
+    }
+    await completeOAuthTransactionInPrisma(stateHash, outcome);
   }
 
   public isOAuthNonceConsumed(nonce: string): boolean {
@@ -731,6 +882,21 @@ class PersistenceStore {
   public listOAuthAttempts(userId?: string): OAuthAttemptLog[] {
     if (!userId) return [...this.data.oauthAttempts];
     return this.data.oauthAttempts.filter((a) => a.userId === userId);
+  }
+
+  public async listOAuthAttemptsAsync(limit = 50): Promise<OAuthAttemptLog[]> {
+    const remote = await fetchLatestOAuthAttemptsFromPrisma(limit);
+    const seen = new Set<string>();
+    const combined: OAuthAttemptLog[] = [];
+    for (const item of [...remote, ...this.data.oauthAttempts]) {
+      const k = `${item.correlationId}::${item.stage}::${item.createdAt}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        combined.push(item);
+      }
+    }
+    combined.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return combined.slice(0, limit);
   }
 
   public getUserAttribution(userId: string): UserAttributionRecord | undefined {
@@ -1046,28 +1212,32 @@ class PersistenceStore {
     return next;
   }
 
-  // --- Financial Transactions ---
-  public listFinancialTransactions(userId?: string): FinancialTransactionRecord[] {
-    if (!userId) return [...this.data.financialTransactions];
-    return this.data.financialTransactions.filter((tx) => tx.userId === userId);
+  // --- Markup Statistics (Commission Reconciliation) ---
+  public listMarkupStatistics(): MarkupStatisticRecord[] {
+    return [...this.data.markupStatistics];
   }
 
-  public findFinancialTransactionByIdempotency(userId: string, idempotencyKey: string): FinancialTransactionRecord | undefined {
-    return this.data.financialTransactions.find(
-      (tx) => tx.userId === userId && tx.idempotencyKey === idempotencyKey
-    );
-  }
-
-  public saveFinancialTransaction(tx: FinancialTransactionRecord): FinancialTransactionRecord {
-    const idx = this.data.financialTransactions.findIndex((t) => t.id === tx.id);
-    if (idx >= 0) {
-      this.data.financialTransactions[idx] = tx;
-    } else {
-      this.data.financialTransactions.unshift(tx);
+  public async listMarkupStatisticsAsync(fromDate?: string, toDate?: string): Promise<MarkupStatisticRecord[]> {
+    const remote = await listMarkupStatisticsFromPrisma(fromDate, toDate);
+    if (remote.length > 0) {
+      for (const r of remote) {
+        const idx = this.data.markupStatistics.findIndex((m) => m.date === r.date && m.currency === r.currency);
+        if (idx >= 0) this.data.markupStatistics[idx] = r;
+        else this.data.markupStatistics.push(r);
+      }
     }
+    return this.data.markupStatistics
+      .filter((m) => (!fromDate || m.date >= fromDate) && (!toDate || m.date <= toDate))
+      .sort((a, b) => b.date.localeCompare(a.date));
+  }
+
+  public async saveMarkupStatisticAsync(stat: MarkupStatisticRecord): Promise<MarkupStatisticRecord> {
+    const idx = this.data.markupStatistics.findIndex((m) => m.date === stat.date && m.currency === stat.currency);
+    if (idx >= 0) this.data.markupStatistics[idx] = stat;
+    else this.data.markupStatistics.unshift(stat);
     this.scheduleSave();
-    void saveFinancialTxToPrisma(tx);
-    return tx;
+    await upsertMarkupStatisticInPrisma(stat);
+    return stat;
   }
 
   // --- Notifications ---
@@ -1225,6 +1395,14 @@ class PersistenceStore {
   // --- Account Deletion ---
   public deleteUserData(userId: string): void {
     this.data.users = this.data.users.filter((u) => u.id !== userId);
+    for (const [sid, session] of Object.entries(this.data.sessions)) {
+      if (session.userId === userId) {
+        delete this.data.sessions[sid];
+        if (!this.data.revokedSessionIds.includes(sid)) {
+          this.data.revokedSessionIds.push(sid);
+        }
+      }
+    }
     delete this.data.preferences[userId];
     delete this.data.derivConnections[userId];
     delete this.data.riskLimits[userId];
@@ -1237,7 +1415,6 @@ class PersistenceStore {
     this.data.bots = this.data.bots.filter((b) => b.userId !== userId);
     this.data.riskEvents = this.data.riskEvents.filter((e) => e.userId !== userId);
     this.data.trades = this.data.trades.filter((t) => t.userId !== userId);
-    this.data.financialTransactions = this.data.financialTransactions.filter((f) => f.userId !== userId);
     this.data.notifications = this.data.notifications.filter((n) => n.userId !== userId);
     this.data.journalEntries = this.data.journalEntries.filter((j) => j.userId !== userId);
     this.data.supportTickets = this.data.supportTickets.filter((s) => s.userId !== userId);
@@ -1249,6 +1426,7 @@ class PersistenceStore {
       }
     }
     this.flushSync();
+    void revokeUserSessionsInPrisma(userId);
     void deleteAllUserDataFromPrisma(userId);
   }
 

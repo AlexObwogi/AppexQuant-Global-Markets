@@ -1,302 +1,483 @@
+import crypto from 'crypto';
 import type {
-  FinancialTransactionRecord,
-  FinancialTxStatus,
+  DerivWalletRecord,
+  DerivWalletTransactionRecord,
   WalletAccountSummary,
 } from '../../shared/types.ts';
-import { getSafeDerivConnection } from '../deriv/oauth.ts';
-import { generateId } from './crypto.ts';
+import {
+  DerivApiAuthError,
+  ensureValidDerivAccessToken,
+  getDerivOAuthConfig,
+  getSafeDerivConnection,
+  handleDerivTokenExpired,
+} from '../deriv/oauth.ts';
+import {
+  parseDerivExchangeRatePayload,
+  parseDerivWalletsPayload,
+  parseDerivWalletTransactionsPayload,
+} from '../deriv/schemas.ts';
+import { invalidateDerivBalanceCache } from '../deriv/balanceCache.ts';
 import { store } from '../store/persistence.ts';
 
-export interface FundingMethodDescriptor {
-  id: string;
-  label: string;
-  category: 'MPESA' | 'CRYPTO' | 'CARD' | 'BANK' | 'E_WALLET' | 'DERIV_CASHIER';
-  supportedCurrencies: string[];
-  eligibleCountries: string[] | 'ALL';
-  minAmount: number;
-  maxAmount: number;
-  feePct: number;
-  estimatedTime: string;
-  requiresExternalCashier: boolean;
-  configured: boolean;
-  note: string;
+export const ALLOWED_WALLET_TYPES = ['main', 'p2p', 'partner', 'payment_agent'] as const;
+export type DerivWalletType = (typeof ALLOWED_WALLET_TYPES)[number];
+
+const WALLET_CACHE_TTL_MS = 30_000;
+
+interface CachedWalletsEntry {
+  wallets: DerivWalletRecord[];
+  fetchedAt: number;
 }
 
-export const FUNDING_METHODS: FundingMethodDescriptor[] = [
-  {
-    id: 'DERIV_CASHIER',
-    label: 'Deriv Official Cashier',
-    category: 'DERIV_CASHIER',
-    supportedCurrencies: ['USD', 'EUR', 'GBP', 'AUD', 'BTC', 'ETH', 'USDT', 'USDC'],
-    eligibleCountries: 'ALL',
-    minAmount: 5,
-    maxAmount: 50000,
-    feePct: 0,
-    estimatedTime: 'Instant to 24h by rail',
-    requiresExternalCashier: true,
-    configured: true,
-    note: 'Authoritative Deriv deposit & withdrawal rails verified against your connected Deriv account.',
-  },
-  {
-    id: 'MPESA_KE',
-    label: 'M-Pesa Mobile Money (Kenya)',
-    category: 'MPESA',
-    supportedCurrencies: ['USD', 'KES'],
-    eligibleCountries: ['KE'],
-    minAmount: 5,
-    maxAmount: 2500,
-    feePct: 0,
-    estimatedTime: '1 - 5 minutes',
-    requiresExternalCashier: true,
-    configured: Boolean(process.env.MPESA_CONSUMER_KEY && process.env.MPESA_CONSUMER_SECRET),
-    note: 'Available when Kenyan mobile money rail is supported by your Deriv cashier or Daraja credentials.',
-  },
-  {
-    id: 'CRYPTO_USDT',
-    label: 'USDT (TRC20 / ERC20)',
-    category: 'CRYPTO',
-    supportedCurrencies: ['USD', 'USDT'],
-    eligibleCountries: 'ALL',
-    minAmount: 10,
-    maxAmount: 100000,
-    feePct: 0,
-    estimatedTime: '5 - 15 minutes',
-    requiresExternalCashier: true,
-    configured: true,
-    note: 'On-chain settlement via Deriv crypto cashier wallet address.',
-  },
-  {
-    id: 'CARD_GATEWAY',
-    label: 'Visa / Mastercard',
-    category: 'CARD',
-    supportedCurrencies: ['USD', 'EUR', 'GBP'],
-    eligibleCountries: 'ALL',
-    minAmount: 10,
-    maxAmount: 10000,
-    feePct: 0,
-    estimatedTime: 'Instant on confirmation',
-    requiresExternalCashier: true,
-    configured: Boolean(process.env.STRIPE_SECRET_KEY),
-    note: 'Card deposits route through Deriv Cashier or configured payment processor.',
-  },
-  {
-    id: 'BANK_WIRE',
-    label: 'Bank Transfer / SEPA / EFT',
-    category: 'BANK',
-    supportedCurrencies: ['USD', 'EUR', 'GBP'],
-    eligibleCountries: 'ALL',
-    minAmount: 50,
-    maxAmount: 100000,
-    feePct: 0,
-    estimatedTime: '1 - 3 business days',
-    requiresExternalCashier: true,
-    configured: true,
-    note: 'Processed directly via verified Deriv banking corridors.',
-  },
-];
-
-export function getEligibleFundingMethods(countryCode: string, currency = 'USD'): FundingMethodDescriptor[] {
-  const upperCountry = (countryCode || 'KE').toUpperCase();
-  const upperCurr = (currency || 'USD').toUpperCase();
-  return FUNDING_METHODS.filter(
-    (m) =>
-      (m.eligibleCountries === 'ALL' || m.eligibleCountries.includes(upperCountry)) &&
-      (m.supportedCurrencies.includes(upperCurr) || m.id === 'DERIV_CASHIER')
-  );
+interface CachedWalletTxEntry {
+  transactions: DerivWalletTransactionRecord[];
+  nextCursor: string | null;
+  fetchedAt: number;
 }
 
-export function resolveCashierHandoffUrl(accountLoginId: string, action: 'deposit' | 'withdrawal' | 'transfer'): string {
-  const pathSegment = action === 'withdrawal' ? 'cashier/withdrawal' : action === 'transfer' ? 'cashier/account-transfer' : 'cashier/deposit';
-  const configuredOverride =
-    action === 'withdrawal'
-      ? process.env.VITE_DERIV_WITHDRAW_URL?.trim()
-      : action === 'transfer'
-        ? process.env.VITE_DERIV_TRANSFER_URL?.trim()
-        : process.env.VITE_DERIV_DEPOSIT_URL?.trim();
+const walletsCache = new Map<string, CachedWalletsEntry>();
+const inFlightWallets = new Map<string, Promise<DerivWalletRecord[]>>();
+const walletTxCache = new Map<string, CachedWalletTxEntry>();
+const inFlightWalletTx = new Map<string, Promise<{ transactions: DerivWalletTransactionRecord[]; nextCursor: string | null }>>();
 
-  if (configuredOverride) {
-    const clean = configuredOverride.replace(/\/+$/, '');
-    const url = clean.includes('cashier') ? clean : `${clean}/${pathSegment}`;
-    return `${url}${url.includes('?') ? '&' : '?'}account=${encodeURIComponent(accountLoginId)}`;
-  }
+export function isWalletTransfersEnabled(): boolean {
+  return process.env.ENABLE_WALLET_TRANSFERS === 'true';
+}
 
-  return `https://app.deriv.com/${pathSegment}?account=${encodeURIComponent(accountLoginId)}`;
+export function getCashierLinks(): {
+  depositUrl: string;
+  withdrawUrl: string;
+  homeUrl: string;
+} {
+  const sanitizeBase = (raw: string | undefined, fallback: string): string => {
+    const val = raw?.trim();
+    if (!val) return fallback;
+    try {
+      const parsed = new URL(val);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return fallback;
+      // Strip any query/hash so no tokens or parameters are ever injected
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '') || fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  const homeUrl = 'https://home.deriv.com';
+  return {
+    depositUrl: sanitizeBase(process.env.VITE_DERIV_DEPOSIT_URL, homeUrl),
+    withdrawUrl: sanitizeBase(process.env.VITE_DERIV_WITHDRAW_URL, homeUrl),
+    homeUrl,
+  };
 }
 
 export function getWalletSummaryForUser(userId: string): WalletAccountSummary[] {
   const conn = getSafeDerivConnection(userId);
-  const txs = store.listFinancialTransactions(userId);
-  const openTrades = store.listTrades(userId).filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN');
+  const openTrades = store
+    .listTrades(userId)
+    .filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN');
 
-  if (!conn.connected || conn.accounts.length === 0) {
+  if (conn.accounts.length === 0) {
     return [];
   }
 
   return conn.accounts.map((acc) => {
-    const accountTxs = txs.filter((t) => t.accountLoginId === acc.loginId);
-    const pendingDeposit = accountTxs
-      .filter((t) => t.txType === 'DEPOSIT' && (t.status === 'INITIATED' || t.status === 'PENDING' || t.status === 'PROCESSING'))
-      .reduce((sum, t) => sum + t.amount, 0);
-    const pendingWithdrawal = accountTxs
-      .filter((t) => t.txType === 'WITHDRAWAL' && (t.status === 'INITIATED' || t.status === 'PENDING' || t.status === 'PROCESSING'))
-      .reduce((sum, t) => sum + t.amount, 0);
     const reservedBalance = openTrades
       .filter((t) => t.accountLoginId === acc.loginId)
       .reduce((sum, t) => sum + t.stake, 0);
 
-    const availableBalance = Math.max(0, Number((acc.balance - pendingWithdrawal).toFixed(2)));
+    const availableBalance =
+      acc.balance !== null && Number.isFinite(acc.balance)
+        ? Math.max(0, Number((acc.balance - reservedBalance).toFixed(6)))
+        : null;
 
     return {
       accountLoginId: acc.loginId,
       accountType: acc.accountType,
       currency: acc.currency,
       availableBalance,
-      reservedBalance: Number(reservedBalance.toFixed(2)),
-      pendingDeposit: Number(pendingDeposit.toFixed(2)),
-      pendingWithdrawal: Number(pendingWithdrawal.toFixed(2)),
-      tradingAccountBalance: Number(acc.balance.toFixed(2)),
+      reservedBalance: Number(reservedBalance.toFixed(6)),
+      tradingAccountBalance:
+        acc.balance !== null && Number.isFinite(acc.balance)
+          ? Number(acc.balance.toFixed(6))
+          : null,
     };
   });
 }
 
-export function createFinancialRequest(params: {
-  userId: string;
-  accountLoginId: string;
-  txType: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
-  method: string;
-  currency: string;
-  amount: number;
-  idempotencyKey: string;
-  note?: string;
-}): { transaction: FinancialTransactionRecord; deduplicated: boolean } {
-  if (!Number.isFinite(params.amount) || params.amount <= 0) {
-    throw new Error('Transaction amount must be greater than zero.');
+function assertPaymentScope(userId: string): void {
+  const conn = getSafeDerivConnection(userId);
+  if (conn.scopes.length > 0 && !conn.scopes.includes('payment')) {
+    throw new Error('Deriv authorization is missing the required payment scope. Reconnect Deriv.');
   }
+}
 
-  const existing = store.findFinancialTransactionByIdempotency(params.userId, params.idempotencyKey);
-  if (existing) {
-    return { transaction: existing, deduplicated: true };
-  }
-
-  const conn = getSafeDerivConnection(params.userId);
-  if (!conn.connected) {
-    throw new Error('Connect a verified Deriv account before initiating financial operations.');
-  }
-  const targetAccount = conn.accounts.find((a) => a.loginId === params.accountLoginId);
-  if (!targetAccount) {
-    throw new Error('Target Deriv account was not found on your active connection.');
-  }
-
-  if (params.txType === 'WITHDRAWAL') {
-    const summary = getWalletSummaryForUser(params.userId).find((w) => w.accountLoginId === params.accountLoginId);
-    const available = summary?.availableBalance ?? targetAccount.balance;
-    if (params.amount > available) {
-      throw new Error(
-        `Requested withdrawal ($${params.amount.toFixed(2)}) exceeds available balance ($${available.toFixed(2)}).`
-      );
+export async function fetchDerivWallets(
+  userId: string,
+  options?: { forceRefresh?: boolean }
+): Promise<{ wallets: DerivWalletRecord[]; cached: boolean }> {
+  if (!options?.forceRefresh) {
+    const cached = walletsCache.get(userId);
+    if (cached && Date.now() - cached.fetchedAt < WALLET_CACHE_TTL_MS) {
+      return { wallets: cached.wallets, cached: true };
     }
   }
 
-  const actionPath = params.txType === 'WITHDRAWAL' ? 'withdrawal' : params.txType === 'TRANSFER' ? 'transfer' : 'deposit';
-  const cashierUrl = resolveCashierHandoffUrl(params.accountLoginId, actionPath);
-
-  const tx: FinancialTransactionRecord = {
-    id: generateId('fin'),
-    userId: params.userId,
-    accountLoginId: params.accountLoginId,
-    idempotencyKey: params.idempotencyKey,
-    txType: params.txType,
-    method: params.method,
-    currency: (params.currency || targetAccount.currency || 'USD').toUpperCase(),
-    amount: Number(params.amount.toFixed(2)),
-    fee: 0,
-    // Strictly stays INITIATED/PENDING until verified payment provider or Deriv cashier webhook/sync confirms completion
-    status: 'PENDING',
-    providerReference: `${params.method}_${generateId('ref')}`,
-    cashierUrl,
-    note: params.note,
-    createdAt: new Date().toISOString(),
-  };
-
-  store.saveFinancialTransaction(tx);
-
-  const notifCat =
-    params.txType === 'DEPOSIT'
-      ? 'DEPOSIT_UPDATE'
-      : params.txType === 'WITHDRAWAL'
-        ? 'WITHDRAWAL_UPDATE'
-        : 'TRANSFER_UPDATE';
-
-  store.addNotification(
-    params.userId,
-    notifCat,
-    `${params.txType} Initiated`,
-    `${params.txType} request of ${tx.amount.toFixed(2)} ${tx.currency} (${tx.method}) recorded as PENDING provider confirmation.`
-  );
-
-  store.addAuditLog({
-    userId: params.userId,
-    actorId: params.userId,
-    action: `FIN_${params.txType}_INITIATED`,
-    resourceType: 'financial_transaction',
-    resourceId: tx.id,
-    metadata: { amount: tx.amount, currency: tx.currency, method: tx.method, accountLoginId: tx.accountLoginId },
-  });
-
-  return { transaction: tx, deduplicated: false };
-}
-
-export function transitionFinancialTxStatus(params: {
-  txId: string;
-  actorId: string;
-  newStatus: FinancialTxStatus;
-  providerReference?: string;
-}): FinancialTransactionRecord {
-  const all = store.listFinancialTransactions();
-  const tx = all.find((t) => t.id === params.txId);
-  if (!tx) throw new Error('Financial transaction not found.');
-
-  const terminal: FinancialTxStatus[] = ['COMPLETED', 'REJECTED', 'CANCELLED', 'FAILED'];
-  if (terminal.includes(tx.status)) {
-    throw new Error(`Transaction ${tx.id} is already in terminal state ${tx.status}.`);
+  const pending = inFlightWallets.get(userId);
+  if (pending) {
+    const wallets = await pending;
+    return { wallets, cached: true };
   }
 
-  const updated: FinancialTransactionRecord = {
-    ...tx,
-    status: params.newStatus,
-    providerReference: params.providerReference || tx.providerReference,
-    finalizedAt: terminal.includes(params.newStatus) ? new Date().toISOString() : undefined,
-  };
-  store.saveFinancialTransaction(updated);
+  const flight = (async () => {
+    const accessToken = await ensureValidDerivAccessToken(userId);
+    assertPaymentScope(userId);
+    const cfg = getDerivOAuthConfig();
 
-  store.addAuditLog({
-    userId: tx.userId,
-    actorId: params.actorId,
-    action: `FIN_STATUS_${params.newStatus}`,
-    resourceType: 'financial_transaction',
-    resourceId: tx.id,
-  });
+    const resp = await fetch(`${cfg.apiRootUrl}/wallet/v1/wallets`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+      },
+    });
 
-  return updated;
+    if (resp.status === 401 || resp.status === 403) {
+      handleDerivTokenExpired(userId, `Deriv rejected wallet API token (${resp.status}).`);
+      throw new DerivApiAuthError(resp.status, 'Deriv authorization expired; reconnect Deriv.');
+    }
+    if (!resp.ok) {
+      throw new Error(`Deriv wallets endpoint returned HTTP ${resp.status}.`);
+    }
+
+    const json = (await resp.json()) as unknown;
+    const { wallets } = parseDerivWalletsPayload(json);
+    walletsCache.set(userId, { wallets, fetchedAt: Date.now() });
+    return wallets;
+  })();
+
+  inFlightWallets.set(userId, flight);
+  try {
+    const wallets = await flight;
+    return { wallets, cached: false };
+  } finally {
+    inFlightWallets.delete(userId);
+  }
 }
 
-export function exportTransactionsCsv(userId: string): string {
-  const rows = store.listFinancialTransactions(userId);
-  const header = ['ID', 'Date', 'Type', 'Method', 'Account', 'Currency', 'Amount', 'Fee', 'Status', 'Provider Reference'];
-  const lines = rows.map((r) =>
+export async function fetchDerivWalletTransactions(
+  userId: string,
+  params: {
+    walletType?: string;
+    currency?: string;
+    startDateTime?: string;
+    endDateTime?: string;
+    perPage?: number;
+    pageCursor?: string;
+    forceRefresh?: boolean;
+  }
+): Promise<{
+  transactions: DerivWalletTransactionRecord[];
+  nextCursor: string | null;
+  cached: boolean;
+}> {
+  const walletType: DerivWalletType = (ALLOWED_WALLET_TYPES as readonly string[]).includes(
+    params.walletType || 'main'
+  )
+    ? ((params.walletType || 'main') as DerivWalletType)
+    : 'main';
+
+  const url = new URL(`${getDerivOAuthConfig().apiRootUrl}/wallet/v1/transactions/${walletType}`);
+  if (params.currency?.trim()) {
+    url.searchParams.set('transaction_currency', params.currency.trim().toUpperCase());
+  }
+  if (params.startDateTime?.trim()) {
+    url.searchParams.set('start_date_time', params.startDateTime.trim());
+  }
+  if (params.endDateTime?.trim()) {
+    url.searchParams.set('end_date_time', params.endDateTime.trim());
+  }
+  // Deriv API enforces 100 <= per_page <= 1000 when provided; otherwise omit per_page.
+  if (typeof params.perPage === 'number' && Number.isFinite(params.perPage)) {
+    const clamped = Math.min(1000, Math.max(100, Math.floor(params.perPage)));
+    url.searchParams.set('per_page', String(clamped));
+  }
+  if (params.pageCursor?.trim()) {
+    url.searchParams.set('page_cursor', params.pageCursor.trim());
+  }
+
+  const cacheKey = `${userId}::${url.pathname}${url.search}`;
+  if (!params.forceRefresh) {
+    const cached = walletTxCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < WALLET_CACHE_TTL_MS) {
+      return {
+        transactions: cached.transactions,
+        nextCursor: cached.nextCursor,
+        cached: true,
+      };
+    }
+  }
+
+  const pending = inFlightWalletTx.get(cacheKey);
+  if (pending) {
+    const res = await pending;
+    return { ...res, cached: true };
+  }
+
+  const flight = (async () => {
+    const accessToken = await ensureValidDerivAccessToken(userId);
+    assertPaymentScope(userId);
+
+    const resp = await fetch(url.toString(), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+      },
+    });
+
+    if (resp.status === 401 || resp.status === 403) {
+      handleDerivTokenExpired(userId, `Deriv rejected wallet transactions token (${resp.status}).`);
+      throw new DerivApiAuthError(resp.status, 'Deriv authorization expired; reconnect Deriv.');
+    }
+    if (!resp.ok) {
+      throw new Error(`Deriv wallet transactions returned HTTP ${resp.status}.`);
+    }
+
+    const json = (await resp.json()) as unknown;
+    const parsed = parseDerivWalletTransactionsPayload(json, walletType);
+    walletTxCache.set(cacheKey, { ...parsed, fetchedAt: Date.now() });
+    return parsed;
+  })();
+
+  inFlightWalletTx.set(cacheKey, flight);
+  try {
+    const res = await flight;
+    return { ...res, cached: false };
+  } finally {
+    inFlightWalletTx.delete(cacheKey);
+  }
+}
+
+export function invalidateWalletCacheForUser(userId?: string): void {
+  if (!userId) {
+    walletsCache.clear();
+    walletTxCache.clear();
+    return;
+  }
+  walletsCache.delete(userId);
+  for (const key of Array.from(walletTxCache.keys())) {
+    if (key.startsWith(`${userId}::`)) {
+      walletTxCache.delete(key);
+    }
+  }
+}
+
+function assertTransfersFeatureEnabled(): void {
+  if (!isWalletTransfersEnabled()) {
+    throw new Error('Own-account wallet transfers are disabled on this deployment.');
+  }
+}
+
+async function assertOwnAccountOrWalletIds(userId: string, ids: string[]): Promise<void> {
+  const conn = getSafeDerivConnection(userId);
+  const ownedIds = new Set<string>(conn.accounts.map((a) => a.loginId));
+  try {
+    const { wallets } = await fetchDerivWallets(userId);
+    for (const w of wallets) {
+      ownedIds.add(w.walletId);
+    }
+  } catch {
+    // If wallets endpoint unavailable, require match against discovered accounts
+  }
+
+  for (const id of ids) {
+    if (!ownedIds.has(id)) {
+      throw new Error(`Transfer endpoint ID "${id}" does not belong to your authorized Deriv profile.`);
+    }
+  }
+}
+
+export async function fetchDerivExchangeRate(
+  userId: string,
+  params: { sourceCurrency: string; destinationCurrency: string }
+): Promise<{ exchangeRate: string; rateToken: string }> {
+  assertTransfersFeatureEnabled();
+  const accessToken = await ensureValidDerivAccessToken(userId);
+  assertPaymentScope(userId);
+
+  const cfg = getDerivOAuthConfig();
+  const url = new URL(`${cfg.apiRootUrl}/wallet/v1/exchange-rate`);
+  url.searchParams.set('source_currency', params.sourceCurrency.trim().toUpperCase());
+  url.searchParams.set('destination_currency', params.destinationCurrency.trim().toUpperCase());
+
+  const resp = await fetch(url.toString(), {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+    },
+  });
+
+  if (resp.status === 401 || resp.status === 403) {
+    handleDerivTokenExpired(userId, `Deriv rejected exchange-rate token (${resp.status}).`);
+    throw new DerivApiAuthError(resp.status, 'Deriv authorization expired; reconnect Deriv.');
+  }
+  if (!resp.ok) {
+    throw new Error(`Deriv exchange-rate returned HTTP ${resp.status}.`);
+  }
+
+  const json = (await resp.json()) as unknown;
+  return parseDerivExchangeRatePayload(json);
+}
+
+export interface WalletTransferPayload {
+  requestId?: string;
+  fromAccount: string;
+  toAccount: string;
+  amount: string | number;
+  currency: string;
+  destinationCurrency?: string;
+  rateToken?: string;
+  platformTransfer?: boolean;
+}
+
+export async function validateDerivTransfer(
+  userId: string,
+  payload: WalletTransferPayload
+): Promise<{ valid: boolean; data: unknown }> {
+  assertTransfersFeatureEnabled();
+  const accessToken = await ensureValidDerivAccessToken(userId);
+  assertPaymentScope(userId);
+  await assertOwnAccountOrWalletIds(userId, [payload.fromAccount, payload.toAccount]);
+
+  const cfg = getDerivOAuthConfig();
+  const requestId = payload.requestId || crypto.randomUUID();
+
+  const resp = await fetch(`${cfg.apiRootUrl}/wallet/v1/transfers/validate`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      request_id: requestId,
+      from_account: payload.fromAccount,
+      to_account: payload.toAccount,
+      amount: String(payload.amount),
+      currency: payload.currency.trim().toUpperCase(),
+    }),
+  });
+
+  if (resp.status === 401 || resp.status === 403) {
+    handleDerivTokenExpired(userId, `Deriv rejected transfer validate token (${resp.status}).`);
+    throw new DerivApiAuthError(resp.status, 'Deriv authorization expired; reconnect Deriv.');
+  }
+  const body = (await resp.json().catch(() => ({}))) as { data?: unknown; error?: { message?: string } };
+  if (!resp.ok) {
+    throw new Error(body?.error?.message || `Deriv transfer validation failed (${resp.status}).`);
+  }
+  return { valid: true, data: body.data ?? body };
+}
+
+export async function executeDerivTransfer(
+  userId: string,
+  payload: WalletTransferPayload
+): Promise<{ requestId: string; data: unknown }> {
+  assertTransfersFeatureEnabled();
+  const accessToken = await ensureValidDerivAccessToken(userId);
+  assertPaymentScope(userId);
+  await assertOwnAccountOrWalletIds(userId, [payload.fromAccount, payload.toAccount]);
+
+  const cfg = getDerivOAuthConfig();
+  const requestId = payload.requestId || crypto.randomUUID();
+  const sourceCurr = payload.currency.trim().toUpperCase();
+  const destCurr = payload.destinationCurrency?.trim().toUpperCase() || sourceCurr;
+
+  const isExchange = Boolean(payload.rateToken || destCurr !== sourceCurr);
+  const path = payload.platformTransfer
+    ? '/wallet/v1/transfers/platforms'
+    : isExchange
+      ? '/wallet/v1/transfers/exchange'
+      : '/wallet/v1/transfers';
+
+  const reqBody: Record<string, unknown> = {
+    request_id: requestId,
+    from_account: payload.fromAccount,
+    to_account: payload.toAccount,
+    amount: String(payload.amount),
+    currency: sourceCurr,
+    ...(isExchange && payload.rateToken ? { rate_token: payload.rateToken } : {}),
+    ...(isExchange && destCurr !== sourceCurr ? { destination_currency: destCurr } : {}),
+  };
+
+  const resp = await fetch(`${cfg.apiRootUrl}${path}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(reqBody),
+  });
+
+  if (resp.status === 401 || resp.status === 403) {
+    handleDerivTokenExpired(userId, `Deriv rejected transfer token (${resp.status}).`);
+    throw new DerivApiAuthError(resp.status, 'Deriv authorization expired; reconnect Deriv.');
+  }
+  const body = (await resp.json().catch(() => ({}))) as { data?: unknown; error?: { message?: string } };
+  if (!resp.ok) {
+    throw new Error(body?.error?.message || `Deriv transfer failed (${resp.status}).`);
+  }
+
+  invalidateWalletCacheForUser(userId);
+  invalidateDerivBalanceCache(userId);
+
+  store.addNotification(
+    userId,
+    'TRANSFER_UPDATE',
+    'Wallet Transfer Submitted',
+    `Submitted transfer of ${payload.amount} ${sourceCurr} from ${payload.fromAccount} to ${payload.toAccount}.`
+  );
+  store.addAuditLog({
+    userId,
+    actorId: userId,
+    action: 'DERIV_WALLET_TRANSFER_EXECUTED',
+    resourceType: 'wallet_transfer',
+    resourceId: requestId,
+    metadata: {
+      fromAccount: payload.fromAccount,
+      toAccount: payload.toAccount,
+      amount: String(payload.amount),
+      currency: sourceCurr,
+      endpoint: path,
+    },
+  });
+
+  return { requestId, data: body.data ?? body };
+}
+
+export async function exportTransactionsCsv(userId: string, walletType = 'main'): Promise<string> {
+  const { transactions } = await fetchDerivWalletTransactions(userId, { walletType });
+  const header = ['ID', 'Wallet', 'Date', 'Type', 'Currency', 'Amount', 'Status', 'Reference', 'Description'];
+  const sanitizeCell = (raw: unknown): string => {
+    const str = String(raw ?? '');
+    const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+  const lines = transactions.map((r) =>
     [
       r.id,
-      r.createdAt,
+      r.walletType,
+      r.createdAt || '',
       r.txType,
-      r.method,
-      r.accountLoginId,
-      r.currency,
-      r.amount.toFixed(2),
-      r.fee.toFixed(2),
-      r.status,
-      r.providerReference,
+      r.currency || '',
+      r.amount || '',
+      r.status || '',
+      r.referenceId || '',
+      r.description || '',
     ]
-      .map((cell) => `"${String(cell).replace(/"/g, '""')}"`)
+      .map(sanitizeCell)
       .join(',')
   );
   return [header.join(','), ...lines].join('\n');

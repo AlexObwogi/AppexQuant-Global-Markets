@@ -8,19 +8,7 @@
       "destination": "https://api.your-quantis-backend.example.com/api/$1"
     },
     {
-      "source": "/auth/deriv/(.*)",
-      "destination": "https://api.your-quantis-backend.example.com/auth/deriv/$1"
-    },
-    {
-      "source": "/auth/callback",
-      "destination": "https://api.your-quantis-backend.example.com/auth/callback"
-    },
-    {
-      "source": "/callback",
-      "destination": "https://api.your-quantis-backend.example.com/callback"
-    },
-    {
-      "source": "/((?!api/|auth/deriv/|auth/callback|callback).*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]

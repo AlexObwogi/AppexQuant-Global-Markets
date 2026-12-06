@@ -1,22 +1,22 @@
 /**
  * QUANTIS — Centralized Deriv Public WebSocket Connection Manager
  *
- * WebSocket Hygiene Rules:
+ * WebSocket Hygiene & Production Rules:
  * - Single module-level singleton outside React components for public market data only.
  * - Authenticated trading/settlement sockets stay strictly server-side.
- * - If a socket is OPEN or CONNECTING, reuse it instead of creating another.
- * - Close only when OPEN; if CONNECTING, track pending close per WebSocket instance so
- *   an immediate reconnect never cancels closure of the superseded socket.
- * - Reconnect with exponential backoff and jitter.
- * - Cancel pending reconnect timers on dispose.
- * - Heartbeat ping every ~28 seconds.
- * - Resubscribe to active subscriptions after reconnect.
+ * - Strict ref-counted subscriptions per symbol (StrictMode safe, capped at 25 concurrent).
+ * - Deduplicates (symbol, epoch) and drops out-of-order ticks.
+ * - Gracefully ignores Deriv `AlreadySubscribed` responses.
+ * - Pauses subscriptions when tab is hidden > 60s and resumes on visibility restore.
+ * - Reconnects with exponential backoff + jitter; heartbeat ping every 28s.
  */
 
 import type { LiveTick, MarketSymbol } from '../shared/types.ts';
 
 const PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 const PING_INTERVAL_MS = 28_000;
+const VISIBILITY_PAUSE_DELAY_MS = 60_000;
+export const MAX_CONCURRENT_SUBSCRIPTIONS = 25;
 
 export type SocketState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR';
 
@@ -25,23 +25,37 @@ export interface TickListener {
 }
 
 export interface StatusListener {
-  (status: { state: SocketState; lastTickAt: number | null; latencyMs: number; stale: boolean; symbolsCount?: number }): void;
+  (status: {
+    state: SocketState;
+    lastTickAt: number | null;
+    latencyMs: number;
+    stale: boolean;
+    symbolsCount?: number;
+    paused?: boolean;
+  }): void;
 }
 
-// -------------------------------------------------------------
-// PUBLIC DERIV WEBSOCKET MANAGER (Singleton)
-// -------------------------------------------------------------
+interface SubscriptionEntry {
+  refCount: number;
+  subscriptionId?: string;
+}
+
 export class PublicDerivSocketManager {
   private ws: WebSocket | null = null;
   private state: SocketState = 'DISCONNECTED';
   private pendingCloseSockets = new WeakSet<WebSocket>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private visibilityPauseTimer: ReturnType<typeof setTimeout> | null = null;
+  private visibilityHooked = false;
+  private pausedByVisibility = false;
   private reconnectAttempts = 0;
   private reqId = 1;
-  private pendingRequests = new Map<number, { resolve: (res: any) => void; reject: (err: any) => void; timer: ReturnType<typeof setTimeout> }>();
-  private activeSubscriptions = new Set<string>();
-  private subscriptionIds = new Map<string, string>();
+  private pendingRequests = new Map<
+    number,
+    { resolve: (res: any) => void; reject: (err: any) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  private subscriptions = new Map<string, SubscriptionEntry>();
   private latestTicks = new Map<string, LiveTick>();
   private activeSymbols: MarketSymbol[] = [];
   private lastTickAt: number | null = null;
@@ -61,6 +75,7 @@ export class PublicDerivSocketManager {
       latencyMs: this.lastLatencyMs,
       stale: this.isStale(),
       symbolsCount: this.activeSymbols.length,
+      paused: this.pausedByVisibility,
     };
   }
 
@@ -71,6 +86,18 @@ export class PublicDerivSocketManager {
 
   public getActiveSymbols(): MarketSymbol[] {
     return this.activeSymbols;
+  }
+
+  public getActiveSubscriptionCount(): number {
+    return this.subscriptions.size;
+  }
+
+  public getSubscriptionRefCount(symbol: string): number {
+    return this.subscriptions.get(symbol.trim())?.refCount ?? 0;
+  }
+
+  public isPausedByVisibility(): boolean {
+    return this.pausedByVisibility;
   }
 
   public getTick(symbol: string): LiveTick | undefined {
@@ -90,14 +117,63 @@ export class PublicDerivSocketManager {
   private emitStatus() {
     const s = this.getStatus();
     for (const cb of this.statusListeners) {
-      try { cb(s); } catch {}
+      try {
+        cb(s);
+      } catch {
+        // ignore listener errors
+      }
     }
+  }
+
+  private ensureVisibilityHook() {
+    if (this.visibilityHooked || typeof document === 'undefined') return;
+    this.visibilityHooked = true;
+    document.addEventListener('visibilitychange', () => {
+      this.handleVisibilityState(document.visibilityState === 'visible');
+    });
+  }
+
+  public handleVisibilityState(visible: boolean) {
+    if (visible) {
+      if (this.visibilityPauseTimer) {
+        clearTimeout(this.visibilityPauseTimer);
+        this.visibilityPauseTimer = null;
+      }
+      if (this.pausedByVisibility) {
+        this.pausedByVisibility = false;
+        this.emitStatus();
+        for (const symbol of this.subscriptions.keys()) {
+          void this.sendSubscribe(symbol);
+        }
+      }
+      return;
+    }
+
+    if (this.visibilityPauseTimer || this.pausedByVisibility) return;
+    this.visibilityPauseTimer = setTimeout(() => {
+      this.visibilityPauseTimer = null;
+      this.pauseSubscriptionsForHiddenTab();
+    }, VISIBILITY_PAUSE_DELAY_MS);
+  }
+
+  public pauseSubscriptionsForHiddenTab() {
+    if (this.pausedByVisibility) return;
+    this.pausedByVisibility = true;
+    for (const [symbol, entry] of this.subscriptions.entries()) {
+      const subId = entry.subscriptionId;
+      entry.subscriptionId = undefined;
+      if (subId && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.send({ forget: subId }, 3000).catch(() => {});
+      }
+      void symbol;
+    }
+    this.emitStatus();
   }
 
   public connect(): WebSocket | null {
     if (typeof WebSocket === 'undefined') return null;
+    this.ensureVisibilityHook();
 
-    // Return existing live socket if already OPEN or CONNECTING (unless scheduled for deferred close)
     if (this.ws && !this.pendingCloseSockets.has(this.ws)) {
       if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
         return this.ws;
@@ -119,7 +195,9 @@ export class PublicDerivSocketManager {
       ws.onopen = () => {
         if (this.pendingCloseSockets.has(ws) || this.ws !== ws) {
           this.pendingCloseSockets.delete(ws);
-          try { ws.close(); } catch {}
+          try {
+            ws.close();
+          } catch {}
           if (this.ws === ws) {
             this.ws = null;
             this.state = 'DISCONNECTED';
@@ -133,28 +211,34 @@ export class PublicDerivSocketManager {
         this.emitStatus();
         this.startHeartbeat();
 
-        // Discover active symbols on connection
-        this.send({ active_symbols: 'brief' }).then((res) => {
-          if (Array.isArray(res?.active_symbols)) {
-            this.activeSymbols = res.active_symbols.map((s: any) => {
-              const sym = s.underlying_symbol || s.symbol || '';
-              return {
-                symbol: sym,
-                displayName: s.underlying_symbol_name || s.display_name || sym,
-                market: s.market || 'synthetic_index',
-                submarket: s.submarket || '',
-                pip: Number(s.pip_size ?? s.pip ?? 0.01),
-                marketDisplayName: s.market_display_name || 'Derived',
-                exchangeIsOpen: Boolean(s.exchange_is_open ?? true),
-              };
-            }).filter((s: MarketSymbol) => Boolean(s.symbol));
-            this.emitStatus();
-          }
-        }).catch(() => {});
+        this.send({ active_symbols: 'brief' })
+          .then((res) => {
+            if (Array.isArray(res?.active_symbols)) {
+              this.activeSymbols = res.active_symbols
+                .map((s: any) => {
+                  const sym = s.underlying_symbol || s.symbol || '';
+                  return {
+                    symbol: sym,
+                    displayName: s.underlying_symbol_name || s.display_name || sym,
+                    market: s.market || 'synthetic_index',
+                    submarket: s.submarket || '',
+                    pip: Number(s.pip_size ?? s.pip ?? 0.01),
+                    marketDisplayName: s.market_display_name || 'Derived',
+                    exchangeIsOpen: Boolean(s.exchange_is_open ?? true),
+                  };
+                })
+                .filter((s: MarketSymbol) => Boolean(s.symbol));
+              this.emitStatus();
+            }
+          })
+          .catch(() => {});
 
-        // Resubscribe to all active symbol subscriptions
-        for (const symbol of this.activeSubscriptions) {
-          this.sendSubscribe(symbol).catch(() => {});
+        if (!this.pausedByVisibility) {
+          for (const [symbol, entry] of this.subscriptions.entries()) {
+            if (entry.refCount > 0) {
+              this.sendSubscribe(symbol).catch(() => {});
+            }
+          }
         }
       };
 
@@ -177,11 +261,12 @@ export class PublicDerivSocketManager {
       ws.onclose = () => {
         const wasPendingClose = this.pendingCloseSockets.has(ws);
         this.pendingCloseSockets.delete(ws);
-        if (this.ws !== ws) {
-          return;
-        }
+        if (this.ws !== ws) return;
+
         this.stopHeartbeat();
-        this.subscriptionIds.clear();
+        for (const entry of this.subscriptions.values()) {
+          entry.subscriptionId = undefined;
+        }
         this.rejectAllPending(new Error('Public socket closed'));
         this.ws = null;
         if (!wasPendingClose && this.state !== 'DISCONNECTED') {
@@ -199,6 +284,10 @@ export class PublicDerivSocketManager {
     }
   }
 
+  public ingestMessage(msg: any) {
+    this.handleMessage(msg);
+  }
+
   private handleMessage(msg: any) {
     if (this.state !== 'CONNECTED' && !msg.error) {
       this.state = 'CONNECTED';
@@ -210,43 +299,71 @@ export class PublicDerivSocketManager {
       clearTimeout(p.timer);
       this.pendingRequests.delete(msg.req_id);
       if (msg.error) {
-        p.reject(new Error(msg.error.message || 'Deriv error'));
+        const code = String(msg.error.code || '');
+        const message = String(msg.error.message || 'Deriv error');
+        if (code === 'AlreadySubscribed' || /already subscribed/i.test(message)) {
+          p.resolve({ ...msg, alreadySubscribed: true });
+        } else {
+          p.reject(new Error(message));
+        }
       } else {
         p.resolve(msg);
       }
     }
 
-    // Tick message
     if (msg.msg_type === 'tick' && msg.tick) {
       const t = msg.tick;
-      if (!t.symbol || typeof t.quote !== 'number') return;
+      const symbol = typeof t.symbol === 'string' ? t.symbol.trim() : '';
+      const quote = Number(t.quote);
+      const epoch = Number(t.epoch);
+      if (!symbol || !Number.isFinite(quote) || !Number.isFinite(epoch)) return;
+
       const subId = msg.subscription?.id || t.id;
-      if (subId) {
-        this.subscriptionIds.set(t.symbol, String(subId));
+      const activeEntry = this.subscriptions.get(symbol);
+      if (!activeEntry || activeEntry.refCount <= 0) {
+        if (subId && this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.send({ forget: String(subId) }, 3000).catch(() => {});
+        }
+        return;
       }
 
-      const prev = this.latestTicks.get(t.symbol);
-      const prevQuote = prev?.quote ?? t.quote;
-      const changePct = prevQuote > 0 ? ((t.quote - prevQuote) / prevQuote) * 100 : 0;
+      if (subId) {
+        activeEntry.subscriptionId = String(subId);
+      }
+
+      const prev = this.latestTicks.get(symbol);
+      if (prev) {
+        if (epoch < prev.epoch) {
+          return;
+        }
+        if (epoch === prev.epoch && quote === prev.quote) {
+          return;
+        }
+      }
+
+      const prevQuote = prev?.quote ?? quote;
+      const changePct = prevQuote > 0 ? ((quote - prevQuote) / prevQuote) * 100 : 0;
       const now = Date.now();
       const liveTick: LiveTick = {
-        symbol: t.symbol,
-        quote: t.quote,
-        bid: t.bid,
-        ask: t.ask,
-        epoch: t.epoch || Math.floor(now / 1000),
+        symbol,
+        quote,
+        bid: typeof t.bid === 'number' ? t.bid : undefined,
+        ask: typeof t.ask === 'number' ? t.ask : undefined,
+        epoch,
         changePct,
         prevQuote,
         receivedAt: now,
       };
 
       this.lastTickAt = now;
-      this.latestTicks.set(t.symbol, liveTick);
+      this.latestTicks.set(symbol, liveTick);
 
-      const listeners = this.tickListeners.get(t.symbol);
+      const listeners = this.tickListeners.get(symbol);
       if (listeners) {
         for (const cb of listeners) {
-          try { cb(liveTick); } catch {}
+          try {
+            cb(liveTick);
+          } catch {}
         }
       }
     }
@@ -322,49 +439,96 @@ export class PublicDerivSocketManager {
     const clean = symbol.trim();
     if (!clean) return () => {};
 
-    if (!this.tickListeners.has(clean)) {
-      this.tickListeners.set(clean, new Set());
+    let listeners = this.tickListeners.get(clean);
+    if (!listeners) {
+      listeners = new Set();
+      this.tickListeners.set(clean, listeners);
     }
-    this.tickListeners.get(clean)!.add(cb);
-    this.activeSubscriptions.add(clean);
+    listeners.add(cb);
 
-    // If we have a cached tick, invoke immediately
+    let entry = this.subscriptions.get(clean);
+    const isNewSymbol = !entry;
+    if (!entry) {
+      if (this.subscriptions.size >= MAX_CONCURRENT_SUBSCRIPTIONS) {
+        const oldestSymbol = this.subscriptions.keys().next().value;
+        if (oldestSymbol) {
+          const oldEntry = this.subscriptions.get(oldestSymbol);
+          this.subscriptions.delete(oldestSymbol);
+          this.tickListeners.delete(oldestSymbol);
+          if (oldEntry?.subscriptionId) {
+            void this.forgetSubscriptionId(oldEntry.subscriptionId);
+          }
+        }
+      }
+      entry = { refCount: 0 };
+      this.subscriptions.set(clean, entry);
+    }
+    entry.refCount += 1;
+
     const cached = this.latestTicks.get(clean);
     if (cached) {
-      try { cb(cached); } catch {}
+      try {
+        cb(cached);
+      } catch {}
     }
 
-    await this.sendSubscribe(clean).catch(() => {});
+    if (isNewSymbol && !this.pausedByVisibility) {
+      await this.sendSubscribe(clean).catch(() => {});
+    }
 
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
+
       const set = this.tickListeners.get(clean);
       if (set) {
         set.delete(cb);
         if (set.size === 0) {
           this.tickListeners.delete(clean);
-          this.activeSubscriptions.delete(clean);
-          this.unsubscribe(clean).catch(() => {});
+        }
+      }
+
+      const current = this.subscriptions.get(clean);
+      if (current) {
+        current.refCount = Math.max(0, current.refCount - 1);
+        if (current.refCount === 0) {
+          const subId = current.subscriptionId;
+          this.subscriptions.delete(clean);
+          if (subId) {
+            void this.forgetSubscriptionId(subId);
+          }
         }
       }
     };
   }
 
   private async sendSubscribe(symbol: string): Promise<void> {
+    const entry = this.subscriptions.get(symbol);
+    if (!entry || entry.refCount <= 0 || this.pausedByVisibility) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       this.connect();
       return;
     }
     try {
       const res = await this.send({ ticks: symbol, subscribe: 1 }, 6000);
-      if (res?.subscription?.id) {
-        this.subscriptionIds.set(symbol, String(res.subscription.id));
+      const subId = res?.subscription?.id ? String(res.subscription.id) : undefined;
+      const latestEntry = this.subscriptions.get(symbol);
+      if (!latestEntry || latestEntry.refCount <= 0) {
+        if (subId) {
+          await this.forgetSubscriptionId(subId);
+        }
+        return;
       }
-    } catch {}
+      if (subId) {
+        latestEntry.subscriptionId = subId;
+      }
+    } catch {
+      // Transient failures handled on reconnect
+    }
   }
 
-  private async unsubscribe(symbol: string): Promise<void> {
-    const subId = this.subscriptionIds.get(symbol);
-    this.subscriptionIds.delete(symbol);
+  private async forgetSubscriptionId(subId: string): Promise<void> {
     if (subId && this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         await this.send({ forget: subId }, 3000);
@@ -377,9 +541,14 @@ export class PublicDerivSocketManager {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.visibilityPauseTimer) {
+      clearTimeout(this.visibilityPauseTimer);
+      this.visibilityPauseTimer = null;
+    }
     this.stopHeartbeat();
-    this.activeSubscriptions.clear();
-    this.subscriptionIds.clear();
+    this.subscriptions.clear();
+    this.tickListeners.clear();
+    this.pausedByVisibility = false;
     this.rejectAllPending(new Error('Public socket closed'));
 
     const current = this.ws;
@@ -392,14 +561,14 @@ export class PublicDerivSocketManager {
     }
 
     if (current.readyState === WebSocket.OPEN) {
-      try { current.close(); } catch {}
+      try {
+        current.close();
+      } catch {}
     } else if (current.readyState === WebSocket.CONNECTING) {
-      // Hygiene: track deferred close per WebSocket instance so an immediate connect() never cancels it
       this.pendingCloseSockets.add(current);
     }
     this.emitStatus();
   }
 }
 
-// Module-level public market-data singleton
 export const publicDerivSocket = new PublicDerivSocketManager();

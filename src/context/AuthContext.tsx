@@ -6,7 +6,7 @@ import type {
   UserPreferences,
   UserProfile,
 } from '../shared/types.ts';
-import { apiFetch, setAuthTokens, setCsrfToken } from '../lib/api.ts';
+import { ApiError, apiFetch, setAuthTokens, setCsrfToken } from '../lib/api.ts';
 import { getFirstTouchAttribution } from '../lib/attribution.ts';
 import { useTheme } from './ThemeContext.tsx';
 
@@ -15,6 +15,7 @@ interface AuthState {
   preferences: UserPreferences | null;
   subscription: { planId: PlanId; status: string; entitlements: PlanEntitlements } | null;
   deriv: SafeDerivConnection;
+  requiresReauthorization: boolean;
   loading: boolean;
   oauthRecoveryError: string | null;
 }
@@ -23,8 +24,6 @@ interface AuthContextValue extends AuthState {
   refreshMe: () => Promise<UserProfile | null>;
   clearOAuthRecoveryError: () => void;
   setOAuthRecoveryError: (message: string | null) => void;
-  login: (email: string, password: string, mfaCode?: string) => Promise<{ requiresMfa?: boolean }>;
-  register: (payload: { email: string; password: string; fullName: string; country?: string }) => Promise<{ verificationToken?: string }>;
   logout: () => Promise<void>;
   switchDerivAccount: (loginId: string) => Promise<void>;
   syncDeriv: () => Promise<void>;
@@ -42,6 +41,16 @@ const EMPTY_DERIV: SafeDerivConnection = {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function isConnReauthRequired(conn?: SafeDerivConnection): boolean {
+  if (!conn) return false;
+  return (
+    !conn.connected &&
+    (conn.status === 'REQUIRES_REAUTHORIZATION' ||
+      conn.status === 'EXPIRED' ||
+      conn.status === 'RECONNECT_REQUIRED')
+  );
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const { setMode } = useTheme();
   const [state, setState] = useState<AuthState>({
@@ -49,6 +58,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     preferences: null,
     subscription: null,
     deriv: EMPTY_DERIV,
+    requiresReauthorization: false,
     loading: true,
     oauthRecoveryError: null,
   });
@@ -70,7 +80,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         preferences?: UserPreferences;
         subscription?: { planId: PlanId; status: string; entitlements: PlanEntitlements };
         deriv?: SafeDerivConnection;
+        requiresReauthorization?: boolean;
       }>('/api/auth/session');
+
       if (!data.authenticated || !data.user) {
         setCsrfToken(null);
         setState((prev) => ({
@@ -78,22 +90,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           preferences: null,
           subscription: null,
           deriv: EMPTY_DERIV,
+          requiresReauthorization: false,
           loading: false,
           oauthRecoveryError: prev.oauthRecoveryError,
         }));
         return null;
       }
+
       if (data.csrfToken) {
         setCsrfToken(data.csrfToken);
       }
-      setState((prev) => ({
+
+      const derivConn = data.deriv || EMPTY_DERIV;
+      const needsReauth = Boolean(data.requiresReauthorization || isConnReauthRequired(derivConn));
+
+      setState({
         user: data.user,
         preferences: data.preferences || null,
         subscription: data.subscription || null,
-        deriv: data.deriv || EMPTY_DERIV,
+        deriv: derivConn,
+        requiresReauthorization: needsReauth,
         loading: false,
         oauthRecoveryError: null,
-      }));
+      });
+
       if (data.preferences?.theme) {
         setMode(data.preferences.theme);
       }
@@ -112,6 +132,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         preferences: null,
         subscription: null,
         deriv: EMPTY_DERIV,
+        requiresReauthorization: false,
         loading: false,
         oauthRecoveryError: prev.oauthRecoveryError,
       }));
@@ -132,10 +153,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!active || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return;
       try {
         const res = await apiFetch<{
-          balance?: number;
-          currency?: string;
+          balance?: number | null;
+          currency?: string | null;
           activeLoginId?: string;
-          accountType?: 'demo' | 'real';
+          accountType?: 'demo' | 'real' | null;
           accounts?: SafeDerivConnection['accounts'];
           lastSyncedAt?: string;
         }>('/api/deriv/balance');
@@ -144,19 +165,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (!prev.deriv.connected) return prev;
           return {
             ...prev,
+            requiresReauthorization: false,
             deriv: {
               ...prev.deriv,
-              balance: res.balance ?? prev.deriv.balance,
-              currency: res.currency ?? prev.deriv.currency,
+              balance: res.balance !== undefined ? res.balance : prev.deriv.balance,
+              currency: res.currency !== undefined ? res.currency : prev.deriv.currency,
               activeLoginId: res.activeLoginId ?? prev.deriv.activeLoginId,
-              accountType: res.accountType ?? prev.deriv.accountType,
+              accountType: res.accountType !== undefined ? res.accountType : prev.deriv.accountType,
               accounts: Array.isArray(res.accounts) && res.accounts.length > 0 ? res.accounts : prev.deriv.accounts,
               lastSyncedAt: res.lastSyncedAt ?? prev.deriv.lastSyncedAt,
             },
           };
         });
-      } catch {
-        // Ignore transient polling failures
+      } catch (err: unknown) {
+        if (!active) return;
+        if (err instanceof ApiError && (err.status === 401 || err.code === 'REQUIRES_REAUTHORIZATION')) {
+          setState((prev) => ({
+            ...prev,
+            requiresReauthorization: true,
+            deriv: {
+              ...prev.deriv,
+              connected: false,
+              status: 'REQUIRES_REAUTHORIZATION',
+            },
+          }));
+        }
       }
     };
 
@@ -164,7 +197,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (timer) return;
       timer = setInterval(() => {
         void pollBalance();
-      }, 8_000);
+      }, 10_000);
     };
 
     const stopPolling = () => {
@@ -199,47 +232,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [state.user?.id, state.deriv.connected]);
 
-  const login = async (email: string, password: string, mfaCode?: string) => {
-    const res = await apiFetch<{
-      requiresMfa?: boolean;
-      user?: UserProfile;
-      accessToken?: string;
-      csrfToken?: string;
-    }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password, mfaCode }),
-    });
-
-    if (res.requiresMfa) {
-      return { requiresMfa: true };
-    }
-
-    if (res.accessToken) {
-      setAuthTokens(res.accessToken, res.csrfToken);
-    }
-    await refreshMe();
-    return {};
-  };
-
-  const register = async (payload: { email: string; password: string; fullName: string; country?: string }) => {
-    const attribution = getFirstTouchAttribution();
-    const res = await apiFetch<{
-      user: UserProfile;
-      accessToken: string;
-      csrfToken: string;
-      verificationToken?: string;
-    }>('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...payload,
-        ...(attribution ? { attribution } : {}),
-      }),
-    });
-    setAuthTokens(res.accessToken, res.csrfToken);
-    await refreshMe();
-    return { verificationToken: res.verificationToken };
-  };
-
   const logout = async () => {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
@@ -250,6 +242,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         preferences: null,
         subscription: null,
         deriv: EMPTY_DERIV,
+        requiresReauthorization: false,
         loading: false,
         oauthRecoveryError: null,
       });
@@ -261,17 +254,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       method: 'POST',
       body: JSON.stringify({ loginId }),
     });
-    setState((prev) => ({ ...prev, deriv: res.connection }));
+    setState((prev) => ({
+      ...prev,
+      deriv: res.connection,
+      requiresReauthorization: isConnReauthRequired(res.connection),
+    }));
   };
 
   const syncDeriv = async () => {
-    const res = await apiFetch<{ connection: SafeDerivConnection }>('/api/deriv/sync', { method: 'POST' });
-    setState((prev) => ({ ...prev, deriv: res.connection }));
+    try {
+      const res = await apiFetch<{ connection: SafeDerivConnection }>('/api/deriv/sync', { method: 'POST' });
+      setState((prev) => ({
+        ...prev,
+        deriv: res.connection,
+        requiresReauthorization: isConnReauthRequired(res.connection),
+      }));
+    } catch (err: unknown) {
+      if (err instanceof ApiError && (err.status === 401 || err.code === 'REQUIRES_REAUTHORIZATION')) {
+        setState((prev) => ({
+          ...prev,
+          requiresReauthorization: true,
+          deriv: { ...prev.deriv, connected: false, status: 'REQUIRES_REAUTHORIZATION' },
+        }));
+      }
+      throw err;
+    }
   };
 
   const disconnectDeriv = async () => {
     const res = await apiFetch<{ connection: SafeDerivConnection }>('/api/deriv/connection', { method: 'DELETE' });
-    setState((prev) => ({ ...prev, deriv: res.connection }));
+    setState((prev) => ({ ...prev, deriv: res.connection, requiresReauthorization: false }));
   };
 
   const startDerivOAuth = async (destination = '/app/connections', action: 'connect' | 'signup' = 'connect') => {
@@ -291,70 +303,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw new Error(data.error || 'Deriv OAuth is not configured on the server.');
     }
 
-    let popup: Window | null = null;
-    try {
-      popup = window.open(
-        data.authorizationUrl,
-        'quantis_deriv_oauth',
-        'width=520,height=720,menubar=no,toolbar=no,location=yes,status=no'
-      );
-    } catch {
-      popup = null;
-    }
-
-    if (!popup || popup.closed) {
-      window.location.href = data.authorizationUrl;
-      return;
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        window.removeEventListener('message', onMessage);
-        clearInterval(pollTimer);
-      };
-
-      const onMessage = (event: MessageEvent) => {
-        if (event.origin && event.origin !== window.location.origin) return;
-        const msg = event.data as { type?: string; message?: string };
-        if (msg?.type === 'OAUTH_AUTH_SUCCESS') {
-          cleanup();
-          refreshMe()
-            .then((restoredUser) => {
-              if (!restoredUser) {
-                const errMsg = 'Deriv authorization succeeded, but session restoration failed. Retry session sync or reconnect Deriv.';
-                setOAuthRecoveryError(errMsg);
-                reject(new Error(errMsg));
-                return;
-              }
-              resolve();
-            })
-            .catch(reject);
-        } else if (msg?.type === 'OAUTH_AUTH_ERROR') {
-          cleanup();
-          refreshMe().catch(() => {});
-          reject(new Error(msg.message || 'Deriv authorization was not completed.'));
-        }
-      };
-
-      const pollTimer = setInterval(() => {
-        if (popup?.closed) {
-          cleanup();
-          refreshMe()
-            .then((restoredUser) => {
-              if (!restoredUser) {
-                const errMsg = 'OAuth window closed before session restoration completed. Retry session sync or reconnect Deriv.';
-                setOAuthRecoveryError(errMsg);
-                reject(new Error(errMsg));
-                return;
-              }
-              resolve();
-            })
-            .catch(reject);
-        }
-      }, 600);
-
-      window.addEventListener('message', onMessage);
-    });
+    window.location.assign(data.authorizationUrl);
   };
 
   const reauthorizeDeriv = async (destination = '/app/connections') => {
@@ -368,8 +317,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         refreshMe,
         clearOAuthRecoveryError,
         setOAuthRecoveryError,
-        login,
-        register,
         logout,
         switchDerivAccount,
         syncDeriv,

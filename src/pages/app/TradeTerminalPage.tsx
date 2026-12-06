@@ -3,8 +3,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowDownRight, ArrowUpRight, RefreshCw } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useMarket } from '../../context/MarketContext.tsx';
-import { apiFetch } from '../../lib/api.ts';
-import type { CandleBar, TradeRecord } from '../../shared/types.ts';
+import { ApiError, apiFetch } from '../../lib/api.ts';
+import type { CandleBar, DerivProposalQuote, TradeRecord } from '../../shared/types.ts';
 import { TradingChart, type IndicatorOverlayData } from '../../components/charts/TradingChart.tsx';
 import { DangerButton, FieldInput, FieldSelect, PrimaryButton, StatusText, Surface } from '../../components/ui/Primitives.tsx';
 
@@ -26,7 +26,8 @@ export function TradeTerminalPage() {
   const [stake, setStake] = useState(10);
   const [duration, setDuration] = useState(5);
   const [durationUnit, setDurationUnit] = useState<'t' | 's' | 'm'>('t');
-  const [proposal, setProposal] = useState<{ payout?: number; ask_price?: number } | null>(null);
+  const [proposal, setProposal] = useState<DerivProposalQuote | null>(null);
+  const [proposalError, setProposalError] = useState('');
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [orderNotice, setOrderNotice] = useState('');
   const [orderError, setOrderError] = useState('');
@@ -135,8 +136,9 @@ export function TradeTerminalPage() {
   }, [hasOpenTrades, loadTrades]);
 
   const fetchProposal = async (direction: 'CALL' | 'PUT') => {
+    setProposalError('');
     try {
-      const res = await apiFetch<{ proposal: { payout?: number; ask_price?: number } }>('/api/trade/proposal', {
+      const res = await apiFetch<{ proposal: DerivProposalQuote }>('/api/trade/proposal', {
         method: 'POST',
         body: JSON.stringify({
           symbol,
@@ -144,12 +146,14 @@ export function TradeTerminalPage() {
           stake: Number(stake),
           duration: Number(duration),
           durationUnit,
-          currency: deriv.currency || 'USD',
+          currency: deriv.currency || undefined,
+          accountLoginId: deriv.activeLoginId || undefined,
         }),
       });
       setProposal(res.proposal);
-    } catch {
+    } catch (err: unknown) {
       setProposal(null);
+      setProposalError(err instanceof Error ? err.message : 'Unable to fetch authenticated proposal.');
     }
   };
 
@@ -174,7 +178,11 @@ export function TradeTerminalPage() {
       );
       await Promise.all([loadTrades(), syncDeriv().catch(() => {})]);
     } catch (err: unknown) {
-      setOrderError(err instanceof Error ? err.message : 'Order execution rejected.');
+      if (err instanceof ApiError && err.code === 'REQUIRES_REAUTHORIZATION') {
+        setOrderError('Deriv authorization expired. Reauthorize Deriv before placing new orders.');
+      } else {
+        setOrderError(err instanceof Error ? err.message : 'Order execution rejected.');
+      }
     } finally {
       setExecuting(false);
     }
@@ -201,6 +209,13 @@ export function TradeTerminalPage() {
       deriv.status === 'REQUIRES_REAUTHORIZATION' ||
       deriv.status === 'RECONNECT_REQUIRED');
 
+  const activeCurrency = deriv.currency || null;
+  const activeTypeLabel = deriv.accountType ? deriv.accountType.toUpperCase() : 'UNAVAILABLE';
+  const activeBalanceLabel =
+    deriv.balance !== null && deriv.balance !== undefined
+      ? `${deriv.balance.toFixed(2)} ${activeCurrency || ''}`
+      : 'Unavailable';
+
   return (
     <div className="space-y-4">
       {needsReauth && (
@@ -218,9 +233,9 @@ export function TradeTerminalPage() {
         </div>
       )}
 
-      {symbolsSource === 'FALLBACK' && (
+      {symbolsSource === 'UNAVAILABLE' && (
         <div className="rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 p-3 text-xs text-[#D97706] dark:text-[#F59E0B]">
-          Symbol list unavailable from live Deriv feed — showing fallback directory.
+          Live Deriv symbol directory is currently unavailable — awaiting live WebSocket `active_symbols`.
         </div>
       )}
 
@@ -233,14 +248,19 @@ export function TradeTerminalPage() {
             onChange={(e) => {
               setSymbol(e.target.value);
               setParams({ symbol: e.target.value });
+              setProposal(null);
             }}
             className="w-56 font-semibold"
           >
-            {symbols.map((s) => (
-              <option key={s.symbol} value={s.symbol}>
-                {s.displayName} ({s.symbol})
-              </option>
-            ))}
+            {symbols.length === 0 ? (
+              <option value={symbol}>{symbol}</option>
+            ) : (
+              symbols.map((s) => (
+                <option key={s.symbol} value={s.symbol}>
+                  {s.displayName} ({s.symbol})
+                </option>
+              ))
+            )}
           </FieldSelect>
 
           <div className="font-mono tabular-nums">
@@ -345,6 +365,8 @@ export function TradeTerminalPage() {
               overlays={overlays}
               enabledOverlays={enabledOverlays}
               height={420}
+              liveTick={currentTick}
+              granularitySec={Number(granularity)}
             />
           ) : (
             <div className="h-[420px] flex items-center justify-center text-sm text-[#6B7280]">
@@ -356,10 +378,15 @@ export function TradeTerminalPage() {
         {/* Order Execution Ticket */}
         <Surface className="lg:col-span-4 p-5 space-y-4">
           <div className="flex items-center justify-between border-b border-[#E5E7EB] dark:border-[#222834] pb-3">
-            <h2 className="text-base font-semibold">Order Ticket</h2>
+            <div>
+              <h2 className="text-base font-semibold">Order Ticket</h2>
+              {deriv.connected && deriv.activeLoginId && (
+                <div className="text-[11px] font-mono text-[#6B7280]">{deriv.activeLoginId}</div>
+              )}
+            </div>
             {deriv.connected ? (
               <span className="text-xs font-mono font-semibold text-[#00B894]">
-                {deriv.accountType?.toUpperCase()} · {deriv.balance?.toFixed(2)} {deriv.currency}
+                {activeTypeLabel} · {activeBalanceLabel}
               </span>
             ) : (
               <Link to="/app/connections" className="text-xs font-semibold text-[#F59E0B] underline">
@@ -369,13 +396,18 @@ export function TradeTerminalPage() {
           </div>
 
           <div>
-            <label className="block text-xs font-medium mb-1.5">Stake ({deriv.currency || 'USD'})</label>
+            <label className="block text-xs font-medium mb-1.5">
+              Stake ({activeCurrency || 'Account Currency'})
+            </label>
             <FieldInput
               type="number"
               min={1}
               step="0.5"
               value={stake}
-              onChange={(e) => setStake(Number(e.target.value))}
+              onChange={(e) => {
+                setStake(Number(e.target.value));
+                setProposal(null);
+              }}
               className="font-mono"
             />
           </div>
@@ -387,13 +419,22 @@ export function TradeTerminalPage() {
                 type="number"
                 min={1}
                 value={duration}
-                onChange={(e) => setDuration(Number(e.target.value))}
+                onChange={(e) => {
+                  setDuration(Number(e.target.value));
+                  setProposal(null);
+                }}
                 className="font-mono"
               />
             </div>
             <div>
               <label className="block text-xs font-medium mb-1.5">Unit</label>
-              <FieldSelect value={durationUnit} onChange={(e) => setDurationUnit(e.target.value as 't' | 's' | 'm')}>
+              <FieldSelect
+                value={durationUnit}
+                onChange={(e) => {
+                  setDurationUnit(e.target.value as 't' | 's' | 'm');
+                  setProposal(null);
+                }}
+              >
                 <option value="t">Ticks</option>
                 <option value="s">Seconds</option>
                 <option value="m">Minutes</option>
@@ -402,19 +443,49 @@ export function TradeTerminalPage() {
           </div>
 
           <div className="flex items-center justify-between text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-            <span>Live Quote Check</span>
-            <button
-              type="button"
-              onClick={() => fetchProposal('CALL')}
-              className="text-[#00B894] font-semibold hover:underline cursor-pointer"
-            >
-              Get Payout Quote
-            </button>
+            <span>Authenticated Deriv Quote</span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => fetchProposal('CALL')}
+                className="text-[#00B894] font-semibold hover:underline cursor-pointer"
+              >
+                Quote Rise
+              </button>
+              <button
+                type="button"
+                onClick={() => fetchProposal('PUT')}
+                className="text-[#EF4444] font-semibold hover:underline cursor-pointer"
+              >
+                Quote Fall
+              </button>
+            </div>
           </div>
-          {proposal?.payout && (
-            <div className="rounded-lg bg-[#F7F8FA] dark:bg-[#0B0E11] border border-[#E5E7EB] dark:border-[#222834] p-2.5 flex justify-between text-xs font-mono">
-              <span>Quoted Payout</span>
-              <span className="font-semibold text-[#00B894]">{Number(proposal.payout).toFixed(2)} {deriv.currency || 'USD'}</span>
+
+          {proposalError && (
+            <div className="rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 p-2.5 text-xs text-[#D97706] dark:text-[#F59E0B]">
+              {proposalError}
+            </div>
+          )}
+
+          {proposal && (
+            <div className="rounded-lg bg-[#F7F8FA] dark:bg-[#0B0E11] border border-[#E5E7EB] dark:border-[#222834] p-3 space-y-1.5 text-xs font-mono">
+              <div className="flex justify-between">
+                <span className="text-[#6B7280]">Stake</span>
+                <span>{proposal.stake.toFixed(2)} {proposal.currency}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#6B7280]">App Markup ({proposal.markupPct}%)</span>
+                <span>{proposal.markupEstimate.toFixed(2)} {proposal.currency}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#6B7280]">Total Ask Debit</span>
+                <span className="font-semibold">{proposal.askPrice.toFixed(2)} {proposal.currency}</span>
+              </div>
+              <div className="flex justify-between border-t border-[#E5E7EB] dark:border-[#222834] pt-1.5">
+                <span className="font-semibold">Quoted Payout</span>
+                <span className="font-bold text-[#00B894]">{proposal.payout.toFixed(2)} {proposal.currency}</span>
+              </div>
             </div>
           )}
 
@@ -451,7 +522,7 @@ export function TradeTerminalPage() {
           </div>
 
           <p className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-            Every order passes independent QUANTIS risk validation prior to reaching your active Deriv account.
+            Every order passes independent QUANTIS risk validation prior to reaching your active Deriv account. Quoted debits include any configured platform markup fee.
           </p>
         </Surface>
       </div>
@@ -483,8 +554,12 @@ export function TradeTerminalPage() {
                     <td className="py-2.5 pr-4 font-mono font-semibold">{t.symbol}</td>
                     <td className="py-2.5 pr-4 font-mono">{t.contractType}</td>
                     <td className="py-2.5 pr-4 font-mono text-xs">{t.accountLoginId} ({t.accountMode.toUpperCase()})</td>
-                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums">${t.stake.toFixed(2)}</td>
-                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums">${t.payout.toFixed(2)}</td>
+                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                      {t.stake.toFixed(2)} {t.currency || ''}
+                    </td>
+                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                      {t.payout.toFixed(2)} {t.currency || ''}
+                    </td>
                     <td className="py-2.5 pr-4"><StatusText status={t.status} /></td>
                     <td className="py-2.5 text-right">
                       {t.contractId && (

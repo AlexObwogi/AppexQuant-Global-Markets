@@ -12,6 +12,7 @@ import {
 } from '../../shared/digitAnalytics.ts';
 import type { CandleBar, DerivProposalQuote, QuantisContractType, TradeRecord } from '../../shared/types.ts';
 import { TradingChart, type IndicatorOverlayData } from '../../components/charts/TradingChart.tsx';
+import { AdvancedDigitAnalysisTools } from '../../components/analytics/AdvancedDigitAnalysisTools.tsx';
 import {
   DangerButton,
   FieldInput,
@@ -299,6 +300,22 @@ export function TradeTerminalPage() {
       setOrderError(err instanceof Error ? err.message : 'Unable to sell position.');
     }
   };
+
+  const handleSelectContractFromAnalytics = useCallback(
+    (nextType: QuantisContractType, nextBarrier?: string) => {
+      setContractType(nextType);
+      if (nextBarrier !== undefined) {
+        setBarrierDigit(nextBarrier);
+        const parsedBarrier = Number(nextBarrier);
+        if (Number.isInteger(parsedBarrier) && parsedBarrier >= 0 && parsedBarrier <= 9) {
+          setAnalyticsBarrier(parsedBarrier);
+        }
+      }
+      setProposal(null);
+      setProposalError('');
+    },
+    []
+  );
 
   const toggleOverlay = (key: 'SMA20' | 'EMA9' | 'EMA21' | 'BB' | 'VWAP') => {
     setEnabledOverlays((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
@@ -813,6 +830,16 @@ export function TradeTerminalPage() {
                     )}
                   </div>
                 </div>
+
+                {/* Advanced Options Digit Analysis Tools */}
+                <AdvancedDigitAnalysisTools
+                  digitAnalytics={digitAnalytics}
+                  analyticsBarrier={analyticsBarrier}
+                  onChangeBarrier={setAnalyticsBarrier}
+                  onSelectContract={handleSelectContractFromAnalytics}
+                  currentProposal={proposal}
+                  currentStake={stake}
+                />
               </>
             )}
           </Surface>

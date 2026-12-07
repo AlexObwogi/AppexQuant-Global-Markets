@@ -31,7 +31,10 @@ import {
   parsePartnerClientTagsPayload,
 } from '../src/server/deriv/schemas.ts';
 import {
+  computeAdvancedDigitAnalytics,
+  computeBreakevenWinRatePct,
   computeDigitAnalytics,
+  evaluateDigitSequencePattern,
   extractLastDigit,
   formatQuoteWithPip,
 } from '../src/shared/digitAnalytics.ts';
@@ -295,6 +298,78 @@ describe('QUANTIS Core Security, Quantitative, Digit Analytics & Risk Modules', 
     });
     expect(streak.parityStreak).toEqual({ current: 'EVEN', length: 4, longestEven: 4, longestOdd: 0 });
     expect(streak.directionStreak).toEqual({ current: 'RISE', length: 3, longestRise: 3, longestFall: 0 });
+  });
+
+  it('computes advanced digit analytics (chi-square, entropy, droughts, z-score, Markov matrix, pattern matcher, breakeven)', () => {
+    // 1. Exact uniform 100-tick stream (0..9 repeated 10 times) -> chiSquare === 0, UNIFORM, max entropy ~3.322 bits
+    const uniform100 = Array.from({ length: 100 }, (_, i) => {
+      const d = i % 10;
+      return {
+        quote: Number(`100.${d}0`) + d * 0.01,
+        epoch: 1700001000 + i,
+      };
+    });
+    const uniformSummary = computeDigitAnalytics({
+      symbol: 'R_100',
+      pip: 0.01,
+      ticks: uniform100,
+      sampleWindow: 100,
+    });
+    const uniformAdv = computeAdvancedDigitAnalytics(uniformSummary, 5);
+    expect(uniformAdv.uniformity.chiSquare).toBe(0);
+    expect(uniformAdv.uniformity.uniformityState).toBe('UNIFORM');
+    expect(uniformAdv.uniformity.shannonEntropyBits).toBeGreaterThan(3.3);
+    expect(uniformAdv.uniformity.repeatCount).toBe(0);
+    expect(uniformAdv.uniformity.longestRepeatRun).toBe(1);
+
+    // Every digit 0..9 in cycle 0,1,...,9 always transitions cleanly to (d+1)%10
+    const row2 = uniformAdv.transitionMatrix[2];
+    expect(row2.totalFrom).toBe(10);
+    expect(row2.topNextDigits[0]).toBe(3);
+    expect(row2.cells[3].pct).toBe(100);
+    expect(row2.nextOddPct).toBe(100);
+    expect(row2.nextEvenPct).toBe(0);
+
+    // Pattern matcher on "12" should match 10 times and always be followed by digit 3
+    const patDigits = evaluateDigitSequencePattern(uniformSummary.points, '12', 5);
+    expect(patDigits.valid).toBe(true);
+    expect(patDigits.mode).toBe('DIGITS');
+    expect(patDigits.occurrences).toBe(10);
+    expect(patDigits.nextDigitBins[3].count).toBe(10);
+    expect(patDigits.nextOddPct).toBe(100);
+
+    // 2. Heavily skewed + repeated stream -> SIGNIFICANT_SKEW, positive z-score for digit 8, droughts for missing digits
+    const skewed40 = Array.from({ length: 40 }, (_, i) => ({
+      quote: i % 2 === 0 ? 100.08 : 100.18,
+      epoch: 1700002000 + i,
+    }));
+    const skewedSummary = computeDigitAnalytics({
+      symbol: 'R_100',
+      pip: 0.01,
+      ticks: skewed40,
+      sampleWindow: 100,
+    });
+    const skewedAdv = computeAdvancedDigitAnalytics(skewedSummary, 5);
+    expect(skewedAdv.uniformity.uniformityState).toBe('SIGNIFICANT_SKEW');
+    expect(skewedAdv.uniformity.chiSquare).toBeGreaterThan(21.666);
+    expect(skewedAdv.uniformity.repeatCount).toBe(39);
+    expect(skewedAdv.uniformity.longestRepeatRun).toBe(40);
+    expect(skewedAdv.deepStats[8].status).toBe('HOT');
+    expect(skewedAdv.deepStats[8].ticksSinceLastSeen).toBe(0);
+    expect(skewedAdv.deepStats[8].zScore).toBeGreaterThan(2);
+    expect(skewedAdv.deepStats[0].ticksSinceLastSeen).toBeNull();
+    expect(skewedAdv.deepStats[0].maxGap).toBe(40);
+
+    // Pattern matcher rejects mixed tokens and handles parity mode
+    expect(evaluateDigitSequencePattern(uniformSummary.points, 'E2', 5).valid).toBe(false);
+    const patParity = evaluateDigitSequencePattern(uniformSummary.points, 'EO', 5);
+    expect(patParity.valid).toBe(true);
+    expect(patParity.mode).toBe('PARITY');
+    expect(patParity.occurrences).toBeGreaterThan(0);
+
+    // Breakeven win rate helper
+    expect(computeBreakevenWinRatePct(10, 19.5)).toBeCloseTo(51.28, 2);
+    expect(computeBreakevenWinRatePct(10, 0)).toBeNull();
   });
 
   it('parses safe Deriv Blockly XML bots and strictly rejects XXE DOCTYPE/ENTITY payloads and oversized XML', () => {

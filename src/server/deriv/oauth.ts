@@ -89,7 +89,11 @@ export function getDerivOAuthConfig(requestOrigin?: string): DerivOAuthConfig {
   const apiBaseUrl = `${apiRootUrl}/trading/v1/options`;
 
   // End-user OAuth flows strictly exclude application_read
-  const resolvedScopes = resolveDerivOAuthScopes(process.env.DERIV_OAUTH_SCOPES, {
+  const rawScopeEnv =
+    process.env.DERIV_OAUTH_SCOPES?.trim() ||
+    process.env.DERIV_OAUTH_SCOPE?.trim() ||
+    undefined;
+  const resolvedScopes = resolveDerivOAuthScopes(rawScopeEnv, {
     allowApplicationRead: false,
   });
 

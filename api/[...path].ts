@@ -78,9 +78,15 @@ export default async function handler(req: VercelIncomingRequest, res: ServerRes
         if (err && !settled) {
           settled = true;
           reject(err);
-        } else {
-          done();
+          return;
         }
+        if (!res.headersSent) {
+          res.statusCode = 404;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: 'API endpoint not found.' }));
+          return;
+        }
+        done();
       });
     });
   } catch (err: unknown) {

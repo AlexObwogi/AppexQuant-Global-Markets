@@ -26,6 +26,7 @@ import type {
   WatchlistGroup,
 } from '../../shared/types.ts';
 import { decryptSensitive, encryptSensitive, generateId } from '../services/crypto.ts';
+import { probePrismaConnectivity } from '../../lib/db/client.ts';
 import {
   claimOAuthTransactionInPrisma,
   type ClaimOAuthTransactionResult,
@@ -182,7 +183,8 @@ export function getPostgresPool(): pkg.Pool | null {
   pgPool = new Pool({
     connectionString: conn,
     ssl: sslConfig,
-    max: 10,
+    max: process.env.VERCEL ? 2 : 10,
+    idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 3000,
   });
   pgPool.on('error', () => {});
@@ -223,6 +225,16 @@ export async function checkDatabaseReadiness(): Promise<{
       client.release();
     }
   } catch (err: unknown) {
+    const prismaHealthy = await probePrismaConnectivity().catch(() => false);
+    if (prismaHealthy) {
+      pgAvailable = true;
+      return {
+        mode: 'POSTGRES',
+        connected: true,
+        supabaseConfigured,
+        detail: 'Connected to PostgreSQL (Prisma).',
+      };
+    }
     pgAvailable = false;
     return {
       mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',

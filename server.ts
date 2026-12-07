@@ -690,31 +690,42 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.get('/api/auth/session', async (req: AuthedRequest, res) => {
-    const claims = await extractSessionAsync(req);
-    if (!claims) {
-      res.json({ authenticated: false, user: null });
-      return;
+    try {
+      const claims = await extractSessionAsync(req);
+      if (!claims) {
+        res.json({ authenticated: false, user: null });
+        return;
+      }
+      const user = store.findUserById(claims.userId);
+      if (!user) {
+        res.json({ authenticated: false, user: null });
+        return;
+      }
+      const sub = store.getSubscription(user.id);
+      const entitlements = getPlanEntitlements(sub.planId);
+      const prefs = store.getPreferences(user.id);
+      const origin = getRequestOrigin(req);
+      const deriv = getSafeDerivConnection(user.id, origin);
+      res.json({
+        authenticated: true,
+        csrfToken: claims.csrfToken,
+        user: sanitizeUser(user),
+        preferences: prefs,
+        subscription: { ...sub, entitlements },
+        deriv,
+        requiresReauthorization:
+          deriv.status === 'REQUIRES_REAUTHORIZATION' || deriv.status === 'EXPIRED',
+      });
+    } catch (err: unknown) {
+      logger.error('Failed to resolve auth session', {
+        error: err instanceof Error ? err.message : 'Unknown session error',
+      });
+      res.status(503).json({
+        authenticated: false,
+        user: null,
+        error: 'Session service temporarily unavailable.',
+      });
     }
-    const user = store.findUserById(claims.userId);
-    if (!user) {
-      res.json({ authenticated: false, user: null });
-      return;
-    }
-    const sub = store.getSubscription(user.id);
-    const entitlements = getPlanEntitlements(sub.planId);
-    const prefs = store.getPreferences(user.id);
-    const origin = getRequestOrigin(req);
-    const deriv = getSafeDerivConnection(user.id, origin);
-    res.json({
-      authenticated: true,
-      csrfToken: claims.csrfToken,
-      user: sanitizeUser(user),
-      preferences: prefs,
-      subscription: { ...sub, entitlements },
-      deriv,
-      requiresReauthorization:
-        deriv.status === 'REQUIRES_REAUTHORIZATION' || deriv.status === 'EXPIRED',
-    });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
@@ -871,41 +882,52 @@ export async function createApp(): Promise<express.Express> {
             : undefined,
     };
 
-    const init = await initiateDerivOAuthAsync({
-      origin,
-      userId: claims?.userId,
-      action,
-      destination,
-      attribution,
-    });
+    try {
+      const init = await initiateDerivOAuthAsync({
+        origin,
+        userId: claims?.userId,
+        action,
+        destination,
+        attribution,
+      });
 
-    if (!init.configured || !init.authorizationUrl) {
-      res.status(init.configured ? 400 : 503).json({
-        configured: init.configured,
-        error: init.error || 'Deriv OAuth client ID is not configured.',
+      if (!init.configured || !init.authorizationUrl) {
+        res.status(init.configured ? 400 : 503).json({
+          configured: init.configured,
+          error: init.error || 'Deriv OAuth client ID is not configured.',
+          redirectUri: init.redirectUri,
+          correlationId: init.correlationId,
+        });
+        return;
+      }
+
+      if (init.browserBindSecret) {
+        setOAuthBindCookie(res, req, init.browserBindSecret);
+      }
+
+      if (req.query.redirect === '1') {
+        res.redirect(init.authorizationUrl);
+        return;
+      }
+
+      res.json({
+        configured: true,
+        action,
+        authorizationUrl: init.authorizationUrl,
         redirectUri: init.redirectUri,
+        scopes: init.scopes,
         correlationId: init.correlationId,
       });
-      return;
+    } catch (err: unknown) {
+      logger.error('Failed to initiate Deriv OAuth flow', {
+        action,
+        error: err instanceof Error ? err.message : 'Unknown OAuth start error',
+      });
+      res.status(503).json({
+        configured: isDerivOAuthConfigured(),
+        error: 'Unable to start Deriv authorization right now. Verify server OAuth and database configuration.',
+      });
     }
-
-    if (init.browserBindSecret) {
-      setOAuthBindCookie(res, req, init.browserBindSecret);
-    }
-
-    if (req.query.redirect === '1') {
-      res.redirect(init.authorizationUrl);
-      return;
-    }
-
-    res.json({
-      configured: true,
-      action,
-      authorizationUrl: init.authorizationUrl,
-      redirectUri: init.redirectUri,
-      scopes: init.scopes,
-      correlationId: init.correlationId,
-    });
   };
 
   app.get('/api/deriv/oauth/start', rateLimit(30, 60_000), handleOAuthStart);
@@ -1208,23 +1230,35 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.get('/api/market/symbols', async (req, res) => {
-    const q = String(req.query.q || '').trim().toLowerCase();
-    const market = String(req.query.market || '').trim().toLowerCase();
-    await derivGateway.ensureFreshSymbols();
-    const meta = derivGateway.getActiveSymbolsMeta();
-    let list = meta.symbols;
-    if (market && market !== 'all') {
-      list = list.filter((s) => s.market.toLowerCase() === market || s.marketDisplayName.toLowerCase() === market);
+    try {
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const market = String(req.query.market || '').trim().toLowerCase();
+      await derivGateway.ensureFreshSymbols();
+      const meta = derivGateway.getActiveSymbolsMeta();
+      let list = meta.symbols;
+      if (market && market !== 'all') {
+        list = list.filter((s) => s.market.toLowerCase() === market || s.marketDisplayName.toLowerCase() === market);
+      }
+      if (q) {
+        list = list.filter((s) => s.symbol.toLowerCase().includes(q) || s.displayName.toLowerCase().includes(q));
+      }
+      res.json({
+        symbols: list,
+        source: meta.source,
+        stale: meta.stale,
+        gateway: derivGateway.getStatus(),
+      });
+    } catch (err: unknown) {
+      logger.warn('Failed to fetch market symbols', {
+        error: err instanceof Error ? err.message : 'Unknown symbols error',
+      });
+      res.json({
+        symbols: [],
+        source: 'UNAVAILABLE',
+        stale: true,
+        gateway: derivGateway.getStatus(),
+      });
     }
-    if (q) {
-      list = list.filter((s) => s.symbol.toLowerCase().includes(q) || s.displayName.toLowerCase().includes(q));
-    }
-    res.json({
-      symbols: list,
-      source: meta.source,
-      stale: meta.stale,
-      gateway: derivGateway.getStatus(),
-    });
   });
 
   app.get('/api/market/ticks', (req, res) => {
@@ -3115,18 +3149,30 @@ export async function createApp(): Promise<express.Express> {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
+  // Express JSON error boundary (prevents unhandled middleware/route errors from dropping connections)
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    logger.error('Unhandled Express API error', {
+      method: req.method,
+      path: req.path,
+      error: err instanceof Error ? err.message : 'Unknown error',
+    });
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_SERVER_ERROR' });
+  });
+
   // Frontend Vite Dev Middleware OR Production Static Dist Serving
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.join(process.cwd(), 'dist');
 
-  if (!isProd && !process.env.VITEST) {
-    const { createServer: createViteServer } = await import('vite');
+  if (!isProd && !process.env.VITEST && !process.env.VERCEL) {
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
+  } else if (!process.env.VERCEL && fs.existsSync(distDir)) {
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
@@ -3134,6 +3180,38 @@ export async function createApp(): Promise<express.Express> {
   }
 
   return app;
+}
+
+let serverlessReadinessPromise: Promise<void> | null = null;
+
+export async function syncServerlessReadinessOnce(): Promise<void> {
+  if (serverlessReadinessPromise) return serverlessReadinessPromise;
+  serverlessReadinessPromise = (async () => {
+    runtimeReadiness.hydrationAttempted = true;
+    try {
+      const db = await checkDatabaseReadiness();
+      runtimeReadiness.dbConnected = db.connected;
+      if (!db.connected) {
+        runtimeReadiness.hydrationComplete = false;
+        runtimeReadiness.lastError = db.detail || 'PostgreSQL unavailable.';
+        return;
+      }
+      const mig = await verifyMigrationsAppliedInPrisma();
+      runtimeReadiness.migrationsVerified = mig.applied;
+      if (!mig.applied) {
+        runtimeReadiness.hydrationComplete = false;
+        runtimeReadiness.lastError = mig.reason || 'Prisma migrations not applied.';
+        return;
+      }
+      await store.hydrateSignalsFromPrisma().catch(() => {});
+      runtimeReadiness.hydrationComplete = true;
+      runtimeReadiness.lastError = null;
+    } catch (err: unknown) {
+      runtimeReadiness.hydrationComplete = false;
+      runtimeReadiness.lastError = err instanceof Error ? err.message : 'Readiness probe failed.';
+    }
+  })();
+  return serverlessReadinessPromise;
 }
 
 async function hydratePersistentRuntimeState() {

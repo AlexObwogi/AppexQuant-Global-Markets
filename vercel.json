@@ -2,11 +2,13 @@
   "version": 2,
   "buildCommand": "npm run build:vercel",
   "outputDirectory": "dist",
+  "functions": {
+    "api/[...path].ts": {
+      "maxDuration": 30,
+      "includeFiles": "node_modules/.prisma/client/**"
+    }
+  },
   "rewrites": [
-    {
-      "source": "/api/(.*)",
-      "destination": "https://api.your-quantis-backend.example.com/api/$1"
-    },
     {
       "source": "/((?!api/).*)",
       "destination": "/index.html"

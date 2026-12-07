@@ -230,9 +230,58 @@ export function activateEmergencyStop(userId: string, reason: string): RiskLimit
   return updated;
 }
 
+export interface MartingaleProgressionStep {
+  step: number;
+  stake: number;
+  cumulativeExposure: number;
+}
+
+export function computeMartingaleProgression(
+  baseStake: number,
+  multiplier: number,
+  maxSteps: number
+): MartingaleProgressionStep[] {
+  const safeBase = Number.isFinite(baseStake) && baseStake > 0 ? baseStake : 1;
+  const safeMult = Number.isFinite(multiplier) && multiplier >= 1.1 ? multiplier : 2;
+  const safeSteps = Math.max(0, Math.min(5, Math.floor(maxSteps)));
+  const rows: MartingaleProgressionStep[] = [];
+  let cumulative = 0;
+  for (let step = 0; step <= safeSteps; step++) {
+    const stake = Number((safeBase * Math.pow(safeMult, step)).toFixed(2));
+    cumulative = Number((cumulative + stake).toFixed(2));
+    rows.push({ step, stake, cumulativeExposure: cumulative });
+  }
+  return rows;
+}
+
+export function validateBotMartingaleConfig(config: BotConfig): { valid: boolean; reason?: string } {
+  if (!config.useMartingale) {
+    return { valid: true };
+  }
+  if (config.martingaleAcknowledged !== true) {
+    return {
+      valid: false,
+      reason: 'Explicit risk acknowledgement checkbox is required before enabling Martingale on a bot.',
+    };
+  }
+  const mult = Number(config.martingaleMultiplier);
+  if (!Number.isFinite(mult) || mult < 1.1 || mult > 3.0) {
+    return {
+      valid: false,
+      reason: 'Martingale multiplier must be between 1.1x and 3.0x.',
+    };
+  }
+  const steps = Number(config.maxMartingaleSteps);
+  if (!Number.isInteger(steps) || steps < 1 || steps > 5) {
+    return {
+      valid: false,
+      reason: 'Martingale step cap must be an integer between 1 and 5 steps.',
+    };
+  }
+  return { valid: true };
+}
+
 export function validateBotRiskBounds(userId: string, config: BotConfig): { valid: boolean; reason?: string } {
-  const noMartingale = validateNoMartingaleConfig(config as unknown as Record<string, unknown>);
-  if (!noMartingale.valid) return noMartingale;
   const limits = store.getRiskLimit(userId);
   if (config.stake <= 0) return { valid: false, reason: 'Stake must be greater than zero.' };
   if (config.stake > limits.maxStakePerTrade) {
@@ -240,6 +289,29 @@ export function validateBotRiskBounds(userId: string, config: BotConfig): { vali
       valid: false,
       reason: `Bot stake ($${config.stake}) exceeds global Max Stake Per Trade ($${limits.maxStakePerTrade}).`,
     };
+  }
+  const mg = validateBotMartingaleConfig(config);
+  if (!mg.valid) return mg;
+
+  if (config.useMartingale) {
+    const progression = computeMartingaleProgression(
+      config.stake,
+      config.martingaleMultiplier || 2,
+      config.maxMartingaleSteps || 2
+    );
+    const worstCase = progression[progression.length - 1];
+    if (worstCase.stake > limits.maxStakePerTrade) {
+      return {
+        valid: false,
+        reason: `Martingale max-step stake ($${worstCase.stake.toFixed(2)}) exceeds your Max Stake Per Trade ($${limits.maxStakePerTrade.toFixed(2)}). Reduce steps or multiplier.`,
+      };
+    }
+    if (worstCase.cumulativeExposure > limits.maxOpenExposure && worstCase.cumulativeExposure > limits.maxDailyLoss) {
+      return {
+        valid: false,
+        reason: `Martingale worst-case cumulative exposure ($${worstCase.cumulativeExposure.toFixed(2)}) exceeds daily loss/exposure risk bounds ($${limits.maxDailyLoss.toFixed(2)}).`,
+      };
+    }
   }
   return { valid: true };
 }

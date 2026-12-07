@@ -536,11 +536,23 @@ export async function saveAttributionToPrisma(record: UserAttributionRecord): Pr
         firstTouch: toJsonInput(record.firstTouch),
         referralCode: record.referralCode,
         referredByCode: record.referredByCode ?? null,
+        signupInitiatedOnQuantis: Boolean(record.signupInitiatedOnQuantis),
+        verificationStatus: record.verificationStatus || 'UNVERIFIED',
+        isTaggedByDeriv: record.isTaggedByDeriv ?? null,
+        checkedAt: record.checkedAt ? new Date(record.checkedAt) : null,
         derivPartnerReferral: record.derivPartnerReferral ? toJsonInput(record.derivPartnerReferral) : Prisma.JsonNull,
       },
       update: {
         firstTouch: toJsonInput(record.firstTouch),
         referredByCode: record.referredByCode ?? null,
+        ...(record.signupInitiatedOnQuantis !== undefined
+          ? { signupInitiatedOnQuantis: Boolean(record.signupInitiatedOnQuantis) }
+          : {}),
+        ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
+        ...(record.isTaggedByDeriv !== undefined ? { isTaggedByDeriv: record.isTaggedByDeriv } : {}),
+        ...(record.checkedAt !== undefined
+          ? { checkedAt: record.checkedAt ? new Date(record.checkedAt) : null }
+          : {}),
         derivPartnerReferral: record.derivPartnerReferral ? toJsonInput(record.derivPartnerReferral) : Prisma.JsonNull,
       },
     });
@@ -720,6 +732,8 @@ export async function saveBotToPrisma(bot: BotRecord): Promise<void> {
         consecutiveLosses: bot.consecutiveLosses,
         realizedPnl: bot.realizedPnl,
         lastExecutionAt: bot.lastExecutionAt ? new Date(bot.lastExecutionAt) : null,
+        runnerMode: bot.config.runnerMode ?? null,
+        digitConfig: bot.config.digitTrigger ? toJsonInput(bot.config.digitTrigger) : Prisma.JsonNull,
         config: toJsonInput(bot.config),
         createdAt: new Date(bot.createdAt),
       },
@@ -740,6 +754,8 @@ export async function saveBotToPrisma(bot: BotRecord): Promise<void> {
         consecutiveLosses: bot.consecutiveLosses,
         realizedPnl: bot.realizedPnl,
         lastExecutionAt: bot.lastExecutionAt ? new Date(bot.lastExecutionAt) : null,
+        runnerMode: bot.config.runnerMode ?? null,
+        digitConfig: bot.config.digitTrigger ? toJsonInput(bot.config.digitTrigger) : Prisma.JsonNull,
         config: toJsonInput(bot.config),
       },
     });
@@ -860,6 +876,8 @@ export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
         contractType: trade.contractType,
         contractId: trade.contractId ?? null,
         transactionRef: trade.transactionRef ?? null,
+        barrier: trade.barrier ?? null,
+        targetDigit: trade.targetDigit ?? null,
         stake: trade.stake,
         buyPrice: trade.buyPrice ?? null,
         currency: trade.currency ?? null,
@@ -874,10 +892,13 @@ export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
         openedAt: new Date(trade.openedAt),
         expiresAt: trade.expiresAt ? new Date(trade.expiresAt) : null,
         settledAt: trade.settledAt ? new Date(trade.settledAt) : null,
+        reconciledAt: trade.reconciledAt ? new Date(trade.reconciledAt) : null,
       },
       update: {
         payout: trade.payout,
         profit: trade.profit,
+        barrier: trade.barrier ?? undefined,
+        targetDigit: trade.targetDigit ?? undefined,
         buyPrice: trade.buyPrice ?? undefined,
         currency: trade.currency ?? undefined,
         markupPct: trade.markupPct ?? undefined,
@@ -886,6 +907,7 @@ export async function saveTradeToPrisma(trade: TradeRecord): Promise<void> {
         status: trade.status,
         expiresAt: trade.expiresAt ? new Date(trade.expiresAt) : undefined,
         settledAt: trade.settledAt ? new Date(trade.settledAt) : null,
+        reconciledAt: trade.reconciledAt ? new Date(trade.reconciledAt) : undefined,
       },
     });
   } catch (err: unknown) {
@@ -912,6 +934,7 @@ export async function settleTradeInPrisma(
         ...(trade.markupEstimate !== undefined ? { markupEstimate: trade.markupEstimate } : {}),
         exitSpot: trade.exitSpot ?? null,
         settledAt: trade.settledAt ? new Date(trade.settledAt) : null,
+        reconciledAt: trade.reconciledAt ? new Date(trade.reconciledAt) : new Date(),
       },
     });
     return res.count === 1;
@@ -1283,6 +1306,8 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
         contractType: t.contractType,
         contractId: t.contractId ?? undefined,
         transactionRef: t.transactionRef ?? undefined,
+        barrier: t.barrier ?? undefined,
+        targetDigit: t.targetDigit ?? undefined,
         stake: Number(t.stake),
         buyPrice: t.buyPrice !== null ? Number(t.buyPrice) : undefined,
         currency: t.currency ?? undefined,
@@ -1297,6 +1322,7 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
         openedAt: t.openedAt.toISOString(),
         expiresAt: t.expiresAt?.toISOString(),
         settledAt: t.settledAt?.toISOString(),
+        reconciledAt: t.reconciledAt?.toISOString(),
       })),
       notifications: profile.notifications.map((n) => ({
         id: n.id,
@@ -1368,6 +1394,11 @@ export async function fetchFullWorkspaceFromPrisma(userId: string): Promise<Hydr
             firstTouch: (attribution.firstTouch as unknown as AttributionParams) || {},
             referralCode: attribution.referralCode,
             referredByCode: attribution.referredByCode ?? undefined,
+            signupInitiatedOnQuantis: attribution.signupInitiatedOnQuantis,
+            verificationStatus:
+              (attribution.verificationStatus as UserAttributionRecord['verificationStatus']) || 'UNVERIFIED',
+            isTaggedByDeriv: attribution.isTaggedByDeriv ?? null,
+            checkedAt: attribution.checkedAt?.toISOString(),
             derivPartnerReferral:
               (attribution.derivPartnerReferral as unknown as UserAttributionRecord['derivPartnerReferral']) ?? undefined,
           }
@@ -1413,26 +1444,34 @@ export async function findUserIdByEmailInPrisma(email: string): Promise<string |
   }
 }
 
-export async function findUserIdByDerivAccountsInPrisma(loginIds: string[]): Promise<string | null> {
+export async function findAllUserIdsByDerivAccountsInPrisma(loginIds: string[]): Promise<string[]> {
   const prisma = getPrismaClient();
-  if (!prisma) return null;
+  if (!prisma) return [];
   try {
     const normalized = Array.from(new Set(loginIds.map((id) => id.trim()).filter(Boolean)));
-    if (normalized.length === 0) return null;
-    const acc = await prisma.derivAccount.findFirst({
-      where: { loginId: { in: normalized } },
-      select: { userId: true },
-    });
-    if (acc?.userId) return acc.userId;
-    const conn = await prisma.derivConnection.findFirst({
-      where: { primaryLoginId: { in: normalized } },
-      select: { userId: true },
-    });
-    return conn?.userId ?? null;
+    if (normalized.length === 0) return [];
+    const [accounts, conns] = await Promise.all([
+      prisma.derivAccount.findMany({
+        where: { loginId: { in: normalized }, profile: { status: { not: 'DELETED' } } },
+        select: { userId: true },
+        distinct: ['userId'],
+      }),
+      prisma.derivConnection.findMany({
+        where: { primaryLoginId: { in: normalized }, profile: { status: { not: 'DELETED' } } },
+        select: { userId: true },
+        distinct: ['userId'],
+      }),
+    ]);
+    return Array.from(new Set([...accounts.map((a) => a.userId), ...conns.map((c) => c.userId)]));
   } catch (err: unknown) {
-    reportPrismaError('Failed looking up user by Deriv accounts in Prisma', err);
-    return null;
+    reportPrismaError('Failed looking up all users by Deriv accounts in Prisma', err);
+    return [];
   }
+}
+
+export async function findUserIdByDerivAccountsInPrisma(loginIds: string[]): Promise<string | null> {
+  const ids = await findAllUserIdsByDerivAccountsInPrisma(loginIds);
+  return ids[0] ?? null;
 }
 
 export interface ActiveWorkspacesHydrationResult {
@@ -1588,6 +1627,8 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
       contractType: t.contractType,
       contractId: t.contractId ?? undefined,
       transactionRef: t.transactionRef ?? undefined,
+      barrier: t.barrier ?? undefined,
+      targetDigit: t.targetDigit ?? undefined,
       stake: Number(t.stake),
       buyPrice: t.buyPrice !== null ? Number(t.buyPrice) : undefined,
       currency: t.currency ?? undefined,
@@ -1602,6 +1643,7 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
       openedAt: t.openedAt.toISOString(),
       expiresAt: t.expiresAt?.toISOString(),
       settledAt: t.settledAt?.toISOString(),
+      reconciledAt: t.reconciledAt?.toISOString(),
     }));
     openTradesCount += userTrades.filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN').length;
 
@@ -1771,6 +1813,11 @@ export async function fetchActiveWorkspacesFromPrisma(): Promise<ActiveWorkspace
             firstTouch: (attr.firstTouch as unknown as AttributionParams) || {},
             referralCode: attr.referralCode,
             referredByCode: attr.referredByCode ?? undefined,
+            signupInitiatedOnQuantis: attr.signupInitiatedOnQuantis,
+            verificationStatus:
+              (attr.verificationStatus as UserAttributionRecord['verificationStatus']) || 'UNVERIFIED',
+            isTaggedByDeriv: attr.isTaggedByDeriv ?? null,
+            checkedAt: attr.checkedAt?.toISOString(),
             derivPartnerReferral:
               (attr.derivPartnerReferral as unknown as UserAttributionRecord['derivPartnerReferral']) ?? undefined,
           }

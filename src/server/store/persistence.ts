@@ -852,9 +852,10 @@ class PersistenceStore {
     return Object.values(this.data.derivConnections);
   }
 
-  public findUserIdByDerivAccounts(loginIds: string[]): string | undefined {
+  public findAllUserIdsByDerivAccounts(loginIds: string[]): string[] {
     const normalized = new Set(loginIds.map((id) => id.trim().toUpperCase()).filter(Boolean));
-    if (normalized.size === 0) return undefined;
+    if (normalized.size === 0) return [];
+    const matched = new Set<string>();
     for (const conn of Object.values(this.data.derivConnections)) {
       if (
         normalized.has(conn.primaryLoginId.toUpperCase()) ||
@@ -862,11 +863,15 @@ class PersistenceStore {
         conn.accounts.some((acc) => normalized.has(acc.loginId.toUpperCase()))
       ) {
         if (this.findUserById(conn.userId)) {
-          return conn.userId;
+          matched.add(conn.userId);
         }
       }
     }
-    return undefined;
+    return Array.from(matched);
+  }
+
+  public findUserIdByDerivAccounts(loginIds: string[]): string | undefined {
+    return this.findAllUserIdsByDerivAccounts(loginIds)[0];
   }
 
   // --- OAuth Attempts & Attribution ---
@@ -912,6 +917,7 @@ class PersistenceStore {
     const cleanTouch: AttributionParams = {
       affiliate_token: firstTouch?.affiliate_token?.trim() || undefined,
       t: firstTouch?.t?.trim() || undefined,
+      sidc: firstTouch?.sidc?.trim() || undefined,
       sidi: firstTouch?.sidi?.trim() || undefined,
       ca: firstTouch?.ca?.trim() || undefined,
       utm_source: firstTouch?.utm_source?.trim() || undefined,
@@ -924,7 +930,10 @@ class PersistenceStore {
       userId,
       firstTouch: cleanTouch,
       referralCode: `QNT-${userId.replace(/^usr_/, '').slice(0, 8).toUpperCase()}`,
-      referredByCode: cleanTouch.t || cleanTouch.affiliate_token,
+      referredByCode: cleanTouch.t || cleanTouch.affiliate_token || cleanTouch.sidi || cleanTouch.ca,
+      signupInitiatedOnQuantis: false,
+      verificationStatus: 'UNVERIFIED',
+      isTaggedByDeriv: null,
     };
     this.data.userAttributions[userId] = record;
     this.scheduleSave();
@@ -934,12 +943,37 @@ class PersistenceStore {
 
   public updateDerivPartnerReferral(
     userId: string,
-    patch: NonNullable<UserAttributionRecord['derivPartnerReferral']>
+    patch: NonNullable<UserAttributionRecord['derivPartnerReferral']>,
+    flags?: { signupInitiatedOnQuantis?: boolean }
   ): UserAttributionRecord {
     const base = this.ensureUserAttribution(userId);
     const updated: UserAttributionRecord = {
       ...base,
+      ...(flags?.signupInitiatedOnQuantis !== undefined
+        ? { signupInitiatedOnQuantis: flags.signupInitiatedOnQuantis }
+        : {}),
       derivPartnerReferral: patch,
+    };
+    this.data.userAttributions[userId] = updated;
+    this.scheduleSave();
+    void saveAttributionToPrisma(updated);
+    return updated;
+  }
+
+  public updateAttributionVerification(
+    userId: string,
+    patch: {
+      verificationStatus: UserAttributionRecord['verificationStatus'];
+      isTaggedByDeriv: boolean | null;
+      checkedAt: string;
+    }
+  ): UserAttributionRecord {
+    const base = this.ensureUserAttribution(userId);
+    const updated: UserAttributionRecord = {
+      ...base,
+      verificationStatus: patch.verificationStatus,
+      isTaggedByDeriv: patch.isTaggedByDeriv,
+      checkedAt: patch.checkedAt,
     };
     this.data.userAttributions[userId] = updated;
     this.scheduleSave();

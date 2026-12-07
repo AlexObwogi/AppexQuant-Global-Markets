@@ -19,8 +19,6 @@ export type OfficialDerivScope = (typeof OFFICIAL_DERIV_OAUTH2_SCOPES)[number];
 
 export const END_USER_DEFAULT_DERIV_SCOPES: readonly OfficialDerivScope[] = [
   'trade',
-  'payment',
-  'account_manage',
 ];
 
 const OFFICIAL_SCOPE_SET = new Set<string>(OFFICIAL_DERIV_OAUTH2_SCOPES);

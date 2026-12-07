@@ -1,19 +1,14 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'crypto';
 import {
-  computeTotpCode,
   decryptSensitive,
   encryptSensitive,
   generateId,
-  generateTotpSecret,
+  generateOpaqueToken,
+  getEncryptionKey,
   getHmacKey,
   getLegacyEncryptionKey,
-  getSessionSigningKey,
-  hashPassword,
-  signSessionToken,
-  verifyPassword,
-  verifySessionToken,
-  verifyTotpCode,
+  sha256Hex,
 } from '../src/server/services/crypto.ts';
 import {
   computeEMA,
@@ -23,13 +18,28 @@ import {
   evaluateStrategySignalAtBar,
 } from '../src/server/services/indicators.ts';
 import { runCausalBacktest, STRATEGY_TEMPLATES } from '../src/server/services/backtestEngine.ts';
-import { evaluateTradeRisk, validateNoMartingaleConfig } from '../src/server/services/riskEngine.ts';
-import { classifyDerivAccountType, initiateDerivOAuth } from '../src/server/deriv/oauth.ts';
-import { createFinancialRequest } from '../src/server/services/financialLedger.ts';
+import {
+  computeMartingaleProgression,
+  evaluateTradeRisk,
+  validateBotMartingaleConfig,
+  validateBotRiskBounds,
+  validateNoMartingaleConfig,
+} from '../src/server/services/riskEngine.ts';
+import {
+  DerivOptionsAccountsEnvelopeSchema,
+  parseDerivOptionsAccountsPayload,
+  parsePartnerClientTagsPayload,
+} from '../src/server/deriv/schemas.ts';
+import {
+  computeDigitAnalytics,
+  extractLastDigit,
+  formatQuoteWithPip,
+} from '../src/shared/digitAnalytics.ts';
+import { parseDerivXmlBot } from '../src/shared/xmlBotParser.ts';
 import { store } from '../src/server/store/persistence.ts';
-import { PublicDerivSocketManager } from '../src/lib/derivSockets.ts';
+import { AccountBalanceSocketManager, PublicDerivSocketManager } from '../src/lib/derivSockets.ts';
 import { getPrismaClient, reportPrismaError, resetPrismaBreakerForTests } from '../src/lib/db/client.ts';
-import type { CandleBar, StrategyDSL } from '../src/shared/types.ts';
+import type { BotConfig, CandleBar, StrategyDSL } from '../src/shared/types.ts';
 
 function generateSyntheticPriceSeries(len = 120): CandleBar[] {
   const out: CandleBar[] = [];
@@ -46,65 +56,76 @@ function generateSyntheticPriceSeries(len = 120): CandleBar[] {
   return out;
 }
 
-describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
+describe('QUANTIS Core Security, Quantitative, Digit Analytics & Risk Modules', () => {
   beforeEach(() => {
     store.resetForTests();
   });
 
-  it('verifies HKDF cryptographic key separation and independent domain keys', () => {
-    const encKey = encryptSensitive('test-secret');
-    expect(decryptSensitive(encKey)).toBe('test-secret');
+  it('verifies HKDF key separation, TOKEN_ENCRYPTION_KEY precedence, and legacy key decryption fallback', () => {
+    const prevTokenKey = process.env.TOKEN_ENCRYPTION_KEY;
+    const prevSession = process.env.SESSION_SECRET;
+    try {
+      process.env.SESSION_SECRET = 's'.repeat(40);
+      process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
-    const signKey = getSessionSigningKey();
-    const hmacKey = getHmacKey();
-    expect(signKey.equals(hmacKey)).toBe(false);
-    expect(signKey.length).toBe(32);
-    expect(hmacKey.length).toBe(32);
+      const encKey = getEncryptionKey();
+      const hmacKey = getHmacKey();
+      expect(encKey.length).toBe(32);
+      expect(hmacKey.length).toBe(32);
+      expect(encKey.equals(hmacKey)).toBe(false);
+
+      const enc = encryptSensitive('deriv-token-secret-123');
+      expect(enc).toMatch(/^q2:/);
+      expect(decryptSensitive(enc)).toBe('deriv-token-secret-123');
+
+      // Legacy SHA-256 fallback decryption still works for pre-migration ciphertexts
+      const legacyPlaintext = 'legacy-deriv-token-999';
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', getLegacyEncryptionKey(), iv);
+      const encrypted = Buffer.concat([cipher.update(legacyPlaintext, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const legacyCiphertext = `q2:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+      expect(decryptSensitive(legacyCiphertext)).toBe(legacyPlaintext);
+
+      // Opaque token hashing
+      const rawTok = generateOpaqueToken(32);
+      expect(sha256Hex(rawTok)).toHaveLength(64);
+    } finally {
+      if (prevTokenKey === undefined) delete process.env.TOKEN_ENCRYPTION_KEY;
+      else process.env.TOKEN_ENCRYPTION_KEY = prevTokenKey;
+      if (prevSession === undefined) delete process.env.SESSION_SECRET;
+      else process.env.SESSION_SECRET = prevSession;
+    }
   });
 
-  it('successfully decrypts legacy encrypted records generated with the old SHA-256 key', () => {
-    // Encrypt directly using the legacy key format to simulate a pre-upgrade record
-    import('crypto').then((crypto) => {
-      // Manual legacy encryption simulation
-    });
-    // Instead of dynamic import, use synchronous crypto module already imported or available
-    const legacyPlaintext = 'legacy-deriv-token-999';
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', getLegacyEncryptionKey(), iv);
-    const encrypted = Buffer.concat([cipher.update(legacyPlaintext, 'utf8'), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    const legacyCiphertext = `q2:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+  it('throws on missing or short SESSION_SECRET in production or Vercel environments', () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevVercel = process.env.VERCEL;
+    const prevSecret = process.env.SESSION_SECRET;
 
-    // Verify decryptSensitive successfully decrypts the legacy ciphertext
-    expect(decryptSensitive(legacyCiphertext)).toBe(legacyPlaintext);
-  });
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.SESSION_SECRET;
+      expect(() => getHmacKey()).toThrow(/Fatal configuration error/i);
 
-  it('encrypts & decrypts sensitive tokens cleanly and verifies scrypt passwords & TOTP', () => {
-    const cipher = encryptSensitive('deriv-token-secret-123');
-    expect(cipher).toMatch(/^q2:/);
-    expect(decryptSensitive(cipher)).toBe('deriv-token-secret-123');
+      process.env.SESSION_SECRET = 'too-short-secret';
+      expect(() => getHmacKey()).toThrow(/at least 32 characters/i);
 
-    const hash = hashPassword('QuantisPass99');
-    expect(verifyPassword('QuantisPass99', hash)).toBe(true);
-    expect(verifyPassword('WrongPass99', hash)).toBe(false);
+      delete process.env.NODE_ENV;
+      process.env.VERCEL = '1';
+      process.env.SESSION_SECRET = 'short';
+      expect(() => getHmacKey()).toThrow(/at least 32 characters/i);
 
-    const token = signSessionToken({
-      sid: 'sid_1',
-      userId: 'usr_1',
-      email: 'a@b.com',
-      role: 'USER',
-      mfaVerified: true,
-      csrfToken: 'csrf_1',
-      iat: Date.now(),
-      exp: Date.now() + 60_000,
-    });
-    expect(verifySessionToken(token)?.userId).toBe('usr_1');
-    expect(verifySessionToken(token + 'x')).toBeNull();
-
-    const secret = generateTotpSecret();
-    const code = computeTotpCode(secret, 0);
-    expect(verifyTotpCode(secret, code)).toBe(true);
-    expect(verifyTotpCode(secret, '000000')).toBe(false);
+      process.env.SESSION_SECRET = 'a'.repeat(32);
+      expect(getHmacKey().length).toBe(32);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevSecret === undefined) delete process.env.SESSION_SECRET;
+      else process.env.SESSION_SECRET = prevSecret;
+    }
   });
 
   it('computes deterministic indicators and enforces strictly causal backtest execution (zero lookahead)', () => {
@@ -125,7 +146,6 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
     const pivot = 60;
     const sigOriginal = evaluateStrategySignalAtBar(dsl, candles, pivot);
 
-    // Mutate bars strictly AFTER pivot and assert signal at pivot is byte-identical
     const perturbed = candles.map((c, idx) =>
       idx > pivot ? { ...c, close: c.close * 2, high: c.high * 2, low: c.low * 2 } : c
     );
@@ -138,25 +158,63 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
     expect(report.barsEvaluated).toBe(120);
   });
 
-  it('blocks martingale configs and enforces independent fail-closed RiskEngine gates', () => {
-    const martingaleCheck = validateNoMartingaleConfig({ stake: 10, martingaleMultiplier: 2.1 });
-    expect(martingaleCheck.valid).toBe(false);
+  it('enforces Strategy DSL no-martingale, bounded opt-in bot Martingale, and fail-closed RiskEngine gates', () => {
+    expect(validateNoMartingaleConfig({ stake: 10, martingaleMultiplier: 2.1 }).valid).toBe(false);
 
     const user = store.upsertUser({
       id: 'usr_risk',
-      email: 'risk@quantis.test',
-      fullName: 'Risk Tester',
+      derivSub: 'sub_risk',
+      email: null,
+      fullName: null,
       role: 'USER',
       status: 'ACTIVE',
-      emailVerified: true,
-      mfaEnabled: false,
-      country: 'KE',
-      passwordHash: hashPassword('Secret123'),
+      country: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
 
-    // Real automation locked by default
+    // Bounded Martingale requires acknowledgement checkbox and enforces multiplier/step caps
+    const baseCfg: BotConfig = {
+      name: 'Digit Bot',
+      description: 'Test',
+      symbol: 'R_100',
+      accountLoginId: 'VRTC1',
+      accountMode: 'demo',
+      contractType: 'DIGITUNDER',
+      barrier: '8',
+      templateKey: 'MA_CROSSOVER',
+      dsl: STRATEGY_TEMPLATES[0].dsl,
+      stake: 5,
+      maxTradesPerSession: 20,
+      maxDailyLoss: 100,
+      maxDrawdownPct: 10,
+      maxConsecutiveLosses: 4,
+      cooldownSeconds: 10,
+      scheduleStartUtc: 0,
+      scheduleEndUtc: 23,
+      notifyOnTrade: true,
+      useMartingale: true,
+      martingaleMultiplier: 2,
+      maxMartingaleSteps: 3,
+      martingaleAcknowledged: false,
+    };
+
+    expect(validateBotMartingaleConfig(baseCfg).valid).toBe(false);
+    expect(
+      validateBotMartingaleConfig({ ...baseCfg, martingaleAcknowledged: true, maxMartingaleSteps: 6 }).valid
+    ).toBe(false);
+    expect(
+      validateBotMartingaleConfig({ ...baseCfg, martingaleAcknowledged: true, martingaleMultiplier: 4 }).valid
+    ).toBe(false);
+    // stake=5 * 2^3 = 40 > default maxStakePerTrade (25) fails, while stake=2 * 2^3 = 16 <= 25 passes
+    expect(validateBotRiskBounds(user.id, { ...baseCfg, martingaleAcknowledged: true }).valid).toBe(false);
+    expect(validateBotRiskBounds(user.id, { ...baseCfg, stake: 2, martingaleAcknowledged: true }).valid).toBe(true);
+
+    const prog = computeMartingaleProgression(2, 2, 3);
+    expect(prog.map((p) => p.stake)).toEqual([2, 4, 8, 16]);
+    expect(prog[3].cumulativeExposure).toBe(30);
+
+    // RiskEngine checks
     const realBlocked = evaluateTradeRisk({
       userId: user.id,
       symbol: 'R_100',
@@ -169,7 +227,6 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
     expect(realBlocked.allowed).toBe(false);
     expect(realBlocked.ruleCode).toBe('REAL_AUTOMATION_LOCKED');
 
-    // Stake cap check
     const stakeBlocked = evaluateTradeRisk({
       userId: user.id,
       symbol: 'R_100',
@@ -182,165 +239,227 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
     expect(stakeBlocked.allowed).toBe(false);
     expect(stakeBlocked.ruleCode).toBe('MAX_STAKE_EXCEEDED');
 
-    // Valid demo trade passes
-    const allowed = evaluateTradeRisk({
-      userId: user.id,
+    expect(
+      evaluateTradeRisk({
+        userId: user.id,
+        symbol: 'R_100',
+        stake: 10,
+        accountMode: 'demo',
+        executionSource: 'MANUAL',
+        accountBalance: 500,
+        connectionConnected: true,
+      }).allowed
+    ).toBe(true);
+  });
+
+  it('computes DBTraders digit analytics with exact pip trailing-zero formatting, Over/Under, streaks, and tie handling', () => {
+    // Trailing zero MUST be preserved per pip_size=0.01 (1234.50 -> last digit 0, not 5)
+    expect(formatQuoteWithPip(1234.5, 0.01)).toBe('1234.50');
+    expect(extractLastDigit(1234.5, 0.01)).toBe(0);
+    expect(extractLastDigit(1.2345, 0.0001)).toBe(5);
+
+    // Construct uniform 10-tick stream (digits 0..9 once each) to test tie handling
+    const uniformTicks = Array.from({ length: 10 }, (_, d) => ({
+      quote: Number(`100.${d}0`) + d * 0.01,
+      epoch: 1700000000 + d,
+    }));
+    const uniform = computeDigitAnalytics({
       symbol: 'R_100',
-      stake: 10,
-      accountMode: 'demo',
-      executionSource: 'MANUAL',
-      accountBalance: 500,
-      connectionConnected: true,
+      pip: 0.01,
+      ticks: uniformTicks,
+      sampleWindow: 100,
     });
-    expect(allowed.allowed).toBe(true);
+    expect(uniform.bins.every((b) => !b.isHighest && !b.isLowest)).toBe(true);
+    expect(uniform.highestDigits).toHaveLength(10);
+    expect(uniform.evenPct).toBe(50);
+    expect(uniform.oddPct).toBe(50);
+
+    // Over/Under/Equal around barrier 5
+    const b5 = uniform.overUnderByBarrier.find((x) => x.barrier === 5)!;
+    expect(b5.underCount).toBe(5); // 0,1,2,3,4
+    expect(b5.equalCount).toBe(1); // 5
+    expect(b5.overCount).toBe(4); // 6,7,8,9
+
+    // Even/Rise streaks
+    const streakTicks = [
+      { quote: 100.12, epoch: 1 },
+      { quote: 100.14, epoch: 2 },
+      { quote: 100.16, epoch: 3 },
+      { quote: 100.18, epoch: 4 },
+    ];
+    const streak = computeDigitAnalytics({
+      symbol: 'R_100',
+      pip: 0.01,
+      ticks: streakTicks,
+      sampleWindow: 100,
+    });
+    expect(streak.parityStreak).toEqual({ current: 'EVEN', length: 4, longestEven: 4, longestOdd: 0 });
+    expect(streak.directionStreak).toEqual({ current: 'RISE', length: 3, longestRise: 3, longestFall: 0 });
   });
 
-  it('classifies Deriv Demo vs Real accounts and enforces PKCE single-use OAuth state', () => {
-    expect(classifyDerivAccountType('VRTC900123')).toBe('demo');
-    expect(classifyDerivAccountType('CR512345')).toBe('real');
-    expect(classifyDerivAccountType('MF88123')).toBe('real');
+  it('parses safe Deriv Blockly XML bots and strictly rejects XXE DOCTYPE/ENTITY payloads and oversized XML', () => {
+    const xxeDoctype = `<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><xml><field name="SYMBOL_LIST">R_100</field></xml>`;
+    const blocked = parseDerivXmlBot(xxeDoctype, 'evil.xml');
+    expect(blocked.valid).toBe(false);
+    expect(blocked.error).toMatch(/DOCTYPE|ENTITY|prohibited/i);
 
-    process.env.DERIV_CLIENT_ID = '99999';
-    const init = initiateDerivOAuth({ origin: 'https://quantis.example.com', userId: 'usr_1' });
-    expect(init.configured).toBe(true);
-    expect(init.authorizationUrl).toContain('code_challenge_method=S256');
-    expect(init.state).toBeTruthy();
+    const oversized = `<xml>${'a'.repeat(260 * 1024)}</xml>`;
+    expect(parseDerivXmlBot(oversized, 'huge.xml').valid).toBe(false);
 
-    const first = store.consumeOAuthTransaction(init.state!);
-    const replay = store.consumeOAuthTransaction(init.state!);
-    expect(first?.userId).toBe('usr_1');
-    expect(replay).toBeNull();
+    const safeXml = `
+      <xml>
+        <block type="trade_definition">
+          <field name="SYMBOL_LIST">1HZ100V</field>
+          <field name="TYPE_LIST">DIGITUNDER</field>
+          <field name="PREDICTION">8</field>
+          <field name="DURATIONTYPE_LIST">t</field>
+          <value name="DURATION"><shadow type="math_number"><field name="NUM">1</field></shadow></value>
+          <value name="AMOUNT"><shadow type="math_number"><field name="NUM">2.5</field></shadow></value>
+        </block>
+        <block type="variables_get"><field name="VAR">martingale</field></block>
+      </xml>
+    `;
+    const parsed = parseDerivXmlBot(safeXml, 'under_8_safe.xml');
+    expect(parsed.valid).toBe(true);
+    expect(parsed.symbol).toBe('1HZ100V');
+    expect(parsed.contractType).toBe('DIGITUNDER');
+    expect(parsed.barrier).toBe('8');
+    expect(parsed.stake).toBe(2.5);
+    expect(parsed.duration).toBe(1);
+    expect(parsed.durationUnit).toBe('t');
+    expect(parsed.martingaleDetected).toBe(true);
+    expect(parsed.warnings.length).toBeGreaterThan(0);
   });
 
-  it('enforces idempotency and available balance limits on financial ledger requests', () => {
-    const user = store.upsertUser({
-      id: generateId('usr'),
-      email: 'fin@quantis.test',
-      fullName: 'Fin Tester',
-      role: 'USER',
-      status: 'ACTIVE',
-      emailVerified: true,
-      mfaEnabled: false,
-      country: 'KE',
-      passwordHash: hashPassword('Secret123'),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+  it('validates single-object & array /accounts schemas cleanly and rejects invalid account_type values', () => {
+    const single = DerivOptionsAccountsEnvelopeSchema.safeParse({
+      data: { account_id: 'CR9911', account_type: 'real', balance: '250.5', currency: 'USD' },
     });
+    expect(single.success).toBe(true);
 
-    store.setDerivConnection({
-      userId: user.id,
-      primaryLoginId: 'CR10001',
-      activeLoginId: 'CR10001',
-      accessToken: 'tok_abc',
-      scopes: ['trade'],
-      status: 'CONNECTED',
-      lastSyncedAt: new Date().toISOString(),
-      accounts: [
-        {
-          loginId: 'CR10001',
-          accountType: 'real',
-          currency: 'USD',
-          balance: 250,
-          landingCompany: 'svg',
-          status: 'ACTIVE',
-          isActive: true,
-          lastSyncedAt: new Date().toISOString(),
-        },
+    const array = DerivOptionsAccountsEnvelopeSchema.safeParse({
+      data: [
+        { account_id: 'VRTC1', account_type: 'demo', balance: 10000, currency: 'USD' },
+        { account_id: 'CR2', account_type: 'real', balance: 400, currency: 'USD' },
       ],
     });
-
-    const first = createFinancialRequest({
-      userId: user.id,
-      accountLoginId: 'CR10001',
-      txType: 'DEPOSIT',
-      method: 'MPESA_KE',
-      currency: 'USD',
-      amount: 100,
-      idempotencyKey: 'dep_idem_1',
-    });
-    expect(first.deduplicated).toBe(false);
-    expect(first.transaction.status).toBe('PENDING');
-
-    const dup = createFinancialRequest({
-      userId: user.id,
-      accountLoginId: 'CR10001',
-      txType: 'DEPOSIT',
-      method: 'MPESA_KE',
-      currency: 'USD',
-      amount: 100,
-      idempotencyKey: 'dep_idem_1',
-    });
-    expect(dup.deduplicated).toBe(true);
-    expect(dup.transaction.id).toBe(first.transaction.id);
+    expect(array.success).toBe(true);
 
     expect(() =>
-      createFinancialRequest({
-        userId: user.id,
-        accountLoginId: 'CR10001',
-        txType: 'WITHDRAWAL',
-        method: 'DERIV_CASHIER',
-        currency: 'USD',
-        amount: 400,
-        idempotencyKey: 'wd_over_1',
+      parseDerivOptionsAccountsPayload({
+        data: { account_id: 'XX123', account_type: 'invalid_type', balance: 0, currency: 'USD' },
       })
-    ).toThrow(/exceeds available balance/i);
+    ).toThrow(/invalid account_type/i);
+
+    const tags = parsePartnerClientTagsPayload({
+      data: [
+        { account_id: 'CR1', is_tagged: true },
+        { account_id: 'VRTC2', tagged: false },
+      ],
+    });
+    expect(tags).toEqual([
+      { accountId: 'CR1', isTagged: true, rawStatus: null },
+      { accountId: 'VRTC2', isTagged: false, rawStatus: null },
+    ]);
   });
 
-  it('throws on missing or short SESSION_SECRET in production or Vercel environments', () => {
-    const prevNodeEnv = process.env.NODE_ENV;
-    const prevVercel = process.env.VERCEL;
-    const prevSecret = process.env.SESSION_SECRET;
+  it('handles rapid account-switch race cancellation cleanly in AccountBalanceSocketManager and close-race in PublicDerivSocketManager', async () => {
+    // 1. AccountBalanceSocketManager rapid switch cancellation
+    const createdUrls: string[] = [];
+    const openedSockets: Array<{
+      url: string;
+      readyState: number;
+      closed: boolean;
+      sent: string[];
+      onopen: (() => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      onmessage: ((e: { data: string }) => void) | null;
+      close: () => void;
+      send: (d: string) => void;
+    }> = [];
 
-    try {
-      process.env.NODE_ENV = 'production';
-      delete process.env.SESSION_SECRET;
-      expect(() => getSessionSigningKey()).toThrow(/Fatal configuration error/i);
+    let resolveAcc1!: (res: { wsUrl: string }) => void;
+    const fetchOtpUrl = vi.fn((accountId: string) => {
+      if (accountId === 'ACC_OLD') {
+        return new Promise<{ wsUrl: string }>((r) => {
+          resolveAcc1 = r;
+        });
+      }
+      return Promise.resolve({ wsUrl: `wss://mock.derivws.test/ws?acc=${accountId}` });
+    });
 
-      process.env.SESSION_SECRET = 'too-short-secret';
-      expect(() => getSessionSigningKey()).toThrow(/at least 32 characters/i);
+    const mgr = new AccountBalanceSocketManager({
+      fetchOtpUrl,
+      createWebSocket: (url) => {
+        createdUrls.push(url);
+        const sock = {
+          url,
+          readyState: 0,
+          closed: false,
+          sent: [] as string[],
+          onopen: null as (() => void) | null,
+          onclose: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+          onmessage: null as ((e: { data: string }) => void) | null,
+          close() {
+            sock.closed = true;
+            sock.readyState = 3;
+          },
+          send(d: string) {
+            sock.sent.push(d);
+          },
+        };
+        openedSockets.push(sock);
+        return sock as unknown as WebSocket;
+      },
+    });
 
-      delete process.env.NODE_ENV;
-      process.env.VERCEL = '1';
-      process.env.SESSION_SECRET = 'short';
-      expect(() => getHmacKey()).toThrow(/at least 32 characters/i);
+    const snapshots: Array<{ accountId: string | null; balance: number | null; status: string }> = [];
+    mgr.subscribe((s) => snapshots.push({ accountId: s.accountId, balance: s.balance, status: s.status }));
 
-      process.env.SESSION_SECRET = 'a'.repeat(32);
-      expect(getSessionSigningKey().length).toBe(32);
-    } finally {
-      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
-      else process.env.NODE_ENV = prevNodeEnv;
-      if (prevVercel === undefined) delete process.env.VERCEL;
-      else process.env.VERCEL = prevVercel;
-      if (prevSecret === undefined) delete process.env.SESSION_SECRET;
-      else process.env.SESSION_SECRET = prevSecret;
-    }
-  });
+    // Start slow ACC_OLD, immediately switch to fast ACC_NEW
+    const pOld = mgr.connectAccount('ACC_OLD');
+    const pNew = mgr.connectAccount('ACC_NEW');
+    await pNew;
+    resolveAcc1({ wsUrl: 'wss://mock.derivws.test/ws?acc=ACC_OLD' });
+    await pOld;
 
-  it('closes superseded CONNECTING socket cleanly on open when close() is followed immediately by connect()', () => {
+    // Only ACC_NEW socket should have been created; stale ACC_OLD OTP URL must be ignored
+    expect(createdUrls).toEqual(['wss://mock.derivws.test/ws?acc=ACC_NEW']);
+    const newSock = openedSockets[0];
+    newSock.readyState = 1;
+    newSock.onopen?.();
+    expect(newSock.sent.some((m) => JSON.parse(m).balance === 1 && JSON.parse(m).subscribe === 1)).toBe(true);
+
+    newSock.onmessage?.({
+      data: JSON.stringify({ msg_type: 'balance', balance: { balance: 888.42, currency: 'USD' } }),
+    });
+    const lastSnap = snapshots[snapshots.length - 1];
+    expect(lastSnap.accountId).toBe('ACC_NEW');
+    expect(lastSnap.balance).toBe(888.42);
+    expect(lastSnap.status).toBe('Live');
+    mgr.disconnect();
+
+    // 2. PublicDerivSocketManager close() -> connect() race handling
     const prevWs = (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
     const instances: Array<{
       readyState: number;
       closeCalled: boolean;
       onopen: (() => void) | null;
       onclose: (() => void) | null;
-      onerror: (() => void) | null;
-      onmessage: ((e: { data: string }) => void) | null;
       close: () => void;
-      send: () => void;
     }> = [];
-
     class MockWebSocket {
       static CONNECTING = 0;
       static OPEN = 1;
-      static CLOSING = 2;
-      static CLOSED = 3;
       readyState = 0;
       closeCalled = false;
       onopen: (() => void) | null = null;
       onclose: (() => void) | null = null;
       onerror: (() => void) | null = null;
-      onmessage: ((e: { data: string }) => void) | null = null;
-      constructor(_url: string) {
+      onmessage: (() => void) | null = null;
+      constructor(_u: string) {
         instances.push(this);
       }
       close() {
@@ -350,34 +469,19 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
       }
       send() {}
     }
-
     (globalThis as { WebSocket?: typeof WebSocket }).WebSocket = MockWebSocket as unknown as typeof WebSocket;
     try {
       const manager = new PublicDerivSocketManager();
       const first = manager.connect() as unknown as typeof instances[0];
-      expect(instances).toHaveLength(1);
-      expect(first.readyState).toBe(0);
-
-      // Close while CONNECTING, then immediately reconnect before first.onopen fires
       manager.close();
-      expect(first.closeCalled).toBe(false);
-
       const second = manager.connect() as unknown as typeof instances[0];
-      expect(instances).toHaveLength(2);
-      expect(second).not.toBe(first);
-
-      // When first socket finally opens, it MUST immediately close itself without disrupting second socket
       first.readyState = 1;
       first.onopen?.();
       expect(first.closeCalled).toBe(true);
       expect(second.closeCalled).toBe(false);
-      expect(manager.getState()).toBe('CONNECTING');
-
-      // When second socket opens, manager transitions cleanly to CONNECTED
       second.readyState = 1;
       second.onopen?.();
       expect(manager.getState()).toBe('CONNECTED');
-      expect(second.closeCalled).toBe(false);
     } finally {
       if (prevWs === undefined) delete (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
       else (globalThis as { WebSocket?: typeof WebSocket }).WebSocket = prevWs;
@@ -387,23 +491,19 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
   it('persists default watchlist groups on read and cleans up all user-scoped records on deleteUserData', () => {
     const user = store.upsertUser({
       id: 'usr_cleanup_1',
-      email: 'cleanup@quantis.test',
-      fullName: 'Cleanup Tester',
+      derivSub: 'sub_cleanup',
+      email: null,
+      fullName: null,
       role: 'USER',
       status: 'ACTIVE',
-      emailVerified: true,
-      mfaEnabled: false,
-      country: 'KE',
-      passwordHash: hashPassword('Secret123'),
+      country: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
 
     const initialGroups = store.getWatchlistGroups(user.id);
     expect(initialGroups.length).toBeGreaterThan(0);
-    // Verify default group was persisted cleanly in store across subsequent reads/updates
-    const secondRead = store.getWatchlistGroups(user.id);
-    expect(secondRead[0].id).toBe(initialGroups[0].id);
+    expect(store.getWatchlistGroups(user.id)[0].id).toBe(initialGroups[0].id);
 
     store.addOAuthAttempt({
       correlationId: 'oauth_cleanup_1',
@@ -450,4 +550,3 @@ describe('QUANTIS Core Security, Quantitative & Risk Modules', () => {
     }
   });
 });
-

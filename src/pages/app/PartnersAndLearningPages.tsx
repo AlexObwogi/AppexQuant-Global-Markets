@@ -84,14 +84,14 @@ export function PartnersPage() {
           subValue="Immutable per user account"
         />
         <StatMetric
-          label="Verified Referred Users"
+          label="Attributed Local Signups"
           value={String(summary?.referredUsersCount ?? 0)}
-          subValue="First-touch signups attributed"
+          subValue="Recorded first-touch referrals only"
         />
         <StatMetric
-          label="Deriv Partner Token"
-          value={summary?.affiliateConfigured ? 'Configured' : 'Environment Pending'}
-          subValue="Commission reporting remains strictly on Deriv Partner Portal"
+          label="Deriv Partner Verification"
+          value={summary?.attribution.verificationStatus || (summary?.affiliateConfigured ? 'UNVERIFIED' : 'NOT CONNECTED')}
+          subValue="Partner commission payouts remain strictly on Deriv Partner Portal"
         />
       </div>
 
@@ -146,13 +146,17 @@ export function PartnersPage() {
                 </div>
               )}
               <div className="flex items-center justify-between font-mono">
+                <span className="text-[#6B7280]">Tag Verification</span>
+                <span>{summary.attribution.verificationStatus || 'UNVERIFIED'}</span>
+              </div>
+              <div className="flex items-center justify-between font-mono">
                 <span className="text-[#6B7280]">Initiated</span>
                 <span>{new Date(summary.attribution.derivPartnerReferral.initiatedAt).toLocaleString()}</span>
               </div>
             </div>
           ) : (
             <p className="text-xs text-[#6B7280]">
-              No partner Deriv registration initiated from this account yet. Existing Deriv users should use Connect Existing Deriv without registration flags.
+              No partner registration initiated from this account yet.
             </p>
           )}
         </Surface>

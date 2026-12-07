@@ -84,6 +84,20 @@ export function validateProductionEnv(env: Record<string, string | undefined> = 
     }
   }
 
+  if (env.TOKEN_ENCRYPTION_KEY !== undefined && env.TOKEN_ENCRYPTION_KEY.trim() !== '') {
+    const tek = env.TOKEN_ENCRYPTION_KEY.trim();
+    if (!/^[a-f0-9]{64}$/i.test(tek) && tek.length < 32) {
+      invalidVars.push('TOKEN_ENCRYPTION_KEY');
+    }
+  }
+
+  if (env.DERIV_AFFILIATE_PARAM !== undefined && env.DERIV_AFFILIATE_PARAM.trim() !== '') {
+    const param = env.DERIV_AFFILIATE_PARAM.trim().toLowerCase();
+    if (!['t', 'affiliate_token', 'sidi', 'ca'].includes(param)) {
+      invalidVars.push('DERIV_AFFILIATE_PARAM');
+    }
+  }
+
   if (env.VITEST) {
     invalidVars.push('VITEST');
   }

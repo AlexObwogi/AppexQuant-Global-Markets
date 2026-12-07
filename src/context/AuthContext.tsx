@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type {
   PlanEntitlements,
   PlanId,
@@ -8,13 +8,28 @@ import type {
 } from '../shared/types.ts';
 import { ApiError, apiFetch, setAuthTokens, setCsrfToken } from '../lib/api.ts';
 import { getFirstTouchAttribution } from '../lib/attribution.ts';
+import { accountBalanceSocket, type BalanceFeedStatus } from '../lib/derivSockets.ts';
 import { useTheme } from './ThemeContext.tsx';
+
+export interface TradeEligibilityState {
+  enableRealTrading: boolean;
+  automationForReferredUsers: boolean;
+  botExecutionAllowed: boolean;
+  botBlockedCode: string | null;
+  botBlockedReason: string | null;
+  verificationStatus: string;
+  signupInitiatedOnQuantis: boolean;
+  isTaggedByDeriv: boolean | null;
+}
 
 interface AuthState {
   user: UserProfile | null;
   preferences: UserPreferences | null;
   subscription: { planId: PlanId; status: string; entitlements: PlanEntitlements } | null;
   deriv: SafeDerivConnection;
+  balanceFeedStatus: BalanceFeedStatus;
+  balanceAsOf: string | null;
+  eligibility: TradeEligibilityState | null;
   requiresReauthorization: boolean;
   loading: boolean;
   oauthRecoveryError: string | null;
@@ -22,6 +37,7 @@ interface AuthState {
 
 interface AuthContextValue extends AuthState {
   refreshMe: () => Promise<UserProfile | null>;
+  refreshEligibility: () => Promise<void>;
   clearOAuthRecoveryError: () => void;
   setOAuthRecoveryError: (message: string | null) => void;
   logout: () => Promise<void>;
@@ -58,10 +74,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     preferences: null,
     subscription: null,
     deriv: EMPTY_DERIV,
+    balanceFeedStatus: 'Disconnected',
+    balanceAsOf: null,
+    eligibility: null,
     requiresReauthorization: false,
     loading: true,
     oauthRecoveryError: null,
   });
+  const activeAccountRef = useRef<string | undefined>(undefined);
+  activeAccountRef.current = state.deriv.activeLoginId;
 
   const setOAuthRecoveryError = useCallback((message: string | null) => {
     setState((prev) => ({ ...prev, oauthRecoveryError: message }));
@@ -69,6 +90,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const clearOAuthRecoveryError = useCallback(() => {
     setState((prev) => ({ ...prev, oauthRecoveryError: null }));
+  }, []);
+
+  const refreshEligibility = useCallback(async () => {
+    try {
+      const data = await apiFetch<TradeEligibilityState>('/api/trade/eligibility');
+      setState((prev) => ({ ...prev, eligibility: data }));
+    } catch {
+      // Ignore if unauthenticated
+    }
   }, []);
 
   const refreshMe = useCallback(async (): Promise<UserProfile | null> => {
@@ -85,11 +115,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (!data.authenticated || !data.user) {
         setCsrfToken(null);
+        accountBalanceSocket.disconnect();
         setState((prev) => ({
           user: null,
           preferences: null,
           subscription: null,
           deriv: EMPTY_DERIV,
+          balanceFeedStatus: 'Disconnected',
+          balanceAsOf: null,
+          eligibility: null,
           requiresReauthorization: false,
           loading: false,
           oauthRecoveryError: prev.oauthRecoveryError,
@@ -104,15 +138,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const derivConn = data.deriv || EMPTY_DERIV;
       const needsReauth = Boolean(data.requiresReauthorization || isConnReauthRequired(derivConn));
 
-      setState({
+      setState((prev) => ({
+        ...prev,
         user: data.user,
         preferences: data.preferences || null,
         subscription: data.subscription || null,
         deriv: derivConn,
+        balanceAsOf: derivConn.balanceAsOf || derivConn.lastSyncedAt || prev.balanceAsOf,
         requiresReauthorization: needsReauth,
         loading: false,
         oauthRecoveryError: null,
-      });
+      }));
 
       if (data.preferences?.theme) {
         setMode(data.preferences.theme);
@@ -125,6 +161,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify(firstTouch),
         }).catch(() => {});
       }
+
+      void refreshEligibility();
       return data.user;
     } catch {
       setState((prev) => ({
@@ -132,24 +170,64 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         preferences: null,
         subscription: null,
         deriv: EMPTY_DERIV,
+        balanceFeedStatus: 'Disconnected',
+        balanceAsOf: null,
+        eligibility: null,
         requiresReauthorization: false,
         loading: false,
         oauthRecoveryError: prev.oauthRecoveryError,
       }));
       return null;
     }
-  }, [setMode]);
+  }, [setMode, refreshEligibility]);
 
   useEffect(() => {
     refreshMe();
   }, [refreshMe]);
 
+  // Live per-account OTP Balance WebSocket + periodic REST reconciliation
   useEffect(() => {
-    if (!state.user || !state.deriv.connected) return;
-    let active = true;
-    let timer: ReturnType<typeof setInterval> | null = null;
+    if (!state.user || !state.deriv.connected || !state.deriv.activeLoginId) {
+      accountBalanceSocket.disconnect();
+      return;
+    }
 
-    const pollBalance = async () => {
+    const activeAccountId = state.deriv.activeLoginId;
+    const unsubSocket = accountBalanceSocket.subscribe((bs) => {
+      setState((prev) => {
+        if (!prev.deriv.connected || bs.accountId !== prev.deriv.activeLoginId) {
+          return {
+            ...prev,
+            balanceFeedStatus: bs.status,
+          };
+        }
+        const updatedAccounts =
+          bs.balance !== null
+            ? prev.deriv.accounts.map((a) =>
+                a.loginId === bs.accountId
+                  ? { ...a, balance: bs.balance, ...(bs.currency ? { currency: bs.currency } : {}) }
+                  : a
+              )
+            : prev.deriv.accounts;
+        return {
+          ...prev,
+          balanceFeedStatus: bs.status,
+          balanceAsOf: bs.balanceAsOf || prev.balanceAsOf,
+          deriv: {
+            ...prev.deriv,
+            balance: bs.balance !== null ? bs.balance : prev.deriv.balance,
+            currency: bs.currency || prev.deriv.currency,
+            balanceAsOf: bs.balanceAsOf || prev.deriv.balanceAsOf,
+            accounts: updatedAccounts,
+          },
+        };
+      });
+    });
+
+    void accountBalanceSocket.connectAccount(activeAccountId);
+
+    let active = true;
+    const pollRestBalance = async () => {
       if (!active || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return;
       try {
         const res = await apiFetch<{
@@ -160,12 +238,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           accounts?: SafeDerivConnection['accounts'];
           lastSyncedAt?: string;
         }>('/api/deriv/balance');
-        if (!active) return;
+        if (!active || res.activeLoginId !== activeAccountRef.current) return;
         setState((prev) => {
           if (!prev.deriv.connected) return prev;
           return {
             ...prev,
             requiresReauthorization: false,
+            balanceAsOf: res.lastSyncedAt ?? prev.balanceAsOf,
             deriv: {
               ...prev.deriv,
               balance: res.balance !== undefined ? res.balance : prev.deriv.balance,
@@ -174,15 +253,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               accountType: res.accountType !== undefined ? res.accountType : prev.deriv.accountType,
               accounts: Array.isArray(res.accounts) && res.accounts.length > 0 ? res.accounts : prev.deriv.accounts,
               lastSyncedAt: res.lastSyncedAt ?? prev.deriv.lastSyncedAt,
+              balanceAsOf: res.lastSyncedAt ?? prev.deriv.balanceAsOf,
             },
           };
         });
       } catch (err: unknown) {
         if (!active) return;
         if (err instanceof ApiError && (err.status === 401 || err.code === 'REQUIRES_REAUTHORIZATION')) {
+          accountBalanceSocket.disconnect();
           setState((prev) => ({
             ...prev,
             requiresReauthorization: true,
+            balanceFeedStatus: 'Disconnected',
             deriv: {
               ...prev.deriv,
               connected: false,
@@ -193,46 +275,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    const startPolling = () => {
-      if (timer) return;
-      timer = setInterval(() => {
-        void pollBalance();
-      }, 10_000);
-    };
-
-    const stopPolling = () => {
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
-      }
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        void pollBalance();
-        startPolling();
-      } else {
-        stopPolling();
-      }
-    };
-
-    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-      startPolling();
-    }
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange);
-    }
+    const restTimer = setInterval(() => {
+      void pollRestBalance();
+    }, 45_000);
 
     return () => {
       active = false;
-      stopPolling();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-      }
+      clearInterval(restTimer);
+      unsubSocket();
     };
-  }, [state.user?.id, state.deriv.connected]);
+  }, [state.user?.id, state.deriv.connected, state.deriv.activeLoginId]);
 
   const logout = async () => {
+    accountBalanceSocket.disconnect();
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } finally {
@@ -242,6 +297,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         preferences: null,
         subscription: null,
         deriv: EMPTY_DERIV,
+        balanceFeedStatus: 'Disconnected',
+        balanceAsOf: null,
+        eligibility: null,
         requiresReauthorization: false,
         loading: false,
         oauthRecoveryError: null,
@@ -257,8 +315,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => ({
       ...prev,
       deriv: res.connection,
+      balanceAsOf: res.connection.balanceAsOf || res.connection.lastSyncedAt || null,
       requiresReauthorization: isConnReauthRequired(res.connection),
     }));
+    if (res.connection.connected && res.connection.activeLoginId) {
+      void accountBalanceSocket.connectAccount(res.connection.activeLoginId);
+    }
   };
 
   const syncDeriv = async () => {
@@ -267,13 +329,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setState((prev) => ({
         ...prev,
         deriv: res.connection,
+        balanceAsOf: res.connection.balanceAsOf || res.connection.lastSyncedAt || null,
         requiresReauthorization: isConnReauthRequired(res.connection),
       }));
     } catch (err: unknown) {
       if (err instanceof ApiError && (err.status === 401 || err.code === 'REQUIRES_REAUTHORIZATION')) {
+        accountBalanceSocket.disconnect();
         setState((prev) => ({
           ...prev,
           requiresReauthorization: true,
+          balanceFeedStatus: 'Disconnected',
           deriv: { ...prev.deriv, connected: false, status: 'REQUIRES_REAUTHORIZATION' },
         }));
       }
@@ -282,8 +347,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const disconnectDeriv = async () => {
+    accountBalanceSocket.disconnect();
     const res = await apiFetch<{ connection: SafeDerivConnection }>('/api/deriv/connection', { method: 'DELETE' });
-    setState((prev) => ({ ...prev, deriv: res.connection, requiresReauthorization: false }));
+    setState((prev) => ({
+      ...prev,
+      deriv: res.connection,
+      balanceFeedStatus: 'Disconnected',
+      balanceAsOf: null,
+      requiresReauthorization: false,
+    }));
   };
 
   const startDerivOAuth = async (destination = '/app/connections', action: 'connect' | 'signup' = 'connect') => {
@@ -315,6 +387,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       value={{
         ...state,
         refreshMe,
+        refreshEligibility,
         clearOAuthRecoveryError,
         setOAuthRecoveryError,
         logout,

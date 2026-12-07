@@ -51,9 +51,21 @@ export function resetSchemaMismatchDiagnosticsForTests(): void {
   schemaMismatchCounts.clear();
 }
 
+export class DerivSchemaValidationError extends Error {
+  public readonly endpoint: string;
+  public readonly mismatchPaths: string[];
+
+  constructor(endpoint: string, mismatchPaths: string[], message: string) {
+    super(message);
+    this.name = 'DerivSchemaValidationError';
+    this.endpoint = endpoint;
+    this.mismatchPaths = mismatchPaths;
+  }
+}
+
 const StrictAccountItemSchema = z.object({
   account_id: z.string().min(1),
-  account_type: z.enum(['demo', 'real']).optional(),
+  account_type: z.enum(['demo', 'real']),
   currency: z.string().min(1).optional(),
   balance: z.number().finite().optional(),
   group: z.string().nullable().optional(),
@@ -71,7 +83,7 @@ const LooseAccountItemSchema = z.object({
 });
 
 export const DerivOptionsAccountsEnvelopeSchema = z.object({
-  data: z.array(LooseAccountItemSchema),
+  data: z.union([z.array(LooseAccountItemSchema), LooseAccountItemSchema]),
   meta: z.record(z.string(), z.unknown()).optional(),
 });
 
@@ -96,8 +108,12 @@ export function parseDerivOptionsAccountsPayload(
     return { accounts: [], mismatchPaths };
   }
 
+  const rawItems = Array.isArray(envelope.data.data)
+    ? envelope.data.data
+    : [envelope.data.data];
+
   const parsedAccounts: DerivAccountInfo[] = [];
-  envelope.data.data.forEach((rawItem, idx) => {
+  rawItems.forEach((rawItem, idx) => {
     const strict = StrictAccountItemSchema.safeParse(rawItem);
     if (!strict.success) {
       for (const issue of strict.error.issues) {
@@ -116,10 +132,17 @@ export function parseDerivOptionsAccountsPayload(
       return;
     }
 
-    const accountType: 'demo' | 'real' | null =
-      rawItem.account_type === 'demo' || rawItem.account_type === 'real'
-        ? rawItem.account_type
-        : null;
+    if (rawItem.account_type !== 'demo' && rawItem.account_type !== 'real') {
+      const p = `data[${idx}].account_type`;
+      if (!mismatchPaths.includes(p)) mismatchPaths.push(p);
+      recordSchemaMismatch(endpoint, p);
+      throw new DerivSchemaValidationError(
+        endpoint,
+        mismatchPaths,
+        `Rejected Deriv account ${loginId}: invalid account_type "${String(rawItem.account_type)}". Expected "demo" or "real".`
+      );
+    }
+    const accountType: 'demo' | 'real' = rawItem.account_type;
 
     const currency: string | null =
       typeof rawItem.currency === 'string' && rawItem.currency.trim().length > 0
@@ -160,8 +183,14 @@ export function parseDerivOptionsAccountsPayload(
   });
 
   if (parsedAccounts.length > 0 && !parsedAccounts.some((a) => a.isActive)) {
+    const firstActiveReal = parsedAccounts.find(
+      (a) => a.accountType === 'real' && a.status === 'ACTIVE'
+    );
     const firstReal = parsedAccounts.find((a) => a.accountType === 'real');
-    const chosen = firstReal || parsedAccounts[0];
+    const firstActiveDemo = parsedAccounts.find(
+      (a) => a.accountType === 'demo' && a.status === 'ACTIVE'
+    );
+    const chosen = firstActiveReal || firstReal || firstActiveDemo || parsedAccounts[0];
     if (chosen) chosen.isActive = true;
   }
 
@@ -378,3 +407,67 @@ export const DerivMarkupStatsEnvelopeSchema = z.object({
   data: z.unknown(),
   meta: z.record(z.string(), z.unknown()).optional(),
 });
+
+const PartnerClientTagItemSchema = z.object({
+  account_id: z.string().optional(),
+  loginid: z.string().optional(),
+  is_tagged: z.boolean().optional(),
+  tagged: z.boolean().optional(),
+  is_affiliated: z.boolean().optional(),
+  affiliate_tag: z.string().nullable().optional(),
+  status: z.string().nullable().optional(),
+});
+
+export const PartnerClientTagsEnvelopeSchema = z.object({
+  data: z.union([
+    z.array(PartnerClientTagItemSchema),
+    z.object({
+      results: z.array(PartnerClientTagItemSchema).optional(),
+      accounts: z.array(PartnerClientTagItemSchema).optional(),
+      items: z.array(PartnerClientTagItemSchema).optional(),
+    }).passthrough(),
+  ]),
+});
+
+export function parsePartnerClientTagsPayload(payload: unknown): Array<{
+  accountId: string;
+  isTagged: boolean | null;
+  rawStatus: string | null;
+}> {
+  const endpoint = 'POST /partners/client-tags/check';
+  const parsed = PartnerClientTagsEnvelopeSchema.safeParse(payload);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      recordSchemaMismatch(endpoint, issue.path.join('.') || 'data');
+    }
+    return [];
+  }
+  const rows = Array.isArray(parsed.data.data)
+    ? parsed.data.data
+    : parsed.data.data.results || parsed.data.data.accounts || parsed.data.data.items || [];
+  return rows
+    .map((item) => {
+      const accountId = (item.account_id || item.loginid || '').trim();
+      if (!accountId) return null;
+      const tagged =
+        typeof item.is_tagged === 'boolean'
+          ? item.is_tagged
+          : typeof item.tagged === 'boolean'
+            ? item.tagged
+            : typeof item.is_affiliated === 'boolean'
+              ? item.is_affiliated
+              : null;
+      return {
+        accountId,
+        isTagged: tagged,
+        rawStatus: item.status ?? item.affiliate_tag ?? null,
+      };
+    })
+    .filter((r): r is { accountId: string; isTagged: boolean | null; rawStatus: string | null } => r !== null);
+}
+
+export const PartnerAnalyticsOverviewEnvelopeSchema = z.object({
+  data: z.record(z.string(), z.unknown()),
+  meta: z.record(z.string(), z.unknown()).optional(),
+});
+

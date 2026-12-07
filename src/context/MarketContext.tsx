@@ -1,7 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { LiveTick, MarketSymbol } from '../shared/types.ts';
 import { apiFetch } from '../lib/api.ts';
-import { publicDerivSocket, type SocketState } from '../lib/derivSockets.ts';
+import {
+  publicDerivSocket,
+  type SocketState,
+  type TickHistoryPoint,
+} from '../lib/derivSockets.ts';
 
 export interface GatewayStatus {
   state: SocketState;
@@ -18,10 +22,14 @@ interface MarketContextValue {
   symbolsSource: 'DERIV_LIVE' | 'UNAVAILABLE';
   symbolsStale: boolean;
   ticks: Record<string, LiveTick>;
+  tickHistories: Record<string, TickHistoryPoint[]>;
   gateway: GatewayStatus;
   subscribeSymbol: (symbol: string) => void;
   unsubscribeSymbol: (symbol: string) => void;
   subscribeMany: (symbols: string[]) => void;
+  subscribeTickHistory: (symbol: string, count?: number) => () => void;
+  resetTickSession: (symbol: string) => void;
+  isSymbolStale: (symbol: string) => boolean;
   refreshMarkets: () => Promise<void>;
 }
 
@@ -45,6 +53,7 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
   const [symbolsSource, setSymbolsSource] = useState<'DERIV_LIVE' | 'UNAVAILABLE'>('UNAVAILABLE');
   const [symbolsStale, setSymbolsStale] = useState<boolean>(true);
   const [ticks, setTicks] = useState<Record<string, LiveTick>>({});
+  const [tickHistories, setTickHistories] = useState<Record<string, TickHistoryPoint[]>>({});
   const [gateway, setGateway] = useState<GatewayStatus>({
     state: publicDerivSocket.getState(),
     stale: true,
@@ -166,6 +175,37 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const subscribeTickHistory = useCallback((symbol: string, count = 1000) => {
+    const clean = symbol.trim();
+    if (!clean) return () => {};
+    let cancelled = false;
+    let unsubFn: (() => void) | null = null;
+    publicDerivSocket
+      .subscribeTickHistory(clean, count, (history) => {
+        if (!cancelled) {
+          setTickHistories((prev) => ({ ...prev, [clean]: history }));
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsubFn = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unsubFn) unsubFn();
+    };
+  }, []);
+
+  const resetTickSession = useCallback((symbol: string) => {
+    publicDerivSocket.resetLocalTickSession(symbol);
+  }, []);
+
+  const isSymbolStale = useCallback((symbol: string) => {
+    return publicDerivSocket.isSymbolStale(symbol);
+  }, []);
+
   return (
     <MarketContext.Provider
       value={{
@@ -173,10 +213,14 @@ export function MarketProvider({ children }: { children: React.ReactNode }) {
         symbolsSource,
         symbolsStale,
         ticks,
+        tickHistories,
         gateway,
         subscribeSymbol,
         unsubscribeSymbol,
         subscribeMany,
+        subscribeTickHistory,
+        resetTickSession,
+        isSymbolStale,
         refreshMarkets,
       }}
     >

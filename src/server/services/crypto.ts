@@ -14,7 +14,7 @@ function getSecretKey(envVar: string): string {
     );
   }
   if (!ephemeralSigningSecret) {
-    const seed = process.env.SESSION_SECRET || process.env.JWT_SECRET;
+    const seed = process.env.TOKEN_ENCRYPTION_KEY || process.env.SESSION_SECRET || process.env.JWT_SECRET;
     if (seed && seed.trim().length >= 16) {
       ephemeralSigningSecret = crypto.createHash('sha256').update(seed.trim()).digest('hex');
     } else {
@@ -35,7 +35,19 @@ export function deriveKey(context: string, length = 32): Buffer {
   }
 }
 
+function deriveKeyFromConfiguredTokenKey(rawKey: string): Buffer {
+  const trimmed = rawKey.trim();
+  if (/^[0-9a-f]{64}$/i.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+  return crypto.createHash('sha256').update(trimmed, 'utf8').digest();
+}
+
 export function getEncryptionKey(): Buffer {
+  const explicitTokenKey = process.env.TOKEN_ENCRYPTION_KEY?.trim();
+  if (explicitTokenKey && explicitTokenKey.length >= 32) {
+    return deriveKeyFromConfiguredTokenKey(explicitTokenKey);
+  }
   return deriveKey('quantis:token-encryption:v1', 32);
 }
 
@@ -66,19 +78,32 @@ export function decryptSensitive(ciphertext: string): string {
   const tag = Buffer.from(parts[2], 'hex');
   const data = Buffer.from(parts[3], 'hex');
 
-  try {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-  } catch (err) {
+  const candidateKeys: Buffer[] = [getEncryptionKey()];
+  const explicitTokenKey = process.env.TOKEN_ENCRYPTION_KEY?.trim();
+  if (explicitTokenKey && explicitTokenKey.length >= 32) {
     try {
-      const decipher = crypto.createDecipheriv('aes-256-gcm', getLegacyEncryptionKey(), iv);
-      decipher.setAuthTag(tag);
-      return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+      candidateKeys.push(deriveKey('quantis:token-encryption:v1', 32));
     } catch {
-      throw err;
+      // ignore if SESSION_SECRET unset in unit tests
     }
   }
+  try {
+    candidateKeys.push(getLegacyEncryptionKey());
+  } catch {
+    // ignore if SESSION_SECRET unset in unit tests
+  }
+
+  let lastErr: unknown;
+  for (const key of candidateKeys) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Unable to decrypt sensitive payload');
 }
 
 export function sha256Hex(value: string): string {

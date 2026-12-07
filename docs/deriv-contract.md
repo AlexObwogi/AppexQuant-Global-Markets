@@ -17,19 +17,19 @@ References inspected:
 
 ### 1.1 Authorization Endpoint — `VERIFIED-FROM-DOCS`
 - **Method & URL**: `GET https://auth.deriv.com/oauth2/auth`
-- **Required Scope**: End-user scopes requested by QUANTIS: `trade payment account_manage` (validated against official scopes `trade`, `payment`, `account_manage`, `application_read`; `application_read` is never sent on end-user login).
+- **Required Scope**: End-user scope requested by QUANTIS is strictly `'trade'` (`DERIV_OAUTH_SCOPES=trade`; `application_read` is never sent on end-user login).
 - **Headers**: Browser navigation (top-level 302 / `window.location.assign`).
 - **Query Parameters Sent**:
   - `response_type`: `"code"`
   - `client_id`: Registered Deriv App ID (`DERIV_CLIENT_ID`)
   - `redirect_uri`: Single canonical registered URL (`DERIV_REDIRECT_URI`)
-  - `scope`: Space-separated scopes (`trade payment account_manage` or validated subset)
+  - `scope`: `"trade"`
   - `state`: CSPRNG random hex/base64url value (hashed via SHA-256 in Postgres `oauth_transactions.state_hash`)
   - `code_challenge`: Base64URL(`SHA256(code_verifier)`)
   - `code_challenge_method`: `"S256"`
   - Sign-up flow (`action === 'signup'`):
     - `prompt`: `"registration"`
-    - One partner referral parameter (whichever is configured first in precedence: `affiliate_token` | `t` | `sidc` | `sidi` | `ca`) + optional `utm_source`, `utm_medium`, `utm_campaign`.
+    - Exactly one partner referral parameter (`DERIV_AFFILIATE_PARAM`: `t` | `affiliate_token` | `sidi` | `ca`) + `utm_source`, `utm_medium=affiliate`, `utm_campaign`. Plain login sends no attribution params.
 - **Response**: 302 redirect back to `redirect_uri` with `code` and `state`, or `error` and `error_description`.
 
 ### 1.2 Token Exchange Endpoint — `VERIFIED-FROM-DOCS`
@@ -61,31 +61,26 @@ References inspected:
 - **Method & URL**: `GET https://api.derivws.com/trading/v1/options/accounts`
 - **Required Scope**: `trade`
 - **Headers**: `Authorization: Bearer <access_token>`
-- **Response Fields Relied On** (Strict Zod validated; missing/malformed fields store `null`, never coerced):
-  - `data[]`: array of account objects:
+- **Response Fields Relied On** (Strict Zod validated; supports single object or array under `data`; rejects `account_type` outside `'demo' | 'real'`):
+  - `data` / `data[]`:
     - `account_id`: `string`
     - `account_type`: `"demo" | "real"` (required; never inferred from loginId prefixes)
     - `currency`: `string | null`
-    - `balance`: `number | null` (API returns number or decimal; strict Zod schema checks numeric type)
+    - `balance`: `number | null`
     - `group`: `string | null`
     - `status`: `"active" | "inactive" | "disabled" | string | null`
   - `meta`: optional object
 
 ### 2.2 Mint Authenticated Options WebSocket OTP — `VERIFIED-FROM-DOCS`
-- **Method & URL**: `POST https://api.derivws.com/trading/v1/options/accounts/{account_id}/otp` (Server-only; never returned to clients)
+- **Method & URL**: `POST https://api.derivws.com/trading/v1/options/accounts/{account_id}/otp` (Minted via authenticated backend proxy `POST /api/deriv/accounts/:accountId/otp` after verifying ownership)
 - **Required Scope**: `trade`
 - **Headers**: `Authorization: Bearer <access_token>`, `Content-Type: application/json`
 - **Request Fields**: empty JSON object `{}` (path param `account_id`)
 - **Response Fields Relied On**:
   - `data.url`: `string` (`wss://api.derivws.com/trading/v1/options/ws/{real|demo}?otp=...`)
 
-### 2.3 Account Nickname — `VERIFIED-FROM-DOCS`
-- **Method & URL**: `GET https://api.derivws.com/account/v1/nickname`
-- **Required Scope**: `account_manage`
-- **Headers**: `Authorization: Bearer <access_token>`
-- **Response Fields Relied On**:
-  - `data.external_reference_id`: `string` (UUID, optional stable reference)
-  - `data.nickname`: `string | null` (used as display name when present; falls back to primary `loginId`, never `'Trader'`)
+### 2.3 Profile Privacy Boundary — `VERIFIED-FROM-DOCS`
+- QUANTIS does not fetch `/account/v1/nickname` or read/store `fullName`, `email`, or `country` from Deriv OAuth tokens. Users are identified strictly by `account_id` (`demo`/`real`) and optional `id_token.sub`.
 
 ### 2.4 List User Wallets — `VERIFIED-FROM-DOCS`
 - **Method & URL**: `GET https://api.derivws.com/wallet/v1/wallets`
@@ -153,19 +148,21 @@ References inspected:
 - **URL**: `wss://api.derivws.com/trading/v1/options/ws/public`
 - **Required Scope**: None (unauthenticated public market stream)
 - **Messages Sent & Response Fields**:
-  - `active_symbols`: `{ active_symbols: "brief", req_id }` -> `active_symbols[].{ underlying_symbol, underlying_symbol_name, market, submarket, pip_size, market_display_name, exchange_is_open }`
+  - `active_symbols`: `{ active_symbols: "brief", product_type: "basic", req_id }` -> `active_symbols[].{ underlying_symbol, underlying_symbol_name, market, submarket, pip_size, market_display_name, exchange_is_open, is_trading_suspended }`
+  - `ticks_history` (streaming ticks for digit analytics): `{ ticks_history: "<symbol>", end: "latest", style: "ticks", count: 1000, subscribe: 1, req_id }` -> `history.{ prices, times }`, subsequent `tick.{ symbol, quote, epoch, pip_size }`, `subscription.id`
   - `ticks`: `{ ticks: "<symbol>", subscribe: 1, req_id }` -> `tick.{ symbol, quote, bid, ask, epoch, id }`, `subscription.id`
-  - `forget`: `{ forget: "<subscription_id>", req_id }` -> `{ forget: 1 }`
+  - `forget` / `forget_all`: `{ forget: "<subscription_id>" }` / `{ forget_all: "ticks" }`
   - `ticks_history` (candles): `{ ticks_history: "<symbol>", adjust_start_time: 1, count, end: "latest", granularity, style: "candles", req_id }` -> `candles[].{ epoch, open, high, low, close }`
   - `contracts_for`: `{ contracts_for: "<symbol>", req_id }` -> `contracts_for.available[]`
   - `ping`: `{ ping: 1, req_id }` -> `pong`
 
-### 3.2 Authenticated Options Trading WebSocket (Server-Only via OTP URL) — `VERIFIED-FROM-DOCS`
-- **URL**: `wss://api.derivws.com/trading/v1/options/ws/{real|demo}?otp=<single_use_otp>` (minted via `POST /trading/v1/options/accounts/{account_id}/otp`; never exposed to browser)
+### 3.2 Authenticated Options Trading & Live Balance WebSocket (via Per-Account OTP URL) — `VERIFIED-FROM-DOCS`
+- **URL**: `wss://api.derivws.com/trading/v1/options/ws/{real|demo}?otp=<single_use_otp>` (minted via `POST /trading/v1/options/accounts/{account_id}/otp`)
 - **Required Scope**: `trade`
 - **Messages Sent & Response Fields**:
-  - `proposal`: `{ proposal: 1, amount, basis: "stake", contract_type, currency, duration, duration_unit, underlying_symbol, req_id }` -> `proposal.{ id, ask_price, payout, spot, contract_details?: { app_markup_amount?: number|string } }`
-    - **Note**: `contract_details.app_markup_amount` availability/shape in Options v1 WS should be confirmed against live OTP proposal via `scripts/deriv-probe.mjs`.
+  - `balance` subscription: `{ balance: 1, subscribe: 1, req_id }` -> `balance.{ balance, currency, loginid }`
+  - `ping`: `{ ping: 1, req_id }` -> `pong`
+  - `proposal`: `{ proposal: 1, amount, basis: "stake", contract_type, currency, duration, duration_unit, underlying_symbol, barrier?, req_id }` (`CALL`, `PUT`, `DIGITOVER`, `DIGITUNDER`, `DIGITMATCH`, `DIGITDIFF`, `DIGITEVEN`, `DIGITODD`) -> `proposal.{ id, ask_price, payout, spot, longcode, contract_details?: { app_markup_amount?: number|string } }`
   - `buy`: `{ buy: "<proposal_id>", price: <ask_price>, req_id }` -> `buy.{ contract_id, transaction_id, buy_price, payout, spot }`
   - `sell`: `{ sell: <contract_id>, price: <price>, req_id }` -> `sell.{ sold_for, transaction_id }`
   - `proposal_open_contract`: `{ proposal_open_contract: 1, contract_id, req_id }` -> `proposal_open_contract.{ contract_id, is_sold, status, sell_price, payout, profit, buy_price, currency, exit_spot, exit_tick, current_spot, contract_details }`

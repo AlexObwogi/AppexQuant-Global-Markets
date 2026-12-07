@@ -57,9 +57,9 @@ export function LoginPage() {
     <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
       <Surface className="w-full max-w-md p-6 sm:p-8">
         <BrandMark />
-        <h1 className="mt-5 text-2xl font-bold">Sign in with Deriv</h1>
+        <h1 className="mt-5 text-2xl font-bold">Log in to QUANTIS</h1>
         <p className="mt-1 text-sm text-[#6B7280] dark:text-[#9CA3AF]">
-          Authenticate directly with your Deriv account via OAuth 2.0 PKCE to access live markets, wallets, balances, and automated bots.
+          Access live digit analytics, markets, wallets, and quantitative risk controls.
         </p>
 
         {error && (
@@ -75,26 +75,18 @@ export function LoginPage() {
             onClick={() => handleDerivOAuth('connect')}
             className="w-full py-2.5"
           >
-            {busy ? 'Redirecting to Deriv...' : 'Continue with Deriv'}
+            {busy ? 'Redirecting...' : 'Log in'}
           </PrimaryButton>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => handleDerivOAuth('signup')}
-            className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
-          >
-            Create a New Deriv Account
-          </button>
-        </div>
-
-        <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-          New to QUANTIS?{' '}
           <Link
             to={nextPath !== '/app' ? `/register?next=${encodeURIComponent(nextPath)}` : '/register'}
-            className="font-semibold text-[#00B894] hover:underline"
+            className="block w-full text-center rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors"
           >
-            Create a Deriv account
+            Sign up
           </Link>
+        </div>
+
+        <p className="mt-5 text-center text-[11px] text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">
+          Trading accounts and execution are provided by Deriv via OAuth 2.0 PKCE. Derivatives trading carries substantial risk of loss.
         </p>
       </Surface>
     </div>
@@ -120,7 +112,7 @@ export function RegisterPage() {
     setError('');
     setBusy(true);
     startDerivOAuth(nextPath, action).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : 'Unable to start Deriv registration.');
+      setError(err instanceof Error ? err.message : 'Unable to start registration.');
       setBusy(false);
     });
   };
@@ -129,9 +121,9 @@ export function RegisterPage() {
     <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
       <Surface className="w-full max-w-md p-6 sm:p-8">
         <BrandMark />
-        <h1 className="mt-5 text-2xl font-bold">Get started on QUANTIS</h1>
+        <h1 className="mt-5 text-2xl font-bold">Sign up for QUANTIS</h1>
         <p className="mt-1 text-sm text-[#6B7280] dark:text-[#9CA3AF]">
-          Register a new Deriv trading account or sign in with your existing Deriv account via OAuth 2.0 PKCE.
+          Create your trading workspace for real-time digit analytics, options execution, and risk governance.
         </p>
 
         {error && (
@@ -147,26 +139,18 @@ export function RegisterPage() {
             onClick={() => handleDerivOAuth('signup')}
             className="w-full py-2.5"
           >
-            {busy ? 'Redirecting to Deriv...' : 'Create Deriv Account'}
+            {busy ? 'Redirecting...' : 'Sign up'}
           </PrimaryButton>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => handleDerivOAuth('connect')}
-            className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer disabled:opacity-50"
-          >
-            Sign in with Existing Deriv Account
-          </button>
-        </div>
-
-        <p className="mt-6 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-          Already have a Deriv account?{' '}
           <Link
             to={nextPath !== '/app' ? `/login?next=${encodeURIComponent(nextPath)}` : '/login'}
-            className="font-semibold text-[#00B894] hover:underline"
+            className="block w-full text-center rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors"
           >
-            Sign in with Deriv
+            Log in
           </Link>
+        </div>
+
+        <p className="mt-5 text-center text-[11px] text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">
+          Trading accounts are provided by Deriv via OAuth 2.0 PKCE. Derivatives trading carries substantial risk of loss.
         </p>
       </Surface>
     </div>
@@ -192,7 +176,7 @@ export function AuthErrorPage() {
     setRetryErr('');
     setRetrying(true);
     startDerivOAuth(nextPath, 'connect').catch((err: unknown) => {
-      setRetryErr(err instanceof Error ? err.message : 'Unable to start Deriv sign-in.');
+      setRetryErr(err instanceof Error ? err.message : 'Unable to start sign-in.');
       setRetrying(false);
     });
   };
@@ -203,7 +187,7 @@ export function AuthErrorPage() {
         <div className="flex items-center gap-2.5 text-[#EF4444]">
           <AlertTriangle className="w-5 h-5 shrink-0" />
           <h1 className="text-xl font-bold text-[#111827] dark:text-[#F5F7FA]">
-            Deriv Authorization Incomplete
+            Authorization Incomplete
           </h1>
         </div>
         <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">{message}</p>
@@ -219,7 +203,7 @@ export function AuthErrorPage() {
         <div className="flex flex-wrap gap-3 pt-2">
           <PrimaryButton type="button" onClick={handleRetry} disabled={retrying}>
             <RefreshCw className={`w-4 h-4 ${retrying ? 'animate-spin' : ''}`} />
-            {retrying ? 'Redirecting to Deriv...' : 'Retry Sign In with Deriv'}
+            {retrying ? 'Redirecting...' : 'Log in'}
           </PrimaryButton>
           <Link
             to="/"

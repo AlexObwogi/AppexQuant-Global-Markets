@@ -85,6 +85,7 @@ export interface SafeDerivConnection {
   accountType?: 'demo' | 'real' | null;
   currency?: string | null;
   balance?: number | null;
+  balanceAsOf?: string | null;
   scopes: string[];
   accounts: DerivAccountInfo[];
   lastSyncedAt?: string;
@@ -113,11 +114,17 @@ export interface AttributionParams {
   capturedAt?: string;
 }
 
+export type AttributionVerificationStatus = 'UNVERIFIED' | 'VERIFIED_TAGGED' | 'NOT_TAGGED' | 'UNKNOWN';
+
 export interface UserAttributionRecord {
   userId: string;
   firstTouch: AttributionParams;
   referralCode: string;
   referredByCode?: string;
+  signupInitiatedOnQuantis?: boolean;
+  verificationStatus?: AttributionVerificationStatus;
+  isTaggedByDeriv?: boolean | null;
+  checkedAt?: string;
   derivPartnerReferral?: {
     initiatedAt: string;
     completedAt?: string;
@@ -212,6 +219,7 @@ export interface MarketSymbol {
   pip: number;
   marketDisplayName: string;
   exchangeIsOpen: boolean;
+  isTradingSuspended?: boolean;
 }
 
 export interface LiveTick {
@@ -295,13 +303,36 @@ export interface StrategyRecord {
   updatedAt: string;
 }
 
+export type DigitContractType =
+  | 'DIGITOVER'
+  | 'DIGITUNDER'
+  | 'DIGITMATCH'
+  | 'DIGITDIFF'
+  | 'DIGITEVEN'
+  | 'DIGITODD';
+
+export type QuantisContractType = DigitContractType | 'CALL' | 'PUT';
+
+export interface DigitTriggerConfig {
+  kind:
+    | 'DIGIT_FREQ_BELOW'
+    | 'DIGIT_FREQ_ABOVE'
+    | 'EVEN_STREAK_GTE'
+    | 'ODD_STREAK_GTE'
+    | 'LAST_DIGIT_EQUALS';
+  digit?: number;
+  thresholdPct?: number;
+  minStreak?: number;
+  sampleWindow?: 100 | 200 | 500 | 1000;
+}
+
 export interface BotConfig {
   name: string;
   description: string;
   symbol: string;
   accountLoginId: string;
   accountMode: 'demo' | 'real';
-  contractType: 'CALL' | 'PUT';
+  contractType: QuantisContractType;
   strategyId?: string;
   templateKey: StrategyTemplateKey;
   dsl: StrategyDSL;
@@ -315,6 +346,17 @@ export interface BotConfig {
   scheduleEndUtc: number;
   notifyOnTrade: boolean;
   paperMode?: boolean;
+  runnerMode?: 'SERVER' | 'BROWSER_OTP';
+  barrier?: string;
+  targetDigit?: number;
+  digitTrigger?: DigitTriggerConfig;
+  useMartingale?: boolean;
+  martingaleMultiplier?: number;
+  maxMartingaleSteps?: number;
+  martingaleAcknowledged?: boolean;
+  takeProfitUsd?: number;
+  stopLossUsd?: number;
+  xmlSourceName?: string;
 }
 
 export interface BotRecord {
@@ -373,6 +415,8 @@ export interface TradeRecord {
   contractType: string;
   contractId?: string;
   transactionRef?: string;
+  barrier?: string;
+  targetDigit?: number;
   stake: number;
   buyPrice?: number;
   currency?: string;
@@ -387,6 +431,7 @@ export interface TradeRecord {
   openedAt: string;
   expiresAt?: string;
   settledAt?: string;
+  reconciledAt?: string;
 }
 
 export interface DerivWalletBalanceEntry {
@@ -420,6 +465,7 @@ export interface DerivProposalQuote {
   stake: number;
   payout: number;
   currency: string;
+  longcode?: string;
   markupPct: number;
   markupEstimate: number;
   totalDebit: number;

@@ -1,5 +1,12 @@
 import WebSocket from 'ws';
-import type { CandleBar, DerivProposalQuote, LiveTick, MarketSymbol } from '../../shared/types.ts';
+import type {
+  CandleBar,
+  DerivProposalQuote,
+  LiveTick,
+  MarketSymbol,
+  QuantisContractType,
+} from '../../shared/types.ts';
+import { isDigitBarrierRequired } from '../../shared/digitAnalytics.ts';
 import { ensureValidDerivAccessToken, handleDerivTokenExpired, mintDerivOtpWebSocketUrl } from './oauth.ts';
 import { store } from '../store/persistence.ts';
 import { recordExecutionSocketResult, updateMarketFeedTelemetry } from './statusRegistry.ts';
@@ -465,6 +472,7 @@ class DerivMarketGateway {
           pip: Number(s.pip_size ?? s.pip ?? 0.01),
           marketDisplayName: this.formatMarketDisplayName(market, s.market_display_name),
           exchangeIsOpen: Boolean(s.exchange_is_open ?? true),
+          isTradingSuspended: Boolean(s.is_trading_suspended),
         };
       })
       .filter((item): item is MarketSymbol => item !== null)
@@ -482,7 +490,10 @@ class DerivMarketGateway {
       return this.activeSymbols;
     }
     try {
-      const res = await this.sendOrOneShotRpc({ active_symbols: 'brief' }, 10_000);
+      const res = await this.sendOrOneShotRpc(
+        { active_symbols: 'brief', product_type: 'basic' },
+        10_000
+      );
       const parsed = this.parseActiveSymbolsResponse(res);
       if (parsed.length > 0) {
         this.activeSymbols = parsed;
@@ -511,7 +522,7 @@ class DerivMarketGateway {
 
   private async bootstrapFeed(): Promise<void> {
     try {
-      const res = await this.sendRpc({ active_symbols: 'brief' }, 12_000);
+      const res = await this.sendRpc({ active_symbols: 'brief', product_type: 'basic' }, 12_000);
       const parsed = this.parseActiveSymbolsResponse(res);
       if (parsed.length > 0) {
         this.activeSymbols = parsed;
@@ -649,15 +660,27 @@ class DerivMarketGateway {
     }
   }
 
-  public async getPriceProposal(params: {
+  private buildProposalPayload(params: {
     symbol: string;
-    contractType: 'CALL' | 'PUT';
+    contractType: QuantisContractType;
     stake: number;
     duration: number;
     durationUnit: 't' | 's' | 'm';
     currency: string;
-  }): Promise<Record<string, unknown>> {
-    const resp = await this.sendOrOneShotRpc({
+    barrier?: string;
+    reqId?: number;
+  }): Record<string, unknown> {
+    const requiresBarrier = isDigitBarrierRequired(params.contractType);
+    let cleanBarrier = params.barrier !== undefined ? String(params.barrier).trim() : undefined;
+    if (requiresBarrier) {
+      if (!cleanBarrier || !/^[0-9]$/.test(cleanBarrier)) {
+        throw new Error(`Contract type ${params.contractType} requires a single barrier digit (0-9).`);
+      }
+    } else if (cleanBarrier && !/^[+-]?\d+(\.\d+)?$/.test(cleanBarrier)) {
+      cleanBarrier = undefined;
+    }
+
+    return {
       proposal: 1,
       amount: params.stake,
       basis: 'stake',
@@ -666,7 +689,22 @@ class DerivMarketGateway {
       duration: params.duration,
       duration_unit: params.durationUnit,
       underlying_symbol: params.symbol,
-    });
+      ...(cleanBarrier !== undefined ? { barrier: cleanBarrier } : {}),
+      ...(params.reqId !== undefined ? { req_id: params.reqId } : {}),
+    };
+  }
+
+  public async getPriceProposal(params: {
+    symbol: string;
+    contractType: QuantisContractType;
+    stake: number;
+    duration: number;
+    durationUnit: 't' | 's' | 'm';
+    currency: string;
+    barrier?: string;
+  }): Promise<Record<string, unknown>> {
+    const payload = this.buildProposalPayload(params);
+    const resp = await this.sendOrOneShotRpc(payload);
     return (resp.proposal as Record<string, unknown>) || {};
   }
 
@@ -697,12 +735,14 @@ class DerivMarketGateway {
     accountLoginId: string;
     accountMode: 'demo' | 'real';
     symbol: string;
-    contractType: 'CALL' | 'PUT';
+    contractType: QuantisContractType;
     stake: number;
     duration: number;
     durationUnit: 't' | 's' | 'm';
     currency: string;
+    barrier?: string;
   }): Promise<DerivProposalQuote> {
+    const proposalPayload = this.buildProposalPayload({ ...params, reqId: 90 });
     const otpWsUrl = await this.mintAuthenticatedWsUrl(params.userId, params.accountLoginId);
     const markupPct = getConfiguredMarkupPct();
     const markupEstimate = computeTradeMarkupEstimate({
@@ -724,19 +764,7 @@ class DerivMarketGateway {
       }, 10_000);
 
       authSocket.on('open', () => {
-        authSocket.send(
-          JSON.stringify({
-            proposal: 1,
-            amount: params.stake,
-            basis: 'stake',
-            contract_type: params.contractType,
-            currency: params.currency,
-            duration: params.duration,
-            duration_unit: params.durationUnit,
-            underlying_symbol: params.symbol,
-            req_id: 90,
-          })
-        );
+        authSocket.send(JSON.stringify(proposalPayload));
       });
 
       authSocket.on('message', (raw) => {
@@ -747,6 +775,7 @@ class DerivMarketGateway {
               id?: string;
               ask_price?: number | string;
               payout?: number | string;
+              longcode?: string;
               contract_details?: { app_markup_amount?: number | string };
             };
           };
@@ -772,6 +801,7 @@ class DerivMarketGateway {
               stake: params.stake,
               payout,
               currency: params.currency,
+              longcode: typeof msg.proposal.longcode === 'string' ? msg.proposal.longcode : undefined,
               markupPct: params.accountMode === 'real' ? markupPct : 0,
               markupEstimate,
               totalDebit: askPrice,
@@ -797,11 +827,12 @@ class DerivMarketGateway {
     accountLoginId: string;
     accountMode?: 'demo' | 'real';
     symbol: string;
-    contractType: 'CALL' | 'PUT';
+    contractType: QuantisContractType;
     stake: number;
     duration: number;
     durationUnit: 't' | 's' | 'm';
     currency: string;
+    barrier?: string;
   }): Promise<{
     contractId: string;
     transactionRef: string;
@@ -811,6 +842,7 @@ class DerivMarketGateway {
     markupPct: number;
     markupEstimate: number;
   }> {
+    const proposalPayload = this.buildProposalPayload({ ...params, reqId: 100 });
     const accountMode = params.accountMode ?? 'real';
     const markupPct = accountMode === 'real' ? getConfiguredMarkupPct() : 0;
     const markupEstimate = computeTradeMarkupEstimate({
@@ -837,19 +869,7 @@ class DerivMarketGateway {
       }, 15_000);
 
       authSocket.on('open', () => {
-        authSocket.send(
-          JSON.stringify({
-            proposal: 1,
-            amount: params.stake,
-            basis: 'stake',
-            contract_type: params.contractType,
-            currency: params.currency,
-            duration: params.duration,
-            duration_unit: params.durationUnit,
-            underlying_symbol: params.symbol,
-            req_id: 100,
-          })
-        );
+        authSocket.send(JSON.stringify(proposalPayload));
       });
 
       authSocket.on('message', (raw) => {
@@ -905,10 +925,16 @@ class DerivMarketGateway {
           if (msg.buy) {
             clearTimeout(timer);
             authSocket.close();
+            if (!msg.buy.contract_id) {
+              const err = new Error('Deriv buy response omitted contract_id.');
+              recordExecutionSocketResult(false, err.message);
+              reject(err);
+              return;
+            }
             recordExecutionSocketResult(true);
             const buyPrice = Number(msg.buy.buy_price ?? params.stake);
             resolve({
-              contractId: String(msg.buy.contract_id || ''),
+              contractId: String(msg.buy.contract_id),
               transactionRef: String(msg.buy.transaction_id || ''),
               buyPrice,
               payout: Number(msg.buy.payout || 0),

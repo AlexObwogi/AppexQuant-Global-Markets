@@ -130,8 +130,8 @@ export function AdminUsersPage() {
             {users.map((u) => (
               <tr key={u.id}>
                 <td className="px-4 py-3">
-                  <div className="font-semibold">{u.fullName || 'Unavailable'}</div>
-                  <div className="text-xs font-mono text-[#6B7280]">{u.email || u.id}</div>
+                  <div className="font-semibold">{u.fullName || u.id}</div>
+                  <div className="text-xs font-mono text-[#6B7280]">{u.email || 'Account-ID Auth'}</div>
                 </td>
                 <td className="px-4 py-3 font-mono text-xs">{u.role}</td>
                 <td className="px-4 py-3 uppercase text-xs">{u.planId}</td>
@@ -309,8 +309,24 @@ interface CommissionsReportPayload {
   generatedAt: string;
 }
 
+interface PartnerOverviewPayload {
+  connected: boolean;
+  status: string;
+  reason?: string;
+  overview: Record<string, unknown> | null;
+  localSummary: {
+    signupsInitiated: number;
+    verifiedTagged: number;
+    notTagged: number;
+    unverified: number;
+  };
+}
+
 export function AdminCommissionsPage() {
   const [report, setReport] = useState<CommissionsReportPayload | null>(null);
+  const [partnerOverview, setPartnerOverview] = useState<PartnerOverviewPayload | null>(null);
+  const [checkingTags, setCheckingTags] = useState(false);
+  const [tagCheckMessage, setTagCheckMessage] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [reconciling, setReconciling] = useState(false);
@@ -322,13 +338,40 @@ export function AdminCommissionsPage() {
     if (fromDate) params.set('from', fromDate);
     if (toDate) params.set('to', toDate);
     const qs = params.toString();
-    const res = await apiFetch<CommissionsReportPayload>(`/api/admin/commissions${qs ? `?${qs}` : ''}`);
-    setReport(res);
+    const [commRes, partnerRes] = await Promise.all([
+      apiFetch<CommissionsReportPayload>(`/api/admin/commissions${qs ? `?${qs}` : ''}`),
+      apiFetch<PartnerOverviewPayload>('/api/admin/partner-overview').catch(() => null),
+    ]);
+    setReport(commRes);
+    if (partnerRes) setPartnerOverview(partnerRes);
   }, [fromDate, toDate]);
 
   useEffect(() => {
     load().catch(() => {});
   }, [load]);
+
+  const handleCheckClientTags = async () => {
+    setCheckingTags(true);
+    setTagCheckMessage('');
+    try {
+      const res = await apiFetch<{
+        connected: boolean;
+        status: string;
+        reason?: string;
+        checkedCount?: number;
+      }>('/api/admin/partner-tags/check', { method: 'POST', body: JSON.stringify({}) });
+      if (!res.connected) {
+        setTagCheckMessage(`${res.status}: ${res.reason || 'Partner API not connected.'}`);
+      } else {
+        setTagCheckMessage(`Verified ${res.checkedCount ?? 0} client account tag(s) against Deriv Partner API.`);
+        await load();
+      }
+    } catch (err: unknown) {
+      setTagCheckMessage(err instanceof Error ? err.message : 'Unable to verify client tags.');
+    } finally {
+      setCheckingTags(false);
+    }
+  };
 
   const handleReconcile = async () => {
     setReconciling(true);
@@ -438,7 +481,55 @@ export function AdminCommissionsPage() {
         </div>
       )}
 
-      {/* Per-Currency Summary Cards (Never Mix Currencies) */}
+      {/* Section 1: Owner Affiliate & Partner Referral Reporting (Strict Separation from Markup & Subscriptions) */}
+      <Surface className="p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E7EB] dark:border-[#222834] pb-3">
+          <div>
+            <h2 className="text-base font-semibold">1. Affiliate Referrals & Partner Tag Verification</h2>
+            <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+              Tracked via `/partners/analytics/v1/overview` & `/partners/client-tags/check` (strictly separated from App Markup and Plan Subscriptions).
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <StatusText status={partnerOverview?.connected ? 'CONNECTED' : 'NOT_CONNECTED'} />
+            <SecondaryButton type="button" onClick={handleCheckClientTags} disabled={checkingTags} className="text-xs px-3 py-1.5">
+              {checkingTags ? 'Checking...' : 'Verify Client Tags'}
+            </SecondaryButton>
+          </div>
+        </div>
+
+        {partnerOverview && !partnerOverview.connected && (
+          <div className="rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 p-3 text-xs text-[#D97706] dark:text-[#F59E0B]">
+            <strong>{partnerOverview.status}</strong> — {partnerOverview.reason || 'Configure DERIV_OWNER_PAT and DERIV_CLIENT_ID to pull live Deriv affiliate metrics.'}
+          </div>
+        )}
+
+        {tagCheckMessage && (
+          <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] p-3 text-xs font-mono">
+            {tagCheckMessage}
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <StatMetric label="Quantis Signups Initiated" value={String(partnerOverview?.localSummary.signupsInitiated ?? 0)} />
+          <StatMetric label="Deriv Verified Tagged" value={String(partnerOverview?.localSummary.verifiedTagged ?? 0)} tone="positive" />
+          <StatMetric label="Deriv Not Tagged" value={String(partnerOverview?.localSummary.notTagged ?? 0)} tone="warning" />
+          <StatMetric label="Unverified Signups" value={String(partnerOverview?.localSummary.unverified ?? 0)} />
+        </div>
+
+        {partnerOverview?.connected && partnerOverview.overview && (
+          <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] p-3 text-xs font-mono grid grid-cols-2 sm:grid-cols-4 gap-3">
+            {Object.entries(partnerOverview.overview).map(([k, v]) => (
+              <div key={k}>
+                <div className="text-[10px] text-[#6B7280] uppercase">{k}</div>
+                <div className="font-bold">{typeof v === 'object' ? JSON.stringify(v) : String(v ?? '—')}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Surface>
+
+      {/* Section 2: App Markup Revenue Ledger */}
       {!report || report.currencies.length === 0 ? (
         <Surface className="p-6 text-sm text-[#6B7280]">
           No REAL-account trades or Deriv markup statistics recorded in this range yet.

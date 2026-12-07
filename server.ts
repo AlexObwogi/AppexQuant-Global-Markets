@@ -45,7 +45,13 @@ import {
   getOrFetchDerivBalance,
   invalidateDerivBalanceCache,
 } from './src/server/deriv/balanceCache.ts';
-import { getSchemaMismatchDiagnostics } from './src/server/deriv/schemas.ts';
+import {
+  getSchemaMismatchDiagnostics,
+  parsePartnerClientTagsPayload,
+  PartnerAnalyticsOverviewEnvelopeSchema,
+} from './src/server/deriv/schemas.ts';
+import { isDigitBarrierRequired } from './src/shared/digitAnalytics.ts';
+import { parseDerivXmlBot } from './src/shared/xmlBotParser.ts';
 import { logger, requestLoggingMiddleware } from './src/server/services/logger.ts';
 import { derivGateway } from './src/server/deriv/gateway.ts';
 import { tradeSettler } from './src/server/workers/tradeSettler.ts';
@@ -62,6 +68,7 @@ import {
 import {
   activateEmergencyStop,
   evaluateTradeRisk,
+  validateBotMartingaleConfig,
   validateBotRiskBounds,
   validateNoMartingaleConfig,
 } from './src/server/services/riskEngine.ts';
@@ -254,9 +261,9 @@ function buildCookieAttrs(
   ].join('; ');
 }
 
-function setSessionCookie(res: Response, req: Request, sessionId: string, expiresAtIso: string): void {
+function setSessionCookie(res: Response, req: Request, rawSessionToken: string, expiresAtIso: string): void {
   const ttlSec = Math.max(60, Math.floor((new Date(expiresAtIso).getTime() - Date.now()) / 1000));
-  res.append('Set-Cookie', buildCookieAttrs(req, SESSION_COOKIE, sessionId, ttlSec, '/'));
+  res.append('Set-Cookie', buildCookieAttrs(req, SESSION_COOKIE, rawSessionToken, ttlSec, '/'));
 }
 
 function clearSessionCookie(res: Response, req: Request): void {
@@ -271,13 +278,94 @@ function clearOAuthBindCookie(res: Response, req: Request): void {
   res.append('Set-Cookie', buildCookieAttrs(req, OAUTH_BIND_COOKIE, '', 0, '/api/auth/deriv/callback'));
 }
 
-function getPresentedSessionId(req: Request): string {
+function getPresentedRawSessionToken(req: Request): string {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     return authHeader.slice(7).trim();
   }
   const cookies = parseCookies(req);
   return cookies[SESSION_COOKIE] || '';
+}
+
+function getPresentedSessionId(req: Request): string {
+  const rawToken = getPresentedRawSessionToken(req);
+  if (!rawToken) return '';
+  return sha256Hex(rawToken);
+}
+
+function parseBoolEnv(raw: string | undefined, defaultValue = false): boolean {
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  return raw.trim().toLowerCase() === 'true';
+}
+
+function isRealTradingEnabled(): boolean {
+  return parseBoolEnv(process.env.ENABLE_REAL_TRADING, false);
+}
+
+function isAutomationForReferredUsersAllowed(): boolean {
+  return parseBoolEnv(process.env.AUTOMATION_FOR_REFERRED_USERS, false);
+}
+
+function checkAutomationEligibility(userId: string): {
+  allowed: boolean;
+  code: string;
+  reason: string;
+  verificationStatus: string;
+  signupInitiatedOnQuantis: boolean;
+  isTaggedByDeriv: boolean | null;
+} {
+  const attr = store.getUserAttribution(userId);
+  const verificationStatus = attr?.verificationStatus || 'UNVERIFIED';
+  const signupInitiatedOnQuantis = Boolean(attr?.signupInitiatedOnQuantis);
+  const isTaggedByDeriv = attr?.isTaggedByDeriv ?? null;
+  const hasAffiliateTouch = Boolean(
+    attr?.referredByCode ||
+      attr?.firstTouch?.t ||
+      attr?.firstTouch?.affiliate_token ||
+      attr?.firstTouch?.sidi ||
+      attr?.firstTouch?.ca ||
+      attr?.derivPartnerReferral?.status === 'INITIATED' ||
+      attr?.derivPartnerReferral?.status === 'CONNECTED'
+  );
+
+  if (isAutomationForReferredUsersAllowed()) {
+    return {
+      allowed: true,
+      code: 'OK',
+      reason: 'Bot automation allowed by server policy.',
+      verificationStatus,
+      signupInitiatedOnQuantis,
+      isTaggedByDeriv,
+    };
+  }
+
+  if (
+    signupInitiatedOnQuantis ||
+    hasAffiliateTouch ||
+    isTaggedByDeriv === true ||
+    verificationStatus === 'VERIFIED_TAGGED' ||
+    verificationStatus === 'UNVERIFIED' ||
+    verificationStatus === 'UNKNOWN'
+  ) {
+    return {
+      allowed: false,
+      code: 'AFFILIATE_AUTOMATION_RESTRICTED',
+      reason:
+        'Automated bot execution is disabled under partner affiliate compliance while this account is affiliate-referred, signed up via Quantis, or unverified. Live digit analytics, manual trading, and bot design remain fully available.',
+      verificationStatus,
+      signupInitiatedOnQuantis,
+      isTaggedByDeriv,
+    };
+  }
+
+  return {
+    allowed: true,
+    code: 'OK',
+    reason: 'Account verified non-affiliated; automated execution eligible.',
+    verificationStatus,
+    signupInitiatedOnQuantis,
+    isTaggedByDeriv,
+  };
 }
 
 async function extractSessionAsync(req: AuthedRequest): Promise<AuthSessionContext | null> {
@@ -508,8 +596,21 @@ export async function createApp(): Promise<express.Express> {
     const db = await checkDatabaseReadiness();
     const feedStatus = derivGateway.getStatus();
     const notifStatus = getNotificationDeliveryStatus();
+    const cfg = getDerivOAuthConfig();
     const openTrades = store.listTrades().filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN').length;
     const runningBots = store.listBots().filter((b) => b.state === 'RUNNING').length;
+
+    let oauthWellKnownReachable: boolean | null = null;
+    if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+      try {
+        const wkUrl = new URL('/.well-known/openid-configuration', cfg.authUrl).toString();
+        const wkResp = await fetch(wkUrl, { method: 'GET', signal: AbortSignal.timeout(2000) });
+        oauthWellKnownReachable = wkResp.ok;
+      } catch {
+        oauthWellKnownReachable = false;
+      }
+    }
+
     res.json({
       status: 'ok',
       platform: 'QUANTIS',
@@ -521,9 +622,15 @@ export async function createApp(): Promise<express.Express> {
       openTrades,
       runningBots,
       migrationsVerified: runtimeReadiness.migrationsVerified,
+      flags: {
+        enableRealTrading: isRealTradingEnabled(),
+        automationForReferredUsers: isAutomationForReferredUsersAllowed(),
+      },
       integrations: {
         derivOAuthConfigured: isDerivOAuthConfigured(),
+        derivOAuthWellKnownReachable: oauthWellKnownReachable,
         derivMarketFeed: feedStatus,
+        partnerReportingConnected: Boolean(process.env.DERIV_OWNER_PAT?.trim() && isDerivOAuthConfigured()),
         aiAssistantConfigured: isAiConfigured(),
         stripeBillingConfigured: Boolean(process.env.STRIPE_SECRET_KEY),
         emailDeliveryConfigured: notifStatus.emailConfigured,
@@ -811,7 +918,8 @@ export async function createApp(): Promise<express.Express> {
     const origin = getRequestOrigin(req);
     const cookies = parseCookies(req);
     const browserBindSecret = cookies[OAUTH_BIND_COOKIE];
-    const existingSessionId = getPresentedSessionId(req) || undefined;
+    const rawExistingSessionToken = getPresentedRawSessionToken(req) || undefined;
+    const existingSessionId = rawExistingSessionToken ? sha256Hex(rawExistingSessionToken) : undefined;
 
     if (oauthError) {
       clearOAuthBindCookie(res, req);
@@ -855,13 +963,16 @@ export async function createApp(): Promise<express.Express> {
         origin,
         browserBindSecret,
         existingSessionId: existingSession?.id,
+        existingRawSessionToken: rawExistingSessionToken,
         fallbackUserId: existingSession?.userId,
         ipHash,
         userAgentHash,
       });
 
       clearOAuthBindCookie(res, req);
-      setSessionCookie(res, req, result.session.id, result.session.expiresAt);
+      if (result.rawSessionToken) {
+        setSessionCookie(res, req, result.rawSessionToken, result.session.expiresAt);
+      }
 
       const finalDestination = sanitizeDestinationPath(
         result.destination,
@@ -995,6 +1106,58 @@ export async function createApp(): Promise<express.Express> {
       res.json({ connection });
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to switch active account.' });
+    }
+  });
+
+  app.post('/api/deriv/accounts/:accountId/otp', requireAuth, rateLimit(45, 60_000), async (req: AuthedRequest, res) => {
+    const userId = req.auth!.userId;
+    const accountId = String(req.params.accountId || '').trim();
+    if (!accountId) {
+      res.status(400).json({ error: 'accountId is required.' });
+      return;
+    }
+    const conn = getSafeDerivConnection(userId, getRequestOrigin(req));
+    if (!conn.connected) {
+      const isReauth = conn.status === 'REQUIRES_REAUTHORIZATION' || conn.status === 'EXPIRED';
+      res.status(isReauth ? 401 : 400).json({
+        error: isReauth ? 'Deriv authorization expired. Reconnect Deriv.' : 'Deriv account is not connected.',
+        code: isReauth ? 'REQUIRES_REAUTHORIZATION' : 'DERIV_NOT_CONNECTED',
+      });
+      return;
+    }
+    const ownedAccount = conn.accounts.find((a) => a.loginId === accountId);
+    if (!ownedAccount) {
+      res.status(403).json({
+        error: 'Target Deriv account does not belong to your authorized session.',
+        code: 'ACCOUNT_OWNERSHIP_FORBIDDEN',
+      });
+      return;
+    }
+    try {
+      const wsUrl = await derivGateway.mintAuthenticatedWsUrl(userId, ownedAccount.loginId);
+      store.addAuditLog({
+        userId,
+        actorId: userId,
+        action: 'DERIV_ACCOUNT_OTP_MINTED',
+        resourceType: 'deriv_account',
+        resourceId: ownedAccount.loginId,
+        metadata: { accountType: ownedAccount.accountType },
+      });
+      res.json({
+        wsUrl,
+        accountId: ownedAccount.loginId,
+        accountType: ownedAccount.accountType,
+        currency: ownedAccount.currency,
+        expiresIn: 120,
+      });
+    } catch (err: unknown) {
+      if (err instanceof DerivApiAuthError) {
+        res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to mint authenticated Deriv WebSocket URL.',
+      });
     }
   });
 
@@ -1248,20 +1411,55 @@ export async function createApp(): Promise<express.Express> {
     res.json({ signals });
   });
 
+  const tradeContractSchema = z.enum([
+    'CALL',
+    'PUT',
+    'DIGITOVER',
+    'DIGITUNDER',
+    'DIGITMATCH',
+    'DIGITDIFF',
+    'DIGITEVEN',
+    'DIGITODD',
+  ]);
+
+  app.get('/api/trade/eligibility', requireAuth, (req: AuthedRequest, res) => {
+    const userId = req.auth!.userId;
+    const auto = checkAutomationEligibility(userId);
+    res.json({
+      enableRealTrading: isRealTradingEnabled(),
+      automationForReferredUsers: isAutomationForReferredUsersAllowed(),
+      botExecutionAllowed: auto.allowed,
+      botBlockedCode: auto.allowed ? null : auto.code,
+      botBlockedReason: auto.allowed ? null : auto.reason,
+      verificationStatus: auto.verificationStatus,
+      signupInitiatedOnQuantis: auto.signupInitiatedOnQuantis,
+      isTaggedByDeriv: auto.isTaggedByDeriv,
+    });
+  });
+
   // --- Manual Execution & Trades ---
   app.post('/api/trade/proposal', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       symbol: z.string().min(1),
-      contractType: z.enum(['CALL', 'PUT']),
+      contractType: tradeContractSchema,
       stake: z.number().positive(),
       duration: z.number().int().positive(),
       durationUnit: z.enum(['t', 's', 'm']),
+      barrier: z.string().max(16).optional(),
       currency: z.string().min(2).max(6).optional(),
       accountLoginId: z.string().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid proposal parameters.' });
+      return;
+    }
+
+    if (isDigitBarrierRequired(parsed.data.contractType) && !/^[0-9]$/.test(String(parsed.data.barrier || ''))) {
+      res.status(400).json({
+        error: `Contract ${parsed.data.contractType} requires a single barrier digit (0-9).`,
+        code: 'BARRIER_REQUIRED',
+      });
       return;
     }
 
@@ -1303,6 +1501,7 @@ export async function createApp(): Promise<express.Express> {
         duration: parsed.data.duration,
         durationUnit: parsed.data.durationUnit,
         currency: parsed.data.currency || account.currency,
+        barrier: parsed.data.barrier,
       });
       res.json({ proposal });
     } catch (err: unknown) {
@@ -1317,16 +1516,27 @@ export async function createApp(): Promise<express.Express> {
   app.post('/api/trade/execute', requireAuth, rateLimit(30, 60_000), async (req: AuthedRequest, res) => {
     const schema = z.object({
       symbol: z.string().min(1),
-      contractType: z.enum(['CALL', 'PUT']),
+      contractType: tradeContractSchema,
       stake: z.number().positive(),
       duration: z.number().int().positive(),
       durationUnit: z.enum(['t', 's', 'm']),
+      barrier: z.string().max(16).optional(),
+      targetDigit: z.number().int().min(0).max(9).optional(),
+      confirmPhrase: z.string().max(64).optional(),
       accountLoginId: z.string().optional(),
       strategyId: z.string().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid trade execution payload.' });
+      return;
+    }
+
+    if (isDigitBarrierRequired(parsed.data.contractType) && !/^[0-9]$/.test(String(parsed.data.barrier || ''))) {
+      res.status(400).json({
+        error: `Contract ${parsed.data.contractType} requires a single barrier digit (0-9).`,
+        code: 'BARRIER_REQUIRED',
+      });
       return;
     }
 
@@ -1354,6 +1564,24 @@ export async function createApp(): Promise<express.Express> {
         code: 'INVALID_ACCOUNT',
       });
       return;
+    }
+
+    if (account.accountType === 'real') {
+      if (!isRealTradingEnabled()) {
+        res.status(403).json({
+          error: 'Real-money trading is disabled on this environment (ENABLE_REAL_TRADING=false). Switch to DEMO to trade.',
+          code: 'REAL_TRADING_DISABLED',
+        });
+        return;
+      }
+      const phrase = String(parsed.data.confirmPhrase || '').trim();
+      if (phrase !== 'CONFIRM REAL TRADE' && phrase.toUpperCase() !== account.loginId.toUpperCase()) {
+        res.status(400).json({
+          error: `Real-account order requires typed confirmation phrase: "CONFIRM REAL TRADE" or "${account.loginId}".`,
+          code: 'REAL_CONFIRMATION_REQUIRED',
+        });
+        return;
+      }
     }
 
     if (
@@ -1395,6 +1623,7 @@ export async function createApp(): Promise<express.Express> {
         duration: parsed.data.duration,
         durationUnit: parsed.data.durationUnit,
         currency: account.currency,
+        barrier: parsed.data.barrier,
       });
 
       const openedAt = new Date().toISOString();
@@ -1404,6 +1633,11 @@ export async function createApp(): Promise<express.Express> {
         parsed.data.durationUnit,
         parsed.data.symbol
       );
+      const targetDigitVal =
+        parsed.data.targetDigit ??
+        (parsed.data.barrier !== undefined && /^[0-9]$/.test(parsed.data.barrier)
+          ? Number(parsed.data.barrier)
+          : undefined);
       const trade = store.saveTrade({
         id: generateId('trd'),
         userId,
@@ -1414,6 +1648,8 @@ export async function createApp(): Promise<express.Express> {
         contractType: parsed.data.contractType,
         contractId: exec.contractId,
         transactionRef: exec.transactionRef,
+        barrier: parsed.data.barrier,
+        targetDigit: targetDigitVal,
         stake: parsed.data.stake,
         buyPrice: exec.buyPrice,
         currency: account.currency,
@@ -1442,6 +1678,8 @@ export async function createApp(): Promise<express.Express> {
         resourceId: trade.id,
         metadata: {
           symbol: trade.symbol,
+          contractType: trade.contractType,
+          barrier: trade.barrier,
           stake: trade.stake,
           buyPrice: trade.buyPrice,
           currency: trade.currency,
@@ -1459,7 +1697,14 @@ export async function createApp(): Promise<express.Express> {
         res.status(401).json({ error: err.message, code: 'REQUIRES_REAUTHORIZATION' });
         return;
       }
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Deriv rejected trade execution.' });
+      const message = err instanceof Error ? err.message : 'Deriv rejected trade execution.';
+      const isTimeoutOrUncertain = /timed out|uncertain|closed/i.test(message);
+      res.status(isTimeoutOrUncertain ? 504 : 502).json({
+        error: isTimeoutOrUncertain
+          ? `${message} Outcome uncertain — check your Deriv statement before retrying.`
+          : message,
+        uncertain: isTimeoutOrUncertain,
+      });
     }
   });
 
@@ -1682,13 +1927,18 @@ export async function createApp(): Promise<express.Express> {
     res.json({ bots: store.listBots(req.auth!.userId) });
   });
 
-  app.post('/api/bots', requireAuth, (req: AuthedRequest, res) => {
-    const martingale = validateNoMartingaleConfig((req.body?.config || req.body || {}) as Record<string, unknown>);
-    if (!martingale.valid) {
-      res.status(400).json({ error: martingale.reason });
+  app.post('/api/bots/validate-xml', requireAuth, (req: AuthedRequest, res) => {
+    const rawXml = typeof req.body?.xml === 'string' ? req.body.xml : '';
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : 'strategy.xml';
+    const parsed = parseDerivXmlBot(rawXml, fileName);
+    if (!parsed.valid) {
+      res.status(400).json(parsed);
       return;
     }
+    res.json(parsed);
+  });
 
+  app.post('/api/bots', requireAuth, (req: AuthedRequest, res) => {
     const sub = store.getSubscription(req.auth!.userId);
     const entitlements = getPlanEntitlements(sub.planId);
     const activeBotsCount = store.listBots(req.auth!.userId).filter((b) => b.state === 'RUNNING').length;
@@ -1700,13 +1950,29 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
 
+    const digitTriggerSchema = z
+      .object({
+        kind: z.enum([
+          'DIGIT_FREQ_BELOW',
+          'DIGIT_FREQ_ABOVE',
+          'EVEN_STREAK_GTE',
+          'ODD_STREAK_GTE',
+          'LAST_DIGIT_EQUALS',
+        ]),
+        digit: z.number().int().min(0).max(9).optional(),
+        thresholdPct: z.number().min(0).max(100).optional(),
+        minStreak: z.number().int().min(1).max(25).optional(),
+        sampleWindow: z.union([z.literal(100), z.literal(200), z.literal(500), z.literal(1000)]).optional(),
+      })
+      .optional();
+
     const cfgSchema = z.object({
       name: z.string().trim().min(2).max(80),
       description: z.string().max(300).default(''),
       symbol: z.string().min(1),
       accountLoginId: z.string().min(1),
       accountMode: z.enum(['demo', 'real']),
-      contractType: z.enum(['CALL', 'PUT']),
+      contractType: tradeContractSchema,
       strategyId: z.string().optional(),
       templateKey: z.string().min(2),
       dsl: z.any(),
@@ -1715,16 +1981,40 @@ export async function createApp(): Promise<express.Express> {
       maxDailyLoss: z.number().positive().default(100),
       maxDrawdownPct: z.number().positive().max(100).default(10),
       maxConsecutiveLosses: z.number().int().min(1).max(20).default(4),
-      cooldownSeconds: z.number().int().min(5).max(3600).default(60),
+      cooldownSeconds: z.number().int().min(1).max(3600).default(15),
       scheduleStartUtc: z.number().int().min(0).max(23).default(0),
       scheduleEndUtc: z.number().int().min(0).max(23).default(23),
       notifyOnTrade: z.boolean().default(true),
       paperMode: z.boolean().default(false),
+      runnerMode: z.enum(['SERVER', 'BROWSER_OTP']).default('BROWSER_OTP'),
+      barrier: z.string().max(16).optional(),
+      targetDigit: z.number().int().min(0).max(9).optional(),
+      digitTrigger: digitTriggerSchema,
+      useMartingale: z.boolean().default(false),
+      martingaleMultiplier: z.number().min(1.1).max(3).optional(),
+      maxMartingaleSteps: z.number().int().min(1).max(5).optional(),
+      martingaleAcknowledged: z.boolean().default(false),
+      takeProfitUsd: z.number().positive().optional(),
+      stopLossUsd: z.number().positive().optional(),
+      xmlSourceName: z.string().max(120).optional(),
     });
 
     const parsed = cfgSchema.safeParse(req.body?.config || req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bot configuration.' });
+      return;
+    }
+
+    if (isDigitBarrierRequired(parsed.data.contractType) && !/^[0-9]$/.test(String(parsed.data.barrier || ''))) {
+      res.status(400).json({
+        error: `Contract type ${parsed.data.contractType} requires a single barrier digit (0-9).`,
+      });
+      return;
+    }
+
+    const mgCheck = validateBotMartingaleConfig(parsed.data as any);
+    if (!mgCheck.valid) {
+      res.status(400).json({ error: mgCheck.reason });
       return;
     }
 
@@ -1755,12 +2045,176 @@ export async function createApp(): Promise<express.Express> {
   app.post('/api/bots/:id/transition', requireAuth, (req: AuthedRequest, res) => {
     const targetState = String(req.body?.state || '') as BotLifecycleState;
     const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+    const botRecord = store.getBot(req.auth!.userId, String(req.params.id));
+    if (!botRecord) {
+      res.status(404).json({ error: 'Bot not found.' });
+      return;
+    }
+
+    if (targetState === 'RUNNING' && !botRecord.config.paperMode) {
+      const autoCheck = checkAutomationEligibility(req.auth!.userId);
+      if (!autoCheck.allowed) {
+        res.status(403).json({
+          error: autoCheck.reason,
+          code: autoCheck.code,
+          verificationStatus: autoCheck.verificationStatus,
+        });
+        return;
+      }
+      if (botRecord.config.accountMode === 'real' && !isRealTradingEnabled()) {
+        res.status(403).json({
+          error: 'Real-money automation is disabled on this environment (ENABLE_REAL_TRADING=false). Use a DEMO account.',
+          code: 'REAL_TRADING_DISABLED',
+        });
+        return;
+      }
+    }
+
     try {
       const bot = botEngine.transitionBotState(req.auth!.userId, String(req.params.id), targetState, reason);
       res.json({ bot });
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update bot state.' });
     }
+  });
+
+  app.post('/api/bots/:id/preflight', requireAuth, (req: AuthedRequest, res) => {
+    const userId = req.auth!.userId;
+    const bot = store.getBot(userId, String(req.params.id));
+    if (!bot) {
+      res.status(404).json({ error: 'Bot not found.' });
+      return;
+    }
+
+    if (!bot.config.paperMode) {
+      const autoCheck = checkAutomationEligibility(userId);
+      if (!autoCheck.allowed) {
+        res.status(403).json({ allowed: false, code: autoCheck.code, error: autoCheck.reason });
+        return;
+      }
+      if (bot.config.accountMode === 'real' && !isRealTradingEnabled()) {
+        res.status(403).json({
+          allowed: false,
+          code: 'REAL_TRADING_DISABLED',
+          error: 'Real-money automation is disabled (ENABLE_REAL_TRADING=false).',
+        });
+        return;
+      }
+    }
+
+    const stake = Number(req.body?.stake ?? bot.config.stake);
+    const conn = getSafeDerivConnection(userId);
+    const account = conn.accounts.find((a) => a.loginId === bot.config.accountLoginId) ||
+      conn.accounts.find((a) => a.loginId === conn.activeLoginId);
+    const risk = evaluateTradeRisk({
+      userId,
+      botId: bot.id,
+      symbol: bot.config.symbol,
+      stake,
+      accountMode: (account?.accountType || bot.config.accountMode) as 'demo' | 'real',
+      executionSource: 'AUTOMATED',
+      accountBalance: account?.balance ?? 0,
+      connectionConnected: conn.connected,
+      consecutiveLossesOverride: bot.consecutiveLosses,
+    });
+    if (!risk.allowed) {
+      res.status(403).json({ allowed: false, code: risk.ruleCode, error: risk.reason });
+      return;
+    }
+    res.json({ allowed: true, code: 'OK' });
+  });
+
+  app.post('/api/bots/:id/browser-trade', requireAuth, (req: AuthedRequest, res) => {
+    const userId = req.auth!.userId;
+    const bot = store.getBot(userId, String(req.params.id));
+    if (!bot) {
+      res.status(404).json({ error: 'Bot not found.' });
+      return;
+    }
+
+    const schema = z.object({
+      contractId: z.string().min(1),
+      transactionRef: z.string().optional(),
+      accountLoginId: z.string().min(1),
+      accountMode: z.enum(['demo', 'real']),
+      symbol: z.string().min(1),
+      contractType: tradeContractSchema,
+      barrier: z.string().max(16).optional(),
+      stake: z.number().positive(),
+      buyPrice: z.number().nonnegative().optional(),
+      payout: z.number().nonnegative(),
+      profit: z.number().optional(),
+      entrySpot: z.number().optional(),
+      exitSpot: z.number().optional(),
+      currency: z.string().min(2).max(6),
+      status: z.enum(['OPEN', 'WON', 'LOST', 'SOLD', 'UNCERTAIN']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid browser bot trade payload.' });
+      return;
+    }
+
+    const existing = store
+      .listTrades(userId)
+      .find((t) => t.contractId === parsed.data.contractId && t.botId === bot.id);
+
+    const now = new Date().toISOString();
+    const isSettled =
+      parsed.data.status === 'WON' || parsed.data.status === 'LOST' || parsed.data.status === 'SOLD';
+
+    const saved = store.saveTrade({
+      id: existing?.id || generateId('trd'),
+      userId,
+      botId: bot.id,
+      strategyId: bot.config.strategyId,
+      accountLoginId: parsed.data.accountLoginId,
+      accountMode: parsed.data.accountMode,
+      symbol: parsed.data.symbol,
+      contractType: parsed.data.contractType,
+      contractId: parsed.data.contractId,
+      transactionRef: parsed.data.transactionRef,
+      barrier: parsed.data.barrier,
+      targetDigit:
+        parsed.data.barrier !== undefined && /^[0-9]$/.test(parsed.data.barrier)
+          ? Number(parsed.data.barrier)
+          : undefined,
+      stake: parsed.data.stake,
+      buyPrice: parsed.data.buyPrice ?? parsed.data.stake,
+      currency: parsed.data.currency,
+      payout: parsed.data.payout,
+      profit: parsed.data.profit ?? 0,
+      entrySpot: parsed.data.entrySpot,
+      exitSpot: parsed.data.exitSpot,
+      status: parsed.data.status,
+      executionSource: 'AUTOMATED',
+      openedAt: existing?.openedAt || now,
+      expiresAt: computeTradeExpiresAt(
+        existing?.openedAt || now,
+        bot.config.dsl?.duration || 1,
+        bot.config.dsl?.durationUnit || 't',
+        parsed.data.symbol
+      ),
+      settledAt: isSettled ? now : existing?.settledAt,
+      reconciledAt: isSettled ? now : existing?.reconciledAt,
+    });
+
+    if (!existing) {
+      store.incrementBotTradesCount(userId, bot.id);
+    }
+    if (
+      isSettled &&
+      (!existing || (existing.status !== 'WON' && existing.status !== 'LOST' && existing.status !== 'SOLD'))
+    ) {
+      store.updateBotFromSettlement(
+        userId,
+        bot.id,
+        parsed.data.status as 'WON' | 'LOST' | 'SOLD',
+        parsed.data.profit ?? 0
+      );
+    }
+
+    res.status(existing ? 200 : 201).json({ trade: saved, bot: store.getBot(userId, bot.id) });
   });
 
   app.delete('/api/bots/:id', requireAuth, (req: AuthedRequest, res) => {
@@ -2399,6 +2853,178 @@ export async function createApp(): Promise<express.Express> {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="quantis-commissions-report.csv"');
     res.send(csv);
+  });
+
+  app.get('/api/admin/partner-overview', adminGuard, async (req, res) => {
+    const cfg = getDerivOAuthConfig();
+    const pat = process.env.DERIV_OWNER_PAT?.trim();
+    const startDate =
+      typeof req.query.start_date === 'string' && req.query.start_date.trim()
+        ? req.query.start_date.trim().slice(0, 10)
+        : new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 10);
+    const endDate =
+      typeof req.query.end_date === 'string' && req.query.end_date.trim()
+        ? req.query.end_date.trim().slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+
+    const attrs = store.listAllAttributions();
+    const localSummary = {
+      signupsInitiated: attrs.filter((a) => a.signupInitiatedOnQuantis).length,
+      verifiedTagged: attrs.filter((a) => a.verificationStatus === 'VERIFIED_TAGGED').length,
+      notTagged: attrs.filter((a) => a.verificationStatus === 'NOT_TAGGED').length,
+      unverified: attrs.filter((a) => !a.verificationStatus || a.verificationStatus === 'UNVERIFIED').length,
+    };
+
+    if (!pat || !cfg.clientId) {
+      res.json({
+        connected: false,
+        status: 'PARTNER REPORTING NOT CONNECTED',
+        reason: 'DERIV_OWNER_PAT and DERIV_CLIENT_ID must be configured to query live Deriv partner analytics.',
+        overview: null,
+        localSummary,
+      });
+      return;
+    }
+
+    try {
+      const overviewUrl = new URL(`${cfg.apiRootUrl}/partners/analytics/v1/overview`);
+      overviewUrl.searchParams.set('start_date', startDate);
+      overviewUrl.searchParams.set('end_date', endDate);
+      const ovResp = await fetch(overviewUrl.toString(), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${pat}`,
+          'Deriv-App-ID': cfg.clientId,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!ovResp.ok) {
+        const errDetail = await ovResp.text().catch(() => '');
+        res.json({
+          connected: false,
+          status: 'PARTNER REPORTING NOT CONNECTED',
+          reason: `Deriv partner overview returned HTTP ${ovResp.status}: ${errDetail.slice(0, 160) || ovResp.statusText}`,
+          overview: null,
+          localSummary,
+        });
+        return;
+      }
+      const rawJson = (await ovResp.json()) as unknown;
+      const parsed = PartnerAnalyticsOverviewEnvelopeSchema.safeParse(rawJson);
+      res.json({
+        connected: true,
+        status: 'CONNECTED',
+        overview: parsed.success ? parsed.data.data : rawJson,
+        localSummary,
+      });
+    } catch (err: unknown) {
+      res.json({
+        connected: false,
+        status: 'PARTNER REPORTING NOT CONNECTED',
+        reason: err instanceof Error ? err.message : 'Unable to reach Deriv partner reporting API.',
+        overview: null,
+        localSummary,
+      });
+    }
+  });
+
+  app.post('/api/admin/partner-tags/check', requireRoles(['ADMIN', 'SUPER_ADMIN']), async (req: AuthedRequest, res) => {
+    const cfg = getDerivOAuthConfig();
+    const pat = process.env.DERIV_OWNER_PAT?.trim();
+    if (!pat || !cfg.clientId) {
+      res.json({
+        connected: false,
+        status: 'PARTNER REPORTING NOT CONNECTED',
+        reason: 'DERIV_OWNER_PAT and DERIV_CLIENT_ID are required to verify client tags with Deriv.',
+        checkedCount: 0,
+        results: [],
+      });
+      return;
+    }
+
+    const requestedIds = Array.isArray(req.body?.loginIds)
+      ? (req.body.loginIds as unknown[])
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => x.trim())
+      : [];
+
+    const conns = store.listAllDerivConnections();
+    const defaultLoginIds = conns.flatMap((c) => c.accounts.map((a) => a.loginId));
+    const loginIds = Array.from(new Set(requestedIds.length > 0 ? requestedIds : defaultLoginIds)).slice(0, 100);
+
+    if (loginIds.length === 0) {
+      res.json({
+        connected: true,
+        status: 'CONNECTED',
+        checkedCount: 0,
+        results: [],
+      });
+      return;
+    }
+
+    try {
+      const resp = await fetch(`${cfg.apiRootUrl}/partners/client-tags/check`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${pat}`,
+          'Deriv-App-ID': cfg.clientId,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ account_ids: loginIds }),
+        signal: AbortSignal.timeout(6000),
+      });
+
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        res.json({
+          connected: false,
+          status: 'PARTNER REPORTING NOT CONNECTED',
+          reason: `Deriv client-tags/check returned HTTP ${resp.status}: ${errText.slice(0, 180) || resp.statusText}`,
+          checkedCount: 0,
+          results: [],
+        });
+        return;
+      }
+
+      const payload = (await resp.json()) as unknown;
+      const parsed = parsePartnerClientTagsPayload(payload);
+      const checkedAt = new Date().toISOString();
+
+      for (const row of parsed) {
+        const ownerId = store.findUserIdByDerivAccounts([row.accountId]);
+        if (ownerId) {
+          const verificationStatus =
+            row.isTagged === true
+              ? 'VERIFIED_TAGGED'
+              : row.isTagged === false
+                ? 'NOT_TAGGED'
+                : 'UNKNOWN';
+          store.updateAttributionVerification(ownerId, {
+            verificationStatus,
+            isTaggedByDeriv: row.isTagged,
+            checkedAt,
+          });
+        }
+      }
+
+      res.json({
+        connected: true,
+        status: 'CONNECTED',
+        checkedCount: parsed.length,
+        checkedAt,
+        results: parsed,
+      });
+    } catch (err: unknown) {
+      res.json({
+        connected: false,
+        status: 'PARTNER REPORTING NOT CONNECTED',
+        reason: err instanceof Error ? err.message : 'Unable to reach Deriv client-tags API.',
+        checkedCount: 0,
+        results: [],
+      });
+    }
   });
 
   app.get('/api/admin/audit', adminGuard, (_req, res) => {

@@ -103,7 +103,16 @@ const NAV_GROUPS: NavGroup[] = [
 ];
 
 export function AppLayout() {
-  const { user, deriv, requiresReauthorization, reauthorizeDeriv, switchDerivAccount, logout } = useAuth();
+  const {
+    user,
+    deriv,
+    balanceFeedStatus,
+    balanceAsOf,
+    requiresReauthorization,
+    reauthorizeDeriv,
+    switchDerivAccount,
+    logout,
+  } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [collapsed, setCollapsed] = useState(false);
@@ -277,6 +286,31 @@ export function AppLayout() {
                     );
                   })}
                 </select>
+                <span
+                  title={
+                    balanceAsOf
+                      ? `Balance feed: ${balanceFeedStatus} · Updated ${new Date(balanceAsOf).toLocaleTimeString()}`
+                      : `Balance feed: ${balanceFeedStatus}`
+                  }
+                  className={`hidden md:inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-mono ${
+                    balanceFeedStatus === 'Live'
+                      ? 'bg-[#00B894]/12 text-[#008A6E] dark:text-[#16C784]'
+                      : balanceFeedStatus === 'Stale' || balanceFeedStatus === 'Reconnecting' || balanceFeedStatus === 'Connecting'
+                        ? 'bg-[#F59E0B]/12 text-[#D97706] dark:text-[#F59E0B]'
+                        : 'bg-[#6B7280]/12 text-[#6B7280] dark:text-[#9CA3AF]'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      balanceFeedStatus === 'Live'
+                        ? 'bg-[#00B894]'
+                        : balanceFeedStatus === 'Disconnected'
+                          ? 'bg-[#6B7280]'
+                          : 'bg-[#F59E0B]'
+                    }`}
+                  />
+                  {balanceFeedStatus}
+                </span>
               </div>
             ) : (
               <Link

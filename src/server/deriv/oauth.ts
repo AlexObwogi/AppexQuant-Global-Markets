@@ -19,14 +19,10 @@ import {
   type StoredSession,
 } from '../store/persistence.ts';
 import { resolveDerivOAuthScopes } from './scopes.ts';
-import {
-  parseDerivNicknamePayload,
-  parseDerivOptionsAccountsPayload,
-} from './schemas.ts';
+import { parseDerivOptionsAccountsPayload } from './schemas.ts';
 import { getPrismaClient, reportPrismaError } from '../../lib/db/client.ts';
 import {
-  findUserIdByDerivAccountsInPrisma,
-  findUserIdByDerivSubInPrisma,
+  findAllUserIdsByDerivAccountsInPrisma,
   sanitizeStoredUserText,
   saveAttributionToPrisma,
   syncUserToPrisma,
@@ -45,8 +41,11 @@ export interface DerivOAuthConfig {
   scopeList: string[];
   droppedLegacyScopes: string[];
   redirectUri: string;
+  affiliateParamName?: 't' | 'affiliate_token' | 'sidi' | 'ca';
   affiliateToken?: string;
+  utmSource?: string;
   utmMedium?: string;
+  utmCampaign?: string;
 }
 
 export class DerivOAuthFlowError extends Error {
@@ -94,8 +93,21 @@ export function getDerivOAuthConfig(requestOrigin?: string): DerivOAuthConfig {
     allowApplicationRead: false,
   });
 
-  const affiliateToken = process.env.DERIV_AFFILIATE_TOKEN?.trim() || undefined;
+  const rawAffParam = (process.env.DERIV_AFFILIATE_PARAM || '').trim().toLowerCase();
+  const affiliateParamName =
+    rawAffParam === 't' ||
+    rawAffParam === 'affiliate_token' ||
+    rawAffParam === 'sidi' ||
+    rawAffParam === 'ca'
+      ? rawAffParam
+      : undefined;
+  const affiliateToken =
+    process.env.DERIV_AFFILIATE_PARAM_VALUE?.trim() ||
+    process.env.DERIV_AFFILIATE_TOKEN?.trim() ||
+    undefined;
+  const utmSource = process.env.DERIV_UTM_SOURCE?.trim() || undefined;
   const utmMedium = process.env.DERIV_UTM_MEDIUM?.trim() || undefined;
+  const utmCampaign = process.env.DERIV_UTM_CAMPAIGN?.trim() || undefined;
 
   const configuredRedirect = process.env.DERIV_REDIRECT_URI?.trim() || process.env.VITE_REDIRECT_URI?.trim();
   const fallbackOrigin =
@@ -117,8 +129,11 @@ export function getDerivOAuthConfig(requestOrigin?: string): DerivOAuthConfig {
     scopeList: resolvedScopes.scopes,
     droppedLegacyScopes: resolvedScopes.droppedScopes,
     redirectUri,
+    affiliateParamName,
     affiliateToken,
+    utmSource,
     utmMedium,
+    utmCampaign,
   };
 }
 
@@ -151,9 +166,23 @@ export function sanitizeDestinationPath(raw?: string, fallback = '/app'): string
   return fallback;
 }
 
-function pickSinglePartnerParam(attribution?: AttributionParams): [string, string] | null {
+function pickSinglePartnerParam(
+  attribution?: AttributionParams,
+  preferredKey?: 't' | 'affiliate_token' | 'sidi' | 'ca'
+): [string, string] | null {
   if (!attribution) return null;
-  const order: Array<keyof AttributionParams> = ['affiliate_token', 't', 'sidc', 'sidi', 'ca'];
+  if (preferredKey) {
+    const chosenVal = attribution[preferredKey]?.trim();
+    if (chosenVal) return [preferredKey, chosenVal];
+    // Fall back to whichever affiliate value was provided, but bind under preferredKey
+    const anyVal =
+      attribution.t?.trim() ||
+      attribution.affiliate_token?.trim() ||
+      attribution.sidi?.trim() ||
+      attribution.ca?.trim();
+    if (anyVal) return [preferredKey, anyVal];
+  }
+  const order: Array<keyof AttributionParams> = ['t', 'affiliate_token', 'sidi', 'ca'];
   for (const key of order) {
     const val = attribution[key]?.trim();
     if (val) return [key, val];
@@ -238,15 +267,14 @@ export async function initiateDerivOAuthAsync(params: {
           affiliate_token:
             params.attribution?.affiliate_token || userAttr?.affiliate_token || cfg.affiliateToken,
           t: params.attribution?.t || userAttr?.t,
-          sidc: params.attribution?.sidc || userAttr?.sidc,
           sidi: params.attribution?.sidi || userAttr?.sidi,
           ca: params.attribution?.ca || userAttr?.ca,
-          utm_source: params.attribution?.utm_source || userAttr?.utm_source || 'quantis',
+          utm_source: params.attribution?.utm_source || userAttr?.utm_source || cfg.utmSource || 'quantis',
           utm_medium:
-            params.attribution?.utm_medium || userAttr?.utm_medium || cfg.utmMedium || 'partner_app',
-          utm_campaign: params.attribution?.utm_campaign || userAttr?.utm_campaign,
+            params.attribution?.utm_medium || userAttr?.utm_medium || cfg.utmMedium || 'affiliate',
+          utm_campaign: params.attribution?.utm_campaign || userAttr?.utm_campaign || cfg.utmCampaign,
         }
-      : params.attribution;
+      : undefined;
 
   const now = Date.now();
   const txRecord: StoredOAuthTransaction = {
@@ -267,13 +295,19 @@ export async function initiateDerivOAuthAsync(params: {
 
   await store.saveOAuthTransactionAsync(txRecord);
 
+  const singlePartner = action === 'signup' ? pickSinglePartnerParam(mergedAttribution, cfg.affiliateParamName) : null;
+
   if (params.userId && action === 'signup') {
-    store.updateDerivPartnerReferral(params.userId, {
-      initiatedAt: new Date(now).toISOString(),
-      status: 'INITIATED',
-      affiliateTokenPresent: Boolean(pickSinglePartnerParam(mergedAttribution)),
-      utmCampaign: mergedAttribution?.utm_campaign,
-    });
+    store.updateDerivPartnerReferral(
+      params.userId,
+      {
+        initiatedAt: new Date(now).toISOString(),
+        status: 'INITIATED',
+        affiliateTokenPresent: Boolean(singlePartner),
+        utmCampaign: mergedAttribution?.utm_campaign,
+      },
+      { signupInitiatedOnQuantis: true }
+    );
   }
 
   const url = new URL(cfg.authUrl);
@@ -287,7 +321,6 @@ export async function initiateDerivOAuthAsync(params: {
 
   if (action === 'signup') {
     url.searchParams.set('prompt', 'registration');
-    const singlePartner = pickSinglePartnerParam(mergedAttribution);
     if (singlePartner) {
       url.searchParams.set(singlePartner[0], singlePartner[1]);
     }
@@ -409,32 +442,6 @@ export async function fetchDerivAccountsFromApi(
   });
 }
 
-export async function fetchDerivNicknameFromApi(
-  accessToken: string,
-  apiRootUrl: string
-): Promise<{ nickname: string | null; externalReferenceId: string | null }> {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    const resp = await fetch(`${apiRootUrl}/account/v1/nickname`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
-      },
-      signal: controller.signal,
-    }).finally(() => clearTimeout(timer));
-
-    if (!resp.ok) {
-      return { nickname: null, externalReferenceId: null };
-    }
-    const payload = (await resp.json()) as unknown;
-    return parseDerivNicknamePayload(payload);
-  } catch {
-    return { nickname: null, externalReferenceId: null };
-  }
-}
-
 interface CachedOidcJwks {
   keys: Array<Record<string, unknown>>;
   issuer?: string;
@@ -450,16 +457,13 @@ async function verifyIdTokenClaims(
 ): Promise<{
   verified: boolean;
   sub: string | null;
-  email: string | null;
-  country: string | null;
-  name: string | null;
 }> {
   if (!idToken || typeof idToken !== 'string') {
-    return { verified: false, sub: null, email: null, country: null, name: null };
+    return { verified: false, sub: null };
   }
   const parts = idToken.split('.');
   if (parts.length !== 3) {
-    return { verified: false, sub: null, email: null, country: null, name: null };
+    return { verified: false, sub: null };
   }
 
   let header: { alg?: string; kid?: string };
@@ -474,7 +478,7 @@ async function verifyIdTokenClaims(
       unknown
     >;
   } catch {
-    return { verified: false, sub: null, email: null, country: null, name: null };
+    return { verified: false, sub: null };
   }
 
   // Attempt OIDC JWKS verification (cached 1h)
@@ -520,12 +524,12 @@ async function verifyIdTokenClaims(
   }
 
   if (!signatureVerified) {
-    return { verified: false, sub: null, email: null, country: null, name: null };
+    return { verified: false, sub: null };
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
   if (typeof payload.exp === 'number' && payload.exp < nowSec - 30) {
-    return { verified: false, sub: null, email: null, country: null, name: null };
+    return { verified: false, sub: null };
   }
   const aud = payload.aud;
   const audMatches =
@@ -533,24 +537,23 @@ async function verifyIdTokenClaims(
     aud === clientId ||
     (Array.isArray(aud) && aud.includes(clientId));
   if (!audMatches) {
-    return { verified: false, sub: null, email: null, country: null, name: null };
+    return { verified: false, sub: null };
   }
 
   const sub = typeof payload.sub === 'string' && payload.sub.trim() ? payload.sub.trim() : null;
-  const rawEmail = typeof payload.email === 'string' && payload.email.includes('@') ? payload.email.trim().toLowerCase() : null;
-  const rawCountry = typeof payload.country === 'string' && payload.country.trim() ? payload.country.trim().toUpperCase().slice(0, 8) : null;
-  const rawName = typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : null;
-
-  return { verified: true, sub, email: rawEmail, country: rawCountry, name: rawName };
+  return { verified: true, sub };
 }
 
 function getDerivAdminLoginIdAllowList(): Set<string> {
-  return new Set(
-    (process.env.DERIV_ADMIN_LOGIN_IDS || '')
-      .split(',')
-      .map((s) => s.trim().toUpperCase())
-      .filter(Boolean)
-  );
+  const combined = [
+    process.env.ADMIN_DERIV_ACCOUNT_IDS || '',
+    process.env.DERIV_ADMIN_LOGIN_IDS || '',
+  ]
+    .join(',')
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+  return new Set(combined);
 }
 
 function isDerivUserAdmin(loginIds: string[]): boolean {
@@ -597,6 +600,7 @@ export interface ExchangeDerivCallbackResult {
   userId: string;
   user: StoredAuthUser;
   session: StoredSession;
+  rawSessionToken?: string;
   isNewUser: boolean;
   action: 'connect' | 'signup';
   destination: string;
@@ -611,6 +615,7 @@ export async function exchangeDerivAuthorizationCode(params: {
   origin: string;
   browserBindSecret?: string;
   existingSessionId?: string;
+  existingRawSessionToken?: string;
   fallbackUserId?: string;
   ipHash?: string | null;
   userAgentHash?: string | null;
@@ -686,6 +691,7 @@ export async function exchangeDerivAuthorizationCode(params: {
             userId: existingUser.id,
             user: existingUser,
             session: validSession,
+            rawSessionToken: params.existingRawSessionToken,
             isNewUser: false,
             action: tx.action,
             destination: tx.destination,
@@ -888,8 +894,84 @@ export async function exchangeDerivAuthorizationCode(params: {
     );
   }
 
-  const nicknameResult = await fetchDerivNicknameFromApi(tokenJson.access_token, cfg.apiRootUrl);
+  const allLoginIds = accounts.map((a) => a.loginId);
+  const adminMatched = isDerivUserAdmin(allLoginIds);
 
+  // Strict fail-closed ownership resolution across derivSub, local accounts, and Postgres accounts
+  const matchedByAccountsLocal = store.findAllUserIdsByDerivAccounts(allLoginIds);
+  const matchedByAccountsPrisma = await findAllUserIdsByDerivAccountsInPrisma(allLoginIds);
+  const matchedAccountOwners = Array.from(
+    new Set([...matchedByAccountsLocal, ...matchedByAccountsPrisma])
+  );
+
+  if (matchedAccountOwners.length > 1) {
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
+    store.addOAuthAttempt({
+      correlationId: tx.correlationId,
+      userId: tx.userId || params.fallbackUserId,
+      action: tx.action,
+      stage: 'FAILED',
+      success: false,
+      errorCode: 'ACCOUNT_OWNERSHIP_CONFLICT',
+      errorMessage: 'Deriv accounts returned from OAuth map to multiple Quantis profiles.',
+      redirectUri: tx.redirectUri,
+      createdAt: new Date().toISOString(),
+    });
+    throw new DerivOAuthFlowError(
+      'ACCOUNT_OWNERSHIP_CONFLICT',
+      tx.correlationId,
+      'Deriv trading accounts are linked across multiple Quantis accounts. Contact support to resolve ownership.'
+    );
+  }
+
+  const initiatedUserId = tx.userId || params.fallbackUserId;
+  if (
+    initiatedUserId &&
+    matchedAccountOwners.length === 1 &&
+    matchedAccountOwners[0] !== initiatedUserId
+  ) {
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
+    store.addOAuthAttempt({
+      correlationId: tx.correlationId,
+      userId: initiatedUserId,
+      action: tx.action,
+      stage: 'FAILED',
+      success: false,
+      errorCode: 'ACCOUNT_OWNERSHIP_CONFLICT',
+      errorMessage: 'Returned Deriv accounts are already linked to another Quantis profile.',
+      redirectUri: tx.redirectUri,
+      createdAt: new Date().toISOString(),
+    });
+    throw new DerivOAuthFlowError(
+      'ACCOUNT_OWNERSHIP_CONFLICT',
+      tx.correlationId,
+      'These Deriv trading accounts belong to another Quantis user.'
+    );
+  }
+
+  let matchedBySubUser = idClaims.sub ? await store.findUserByDerivSubAsync(idClaims.sub) : undefined;
+  if (
+    matchedBySubUser &&
+    ((initiatedUserId && matchedBySubUser.id !== initiatedUserId) ||
+      (matchedAccountOwners.length === 1 && matchedAccountOwners[0] !== matchedBySubUser.id))
+  ) {
+    await store.completeOAuthTransactionAsync(stateHash, { status: 'FAILED' });
+    throw new DerivOAuthFlowError(
+      'ACCOUNT_OWNERSHIP_CONFLICT',
+      tx.correlationId,
+      'Deriv identity conflict detected across Quantis profiles.'
+    );
+  }
+
+  let targetUserId = initiatedUserId || matchedBySubUser?.id || matchedAccountOwners[0];
+  let user = targetUserId ? store.findUserById(targetUserId) : undefined;
+  if (!user && targetUserId) {
+    await hydrateUserFromPrisma(targetUserId);
+    user = store.findUserById(targetUserId);
+  }
+  let isNewUser = false;
+
+  const previousActiveLoginId = user ? store.getDerivConnection(user.id)?.activeLoginId : undefined;
   const sortedAccounts = [...accounts].sort((a, b) => {
     if (a.accountType === 'real' && b.accountType !== 'real') return -1;
     if (b.accountType === 'real' && a.accountType !== 'real') return 1;
@@ -898,46 +980,19 @@ export async function exchangeDerivAuthorizationCode(params: {
     return 0;
   });
 
+  const restoredPrev = previousActiveLoginId
+    ? sortedAccounts.find((a) => a.loginId === previousActiveLoginId && a.status !== 'DISABLED')
+    : undefined;
   const preferred =
+    restoredPrev ||
     sortedAccounts.find((a) => a.accountType === 'real' && a.status === 'ACTIVE') ||
     sortedAccounts.find((a) => a.accountType === 'real') ||
+    sortedAccounts.find((a) => a.accountType === 'demo' && a.status === 'ACTIVE') ||
     sortedAccounts[0];
   const mappedAccounts = sortedAccounts.map((a) => ({
     ...a,
     isActive: a.loginId === preferred.loginId,
   }));
-  const allLoginIds = mappedAccounts.map((a) => a.loginId);
-  const adminMatched = isDerivUserAdmin(allLoginIds);
-
-  // Match authenticated QUANTIS user -> derivSub -> overlapping Deriv account_id -> new Profile
-  let targetUserId = tx.userId || params.fallbackUserId;
-  let user = targetUserId ? store.findUserById(targetUserId) : undefined;
-  if (!user && targetUserId) {
-    await hydrateUserFromPrisma(targetUserId);
-    user = store.findUserById(targetUserId);
-  }
-  let isNewUser = false;
-
-  if (!user && idClaims.sub) {
-    const matchedBySub = await store.findUserByDerivSubAsync(idClaims.sub);
-    if (matchedBySub) {
-      user = matchedBySub;
-      targetUserId = matchedBySub.id;
-    }
-  }
-
-  if (!user) {
-    const matchedUserId =
-      store.findUserIdByDerivAccounts(allLoginIds) ||
-      (await findUserIdByDerivAccountsInPrisma(allLoginIds));
-    if (matchedUserId) {
-      await hydrateUserFromPrisma(matchedUserId);
-      user = store.findUserById(matchedUserId);
-      targetUserId = matchedUserId;
-    }
-  }
-
-  const displayName = nicknameResult.nickname || idClaims.name || preferred.loginId;
 
   if (!user) {
     isNewUser = true;
@@ -945,14 +1000,15 @@ export async function exchangeDerivAuthorizationCode(params: {
     const newId = generateId('usr');
     const role: UserRole = adminMatched ? 'SUPER_ADMIN' : 'USER';
 
+    // Never store or fabricate fullName/email/country from Deriv OAuth
     user = await store.upsertUserAsync({
       id: newId,
       derivSub: idClaims.sub ?? null,
-      email: idClaims.email ?? null,
-      fullName: displayName,
+      email: null,
+      fullName: null,
       role,
       status: 'ACTIVE',
-      country: idClaims.country ?? null,
+      country: null,
       createdAt: now,
       updatedAt: now,
       lastLoginAt: now,
@@ -978,9 +1034,9 @@ export async function exchangeDerivAuthorizationCode(params: {
     user = await store.upsertUserAsync({
       ...user,
       derivSub: user.derivSub || idClaims.sub || null,
-      email: cleanedExistingEmail || idClaims.email || null,
-      fullName: nicknameResult.nickname || idClaims.name || cleanedExistingName || preferred.loginId,
-      country: cleanedExistingCountry || idClaims.country || null,
+      email: cleanedExistingEmail,
+      fullName: cleanedExistingName,
+      country: cleanedExistingCountry,
       role: nextRole,
       lastLoginAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -998,7 +1054,7 @@ export async function exchangeDerivAuthorizationCode(params: {
     : null;
 
   const scopes = tokenJson.scope
-    ? resolveDerivOAuthScopes(tokenJson.scope, { allowApplicationRead: true }).scopes
+    ? resolveDerivOAuthScopes(tokenJson.scope, { allowApplicationRead: false }).scopes
     : cfg.scopeList;
 
   store.setDerivConnection({
@@ -1019,7 +1075,7 @@ export async function exchangeDerivAuthorizationCode(params: {
 
   await syncDerivToPrisma(targetUserId);
 
-  // Rotate any prior session and create a fresh Postgres-backed opaque session capped by Deriv expires_in
+  // Rotate any prior session; store SHA-256 hash in Session.id and send opaque raw token only in cookie
   if (params.existingSessionId) {
     await store.revokeSessionAsync(params.existingSessionId);
   }
@@ -1029,8 +1085,10 @@ export async function exchangeDerivAuthorizationCode(params: {
     ? Math.min(maxSessionTtlMs, Math.max(60_000, expiresInSeconds * 1000))
     : 12 * 60 * 60 * 1000;
 
+  const rawSessionToken = generateOpaqueToken(32);
+  const sidHash = sha256Hex(rawSessionToken);
   const session: StoredSession = {
-    id: generateOpaqueToken(32),
+    id: sidHash,
     userId: targetUserId,
     csrfToken: generateOpaqueToken(24),
     createdAt: new Date(nowMs).toISOString(),
@@ -1044,19 +1102,23 @@ export async function exchangeDerivAuthorizationCode(params: {
 
   await store.completeOAuthTransactionAsync(stateHash, {
     status: 'SUCCESS',
-    sessionId: session.id,
+    sessionId: sidHash,
     userId: targetUserId,
   });
 
   if (tx.action === 'signup') {
-    store.updateDerivPartnerReferral(targetUserId, {
-      initiatedAt: new Date(tx.createdAt).toISOString(),
-      completedAt: new Date().toISOString(),
-      loginId: preferred.loginId,
-      status: 'CONNECTED',
-      affiliateTokenPresent: Boolean(pickSinglePartnerParam(tx.attribution)),
-      utmCampaign: tx.attribution?.utm_campaign,
-    });
+    store.updateDerivPartnerReferral(
+      targetUserId,
+      {
+        initiatedAt: new Date(tx.createdAt).toISOString(),
+        completedAt: new Date().toISOString(),
+        loginId: preferred.loginId,
+        status: 'CONNECTED',
+        affiliateTokenPresent: Boolean(pickSinglePartnerParam(tx.attribution, cfg.affiliateParamName)),
+        utmCampaign: tx.attribution?.utm_campaign,
+      },
+      { signupInitiatedOnQuantis: true }
+    );
   }
 
   store.addOAuthAttempt({
@@ -1089,6 +1151,7 @@ export async function exchangeDerivAuthorizationCode(params: {
     userId: targetUserId,
     user,
     session,
+    rawSessionToken,
     isNewUser,
     action: tx.action,
     destination: tx.destination,
@@ -1398,6 +1461,7 @@ export function getSafeDerivConnection(userId: string, requestOrigin?: string): 
     accountType: active?.accountType ?? null,
     currency: active?.currency ?? null,
     balance: active?.balance ?? null,
+    balanceAsOf: active?.lastSyncedAt || conn.lastSyncedAt || null,
     scopes: conn.scopes,
     accounts: conn.accounts,
     lastSyncedAt: conn.lastSyncedAt,

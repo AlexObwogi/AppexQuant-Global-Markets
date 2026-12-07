@@ -15,7 +15,7 @@ import {
 } from '../../components/ui/Primitives.tsx';
 
 export function ConnectionsPage() {
-  const { deriv, startDerivOAuth, switchDerivAccount, syncDeriv, reauthorizeDeriv, disconnectDeriv } = useAuth();
+  const { deriv, balanceFeedStatus, balanceAsOf, startDerivOAuth, switchDerivAccount, syncDeriv, reauthorizeDeriv, disconnectDeriv } = useAuth();
   const { gateway: marketGateway } = useMarket();
   const [oauthConfigured, setOauthConfigured] = useState(true);
   const [oauthMeta, setOauthMeta] = useState<{
@@ -155,7 +155,7 @@ export function ConnectionsPage() {
           {[
             { label: 'OAuth 2.0 PKCE', state: deriv.subsystems?.oauth || deriv.status },
             { label: 'Account Discovery', state: deriv.subsystems?.accountDiscovery || 'DISCONNECTED' },
-            { label: 'Execution OTP Socket', state: deriv.subsystems?.executionSocket || 'DISCONNECTED' },
+            { label: 'Balance OTP Socket', state: balanceFeedStatus.toUpperCase() },
             {
               label: 'Live Market Feed',
               state:
@@ -173,6 +173,11 @@ export function ConnectionsPage() {
             </div>
           ))}
         </div>
+        {balanceAsOf && (
+          <div className="text-[11px] font-mono text-[#6B7280]">
+            Last Balance Timestamp: {new Date(balanceAsOf).toLocaleString()} ({balanceFeedStatus})
+          </div>
+        )}
 
         {deriv.lastError && (
           <div className="rounded-lg border border-[#EF4444]/30 bg-[#EF4444]/5 p-3 text-xs text-[#EF4444]">
@@ -381,7 +386,7 @@ export function BillingPage() {
 }
 
 export function SettingsPage() {
-  const { user, preferences, refreshMe, logout } = useAuth();
+  const { user, deriv, preferences, refreshMe, logout } = useAuth();
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [country, setCountry] = useState(user?.country || '');
   const [quietHoursEnabled, setQuietHoursEnabled] = useState(Boolean(preferences?.quietHoursEnabled));
@@ -469,8 +474,8 @@ export function SettingsPage() {
             <span>{user?.derivSub || 'Unavailable'}</span>
           </div>
           <div>
-            <span className="text-[#6B7280]">Deriv Email: </span>
-            <span>{user?.email || 'Unavailable'}</span>
+            <span className="text-[#6B7280]">Active Account ID: </span>
+            <span>{deriv.activeLoginId || 'Not connected'}</span>
           </div>
         </div>
         <div className="flex items-center justify-between">

@@ -59,7 +59,7 @@ export function HomePage() {
                     }}
                     className="inline-flex items-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-5 py-3 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors cursor-pointer"
                   >
-                    Continue with Deriv
+                    Log in
                     <ArrowRight className="w-4 h-4" />
                   </button>
                   <button
@@ -69,7 +69,7 @@ export function HomePage() {
                     }}
                     className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#12161C] hover:border-[#00B894] px-5 py-3 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer"
                   >
-                    Create Deriv Account
+                    Sign up
                   </button>
                 </>
               )}
@@ -80,6 +80,11 @@ export function HomePage() {
                 Explore Live Markets
               </Link>
             </div>
+            {!user && (
+              <p className="mt-3 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                Trading accounts and settlement are provided by Deriv. Derivatives trading involves substantial risk of loss.
+              </p>
+            )}
           </div>
 
           <div className="lg:col-span-5">

@@ -63,7 +63,7 @@ export function PublicLayout() {
                   to="/register"
                   className="rounded-lg bg-[#00B894] hover:bg-[#00A383] px-3 py-1.5 sm:px-3.5 sm:py-2 text-xs sm:text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors whitespace-nowrap"
                 >
-                  Get started
+                  Sign up
                 </Link>
               </>
             )}

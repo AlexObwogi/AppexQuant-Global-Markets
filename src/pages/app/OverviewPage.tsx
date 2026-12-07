@@ -49,7 +49,7 @@ const ONBOARDING_STEPS = [
 const DEFAULT_WIDGETS = ['briefing', 'onboarding', 'snapshot', 'bots'];
 
 export function OverviewPage() {
-  const { user, deriv, subscription, preferences, refreshMe } = useAuth();
+  const { user, deriv, balanceFeedStatus, balanceAsOf, subscription, preferences, refreshMe } = useAuth();
   const { ticks, symbols, subscribeMany } = useMarket();
   const [bots, setBots] = useState<BotRecord[]>([]);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
@@ -127,12 +127,12 @@ export function OverviewPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">
-            Welcome, {user?.fullName || deriv.activeLoginId || user?.email || 'QUANTIS Account'}
+            {deriv.activeLoginId ? `Account ${deriv.activeLoginId}` : user?.fullName || 'QUANTIS Workspace'}
           </h1>
           <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF]">
             {subscription?.entitlements.name || 'Free'} Plan ·{' '}
             {deriv.connected
-              ? `Connected to ${deriv.activeLoginId} (${deriv.accountType ? deriv.accountType.toUpperCase() : 'UNKNOWN'})`
+              ? `Connected to ${deriv.activeLoginId} (${deriv.accountType ? deriv.accountType.toUpperCase() : 'UNKNOWN'}) · Balance Feed: ${balanceFeedStatus}`
               : 'Connect Deriv to activate live execution'}
           </p>
         </div>
@@ -229,7 +229,7 @@ export function OverviewPage() {
           }
           subValue={
             deriv.connected
-              ? `${deriv.accountType ? deriv.accountType.toUpperCase() : 'UNKNOWN'} · ${deriv.activeLoginId}`
+              ? `${deriv.accountType ? deriv.accountType.toUpperCase() : 'UNKNOWN'} · ${deriv.activeLoginId} · ${balanceFeedStatus}${balanceAsOf ? ` (${new Date(balanceAsOf).toLocaleTimeString()})` : ''}`
               : 'Deriv OAuth pending'
           }
         />

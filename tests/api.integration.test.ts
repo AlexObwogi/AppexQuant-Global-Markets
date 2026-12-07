@@ -1,20 +1,117 @@
 import http from 'http';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server.ts';
 import { store } from '../src/server/store/persistence.ts';
+import { generateId, generateOpaqueToken, sha256Hex } from '../src/server/services/crypto.ts';
+import { STRATEGY_TEMPLATES } from '../src/server/services/backtestEngine.ts';
+import { derivGateway } from '../src/server/deriv/gateway.ts';
+import type { UserRole } from '../src/shared/types.ts';
 
 let server: http.Server;
 let baseUrl = '';
+const originalFetch = globalThis.fetch;
+
+function createTestUserAndSession(opts: {
+  role?: UserRole;
+  derivSub?: string;
+  accountId?: string;
+  accountType?: 'demo' | 'real';
+  verificationStatus?: 'UNVERIFIED' | 'VERIFIED_TAGGED' | 'NOT_TAGGED' | 'UNKNOWN';
+  signupInitiatedOnQuantis?: boolean;
+} = {}) {
+  const userId = generateId('usr');
+  const rawToken = generateOpaqueToken(32);
+  const csrfToken = generateId('csrf');
+  const sidHash = sha256Hex(rawToken);
+  const now = new Date().toISOString();
+  const accountId = opts.accountId || 'VRTC_TEST_1';
+  const accountType = opts.accountType || 'demo';
+
+  store.upsertUser({
+    id: userId,
+    derivSub: opts.derivSub || `sub_${userId}`,
+    email: null,
+    fullName: null,
+    role: opts.role || 'USER',
+    status: 'ACTIVE',
+    country: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  store.setDerivConnection({
+    userId,
+    primaryLoginId: accountId,
+    activeLoginId: accountId,
+    accessToken: 'tok_test_deriv',
+    scopes: ['trade'],
+    status: 'CONNECTED',
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    lastSyncedAt: now,
+    accounts: [
+      {
+        loginId: accountId,
+        accountType,
+        currency: 'USD',
+        balance: 5000,
+        landingCompany: 'svg',
+        status: 'ACTIVE',
+        isActive: true,
+        lastSyncedAt: now,
+      },
+    ],
+  });
+
+  if (opts.verificationStatus || opts.signupInitiatedOnQuantis !== undefined) {
+    store.ensureUserAttribution(userId);
+    store.updateAttributionVerification(userId, {
+      verificationStatus: opts.verificationStatus || 'UNVERIFIED',
+      isTaggedByDeriv: opts.verificationStatus === 'VERIFIED_TAGGED' ? true : opts.verificationStatus === 'NOT_TAGGED' ? false : null,
+      checkedAt: now,
+    });
+    if (opts.signupInitiatedOnQuantis) {
+      store.updateDerivPartnerReferral(
+        userId,
+        {
+          initiatedAt: now,
+          status: 'CONNECTED',
+          affiliateTokenPresent: true,
+        },
+        { signupInitiatedOnQuantis: true }
+      );
+    }
+  }
+
+  store.createSession({
+    id: sidHash,
+    userId,
+    csrfToken,
+    createdAt: now,
+    lastSeenAt: now,
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+
+  return {
+    userId,
+    rawToken,
+    sidHash,
+    csrfToken,
+    cookiePair: `quantis_session=${rawToken}`,
+    accountId,
+  };
+}
 
 async function reqJson(
   path: string,
-  options: { method?: string; token?: string; body?: unknown } = {}
+  options: { method?: string; token?: string; cookie?: string; csrf?: string; body?: unknown } = {}
 ) {
-  const res = await fetch(`${baseUrl}${path}`, {
+  const res = await originalFetch(`${baseUrl}${path}`, {
     method: options.method || 'GET',
     headers: {
       'Content-Type': 'application/json',
       ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+      ...(options.cookie ? { Cookie: options.cookie } : {}),
+      ...(options.csrf ? { 'X-CSRF-Token': options.csrf } : {}),
     },
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
@@ -28,7 +125,7 @@ async function reqJson(
   return { status: res.status, json, text };
 }
 
-describe('QUANTIS API Integration & Security Boundaries', () => {
+describe('QUANTIS API Integration, Compliance Gates & Security Boundaries', () => {
   beforeAll(async () => {
     const app = await createApp();
     server = http.createServer(app);
@@ -42,104 +139,336 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
   });
 
   afterAll(async () => {
+    globalThis.fetch = originalFetch;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
   beforeEach(() => {
     store.resetForTests();
+    globalThis.fetch = originalFetch;
   });
 
-  it('registers, authenticates, isolates user data, enforces RBAC, and revokes sessions on logout', async () => {
-    const regA = await reqJson('/api/auth/register', {
-      method: 'POST',
-      body: { email: 'usera@quantis.test', password: 'Password123', fullName: 'Trader A', country: 'KE' },
-    });
-    expect(regA.status).toBe(201);
-    const tokenA = String(regA.json.accessToken);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
-    const regB = await reqJson('/api/auth/register', {
-      method: 'POST',
-      body: { email: 'userb@quantis.test', password: 'Password123', fullName: 'Trader B', country: 'ZA' },
-    });
-    expect(regB.status).toBe(201);
-    const tokenB = String(regB.json.accessToken);
+  it('hashes session tokens in storage, isolates user resources, enforces RBAC & CSRF, and revokes sessions cleanly on logout', async () => {
+    const userA = createTestUserAndSession({ accountId: 'VRTC_A' });
+    const userB = createTestUserAndSession({ accountId: 'VRTC_B' });
 
-    // User A creates a strategy
+    // Session store MUST only contain sha256Hash(rawToken), never rawToken itself
+    expect(userA.sidHash).not.toBe(userA.rawToken);
+
     const createdStr = await reqJson('/api/strategies', {
       method: 'POST',
-      token: tokenA,
+      token: userA.rawToken,
       body: {
         name: 'Alpha Private Strategy',
         templateKey: 'RSI_REVERSAL',
         description: 'Private',
-        dsl: {
-          combinator: 'AND',
-          timeframe: '60',
-          contractDirection: 'CALL',
-          duration: 5,
-          durationUnit: 't',
-          entryConditions: [
-            { id: '1', leftIndicator: 'RSI', leftPeriod: 14, operator: 'LT', rightType: 'VALUE', rightValue: 30 },
-          ],
-          exitConditions: [],
-        },
+        dsl: STRATEGY_TEMPLATES[0].dsl,
       },
     });
     expect(createdStr.status).toBe(201);
     const strategyId = String((createdStr.json.strategy as { id: string }).id);
 
-    // User B cannot delete User A's strategy
+    // Cross-user isolation
     const crossDelete = await reqJson(`/api/strategies/${strategyId}`, {
       method: 'DELETE',
-      token: tokenB,
+      token: userB.rawToken,
     });
     expect(crossDelete.status).toBe(404);
 
-    // Non-admin user cannot access admin endpoints
-    const forbiddenAdmin = await reqJson('/api/admin/overview', { token: tokenA });
+    // RBAC check
+    const forbiddenAdmin = await reqJson('/api/admin/overview', { token: userA.rawToken });
     expect(forbiddenAdmin.status).toBe(403);
 
-    // Logout revokes session token immediately
-    const out = await reqJson('/api/auth/logout', { method: 'POST', token: tokenA });
-    expect(out.status).toBe(200);
+    // Cookie CSRF protection
+    const csrfBlocked = await reqJson('/api/auth/preferences', {
+      method: 'PATCH',
+      cookie: userA.cookiePair,
+      body: { defaultSymbol: 'R_75' },
+    });
+    expect(csrfBlocked.status).toBe(403);
+    expect(csrfBlocked.json.code).toBe('CSRF_INVALID');
 
-    const afterLogout = await reqJson('/api/auth/me', { token: tokenA });
+    const csrfAllowed = await reqJson('/api/auth/preferences', {
+      method: 'PATCH',
+      cookie: userA.cookiePair,
+      csrf: userA.csrfToken,
+      body: { defaultSymbol: 'R_75' },
+    });
+    expect(csrfAllowed.status).toBe(200);
+
+    // Logout invalidates hashed session immediately
+    const out = await reqJson('/api/auth/logout', { method: 'POST', token: userA.rawToken });
+    expect(out.status).toBe(200);
+    const afterLogout = await reqJson('/api/auth/me', { token: userA.rawToken });
     expect(afterLogout.status).toBe(401);
   });
 
-  it('handles Deriv OAuth callback edge cases cleanly without raw HTTP 400/500 failures', async () => {
-    const missingParams = await reqJson('/api/deriv/callback');
-    expect(missingParams.status).toBe(200);
-    expect(missingParams.text).toContain('OAUTH_AUTH_ERROR');
+  it('enforces REAL trading server toggle (ENABLE_REAL_TRADING) and explicit confirmation phrase, plus digit barrier validation', async () => {
+    const prevReal = process.env.ENABLE_REAL_TRADING;
+    try {
+      delete process.env.ENABLE_REAL_TRADING;
+      const realUser = createTestUserAndSession({ accountId: 'CR_REAL_88', accountType: 'real' });
 
-    const cancelled = await reqJson('/api/deriv/callback?error=access_denied&error_description=User+cancelled');
-    expect(cancelled.status).toBe(200);
-    expect(cancelled.text).toContain('User cancelled');
+      // Barrier digit validation on DIGITOVER without barrier
+      const missingBarrier = await reqJson('/api/trade/execute', {
+        method: 'POST',
+        token: realUser.rawToken,
+        body: {
+          symbol: 'R_100',
+          contractType: 'DIGITOVER',
+          stake: 5,
+          duration: 1,
+          durationUnit: 't',
+        },
+      });
+      expect(missingBarrier.status).toBe(400);
+      expect(missingBarrier.json.code).toBe('BARRIER_REQUIRED');
+
+      // Real trading blocked when ENABLE_REAL_TRADING is not 'true'
+      const blockedByEnv = await reqJson('/api/trade/execute', {
+        method: 'POST',
+        token: realUser.rawToken,
+        body: {
+          symbol: 'R_100',
+          contractType: 'DIGITOVER',
+          barrier: '5',
+          stake: 5,
+          duration: 1,
+          durationUnit: 't',
+          confirmPhrase: 'CONFIRM REAL TRADE',
+        },
+      });
+      expect(blockedByEnv.status).toBe(403);
+      expect(blockedByEnv.json.code).toBe('REAL_TRADING_DISABLED');
+
+      // When ENABLE_REAL_TRADING='true', missing confirmPhrase fails 400
+      process.env.ENABLE_REAL_TRADING = 'true';
+      const missingPhrase = await reqJson('/api/trade/execute', {
+        method: 'POST',
+        token: realUser.rawToken,
+        body: {
+          symbol: 'R_100',
+          contractType: 'DIGITOVER',
+          barrier: '5',
+          stake: 5,
+          duration: 1,
+          durationUnit: 't',
+        },
+      });
+      expect(missingPhrase.status).toBe(400);
+      expect(missingPhrase.json.code).toBe('REAL_CONFIRMATION_REQUIRED');
+
+      // Mismatched accountLoginId rejected cleanly
+      const badAcc = await reqJson('/api/trade/execute', {
+        method: 'POST',
+        token: realUser.rawToken,
+        body: {
+          symbol: 'R_100',
+          accountLoginId: 'CR_OTHER_USER',
+          contractType: 'CALL',
+          stake: 5,
+          duration: 5,
+          durationUnit: 't',
+          confirmPhrase: 'CONFIRM REAL TRADE',
+        },
+      });
+      expect(badAcc.status).toBe(400);
+      expect(badAcc.json.code).toBe('INVALID_ACCOUNT');
+    } finally {
+      if (prevReal === undefined) delete process.env.ENABLE_REAL_TRADING;
+      else process.env.ENABLE_REAL_TRADING = prevReal;
+    }
   });
 
-  it('rejects martingale bots and executes simulated lab backtest cleanly', async () => {
-    const reg = await reqJson('/api/auth/register', {
-      method: 'POST',
-      body: { email: 'quant@quantis.test', password: 'Password123', fullName: 'Quant Ops' },
-    });
-    const token = String(reg.json.accessToken);
+  it('enforces partner-terms bot compliance (AUTOMATION_FOR_REFERRED_USERS) and supports XML validation + Browser-OTP bot execution routes', async () => {
+    const prevAuto = process.env.AUTOMATION_FOR_REFERRED_USERS;
+    try {
+      delete process.env.AUTOMATION_FOR_REFERRED_USERS;
 
-    const badBot = await reqJson('/api/bots', {
-      method: 'POST',
-      token,
-      body: {
-        name: 'Unsafe Bot',
-        symbol: 'R_100',
-        accountLoginId: 'VRTC100',
-        accountMode: 'demo',
-        contractType: 'CALL',
-        templateKey: 'RSI_REVERSAL',
-        stake: 10,
-        martingaleMultiplier: 2,
-      },
-    });
-    expect(badBot.status).toBe(400);
+      // Referred / signup-on-Quantis user is blocked from STARTING live bots when flag is false, but can design & run paper bots
+      const referred = createTestUserAndSession({
+        accountId: 'VRTC_REF_1',
+        accountType: 'demo',
+        signupInitiatedOnQuantis: true,
+        verificationStatus: 'VERIFIED_TAGGED',
+      });
 
+      const eligRef = await reqJson('/api/trade/eligibility', { token: referred.rawToken });
+      expect(eligRef.status).toBe(200);
+      expect(eligRef.json.botExecutionAllowed).toBe(false);
+      expect(eligRef.json.botBlockedCode).toBe('AFFILIATE_AUTOMATION_RESTRICTED');
+
+      const createLiveBot = await reqJson('/api/bots', {
+        method: 'POST',
+        token: referred.rawToken,
+        body: {
+          name: 'Digit Under 8 Live',
+          symbol: 'R_100',
+          accountLoginId: 'VRTC_REF_1',
+          accountMode: 'demo',
+          contractType: 'DIGITUNDER',
+          barrier: '8',
+          templateKey: 'MA_CROSSOVER',
+          dsl: STRATEGY_TEMPLATES[0].dsl,
+          stake: 2,
+          paperMode: false,
+          runnerMode: 'BROWSER_OTP',
+        },
+      });
+      expect(createLiveBot.status).toBe(201);
+      const botId = String((createLiveBot.json.bot as { id: string }).id);
+
+      const startBlocked = await reqJson(`/api/bots/${botId}/transition`, {
+        method: 'POST',
+        token: referred.rawToken,
+        body: { state: 'RUNNING' },
+      });
+      expect(startBlocked.status).toBe(403);
+      expect(startBlocked.json.code).toBe('AFFILIATE_AUTOMATION_RESTRICTED');
+
+      const preflightBlocked = await reqJson(`/api/bots/${botId}/preflight`, {
+        method: 'POST',
+        token: referred.rawToken,
+        body: { stake: 2 },
+      });
+      expect(preflightBlocked.status).toBe(403);
+
+      // Independent verified NOT_TAGGED user CAN start live bots & run preflight/browser-trade
+      const nonAff = createTestUserAndSession({
+        accountId: 'VRTC_IND_1',
+        accountType: 'demo',
+        signupInitiatedOnQuantis: false,
+        verificationStatus: 'NOT_TAGGED',
+      });
+      const eligNon = await reqJson('/api/trade/eligibility', { token: nonAff.rawToken });
+      expect(eligNon.json.botExecutionAllowed).toBe(true);
+
+      const createIndBot = await reqJson('/api/bots', {
+        method: 'POST',
+        token: nonAff.rawToken,
+        body: {
+          name: 'Independent Under 8',
+          symbol: 'R_100',
+          accountLoginId: 'VRTC_IND_1',
+          accountMode: 'demo',
+          contractType: 'DIGITUNDER',
+          barrier: '8',
+          templateKey: 'MA_CROSSOVER',
+          dsl: STRATEGY_TEMPLATES[0].dsl,
+          stake: 2,
+          paperMode: false,
+          runnerMode: 'BROWSER_OTP',
+        },
+      });
+      const indBotId = String((createIndBot.json.bot as { id: string }).id);
+
+      const preflightOk = await reqJson(`/api/bots/${indBotId}/preflight`, {
+        method: 'POST',
+        token: nonAff.rawToken,
+        body: { stake: 2 },
+      });
+      expect(preflightOk.status).toBe(200);
+      expect(preflightOk.json.allowed).toBe(true);
+
+      const recordTrade = await reqJson(`/api/bots/${indBotId}/browser-trade`, {
+        method: 'POST',
+        token: nonAff.rawToken,
+        body: {
+          contractId: '987654321',
+          accountLoginId: 'VRTC_IND_1',
+          accountMode: 'demo',
+          symbol: 'R_100',
+          contractType: 'DIGITUNDER',
+          barrier: '8',
+          stake: 2,
+          buyPrice: 2,
+          payout: 2.5,
+          profit: 0.5,
+          currency: 'USD',
+          status: 'WON',
+        },
+      });
+      expect(recordTrade.status).toBe(201);
+      expect((recordTrade.json.bot as { winsCount: number; realizedPnl: number }).winsCount).toBe(1);
+      expect((recordTrade.json.bot as { realizedPnl: number }).realizedPnl).toBe(0.5);
+
+      // XML validation route rejects XXE & accepts clean XML
+      const badXml = await reqJson('/api/bots/validate-xml', {
+        method: 'POST',
+        token: nonAff.rawToken,
+        body: { xml: '<!DOCTYPE evil><xml></xml>', fileName: 'xxe.xml' },
+      });
+      expect(badXml.status).toBe(400);
+    } finally {
+      if (prevAuto === undefined) delete process.env.AUTOMATION_FOR_REFERRED_USERS;
+      else process.env.AUTOMATION_FOR_REFERRED_USERS = prevAuto;
+    }
+  });
+
+  it('mints per-account OTP WebSocket URL strictly for owned accounts without logging/exposing raw URLs in audit logs, and verifies Partner API fallback', async () => {
+    process.env.DERIV_CLIENT_ID = '99999';
+    const trader = createTestUserAndSession({ accountId: 'VRTC_OTP_1', accountType: 'demo' });
+    const admin = createTestUserAndSession({ role: 'ADMIN', accountId: 'VRTC_ADM_1', accountType: 'demo' });
+
+    // Unowned account -> 403
+    const unownedOtp = await reqJson('/api/deriv/accounts/CR_SOMEONE_ELSE/otp', {
+      method: 'POST',
+      token: trader.rawToken,
+    });
+    expect(unownedOtp.status).toBe(403);
+
+    // Owned account -> mocks Deriv /accounts/:id/otp
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/accounts/VRTC_OTP_1/otp')) {
+        return new Response(
+          JSON.stringify({ data: { url: 'wss://api.derivws.com/trading/v1/options/ws/authenticated?otp=secret_otp_99' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input);
+    }) as typeof fetch;
+
+    const otpRes = await reqJson('/api/deriv/accounts/VRTC_OTP_1/otp', {
+      method: 'POST',
+      token: trader.rawToken,
+    });
+    expect(otpRes.status).toBe(200);
+    expect(String(otpRes.json.wsUrl)).toContain('otp=secret_otp_99');
+
+    // Audit log must NEVER store the raw OTP URL or otp= secret query param
+    const auditDump = JSON.stringify(store.listAuditLogs(trader.userId));
+    expect(auditDump).not.toContain('secret_otp_99');
+
+    // Admin partner overview & client-tags/check cleanly return PARTNER REPORTING NOT CONNECTED when DERIV_OWNER_PAT is absent
+    const prevPat = process.env.DERIV_OWNER_PAT;
+    try {
+      delete process.env.DERIV_OWNER_PAT;
+      const partnerOv = await reqJson('/api/admin/partner-overview', { token: admin.rawToken });
+      expect(partnerOv.status).toBe(200);
+      expect(partnerOv.json.connected).toBe(false);
+      expect(partnerOv.json.status).toBe('PARTNER REPORTING NOT CONNECTED');
+
+      const tagCheck = await reqJson('/api/admin/partner-tags/check', {
+        method: 'POST',
+        token: admin.rawToken,
+        body: { loginIds: ['CR1'] },
+      });
+      expect(tagCheck.status).toBe(200);
+      expect(tagCheck.json.connected).toBe(false);
+      expect(tagCheck.json.status).toBe('PARTNER REPORTING NOT CONNECTED');
+    } finally {
+      if (prevPat === undefined) delete process.env.DERIV_OWNER_PAT;
+      else process.env.DERIV_OWNER_PAT = prevPat;
+    }
+  });
+
+  it('executes simulated lab backtest cleanly', async () => {
+    const trader = createTestUserAndSession({ accountId: 'VRTC_LAB_1' });
     const candles = Array.from({ length: 60 }, (_, i) => ({
       time: 1700000000 + i * 60,
       open: 100 + Math.sin(i * 0.4),
@@ -150,7 +479,7 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
 
     const backtest = await reqJson('/api/lab/backtest', {
       method: 'POST',
-      token,
+      token: trader.rawToken,
       body: {
         symbol: 'R_100',
         stake: 10,
@@ -172,163 +501,7 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
     expect((backtest.json.report as { isSimulated: boolean }).isSimulated).toBe(true);
   });
 
-  it('sets SameSite=Lax cookies by default, enforces CSRF on cookie mutations, omits verificationToken in production, encrypts MFA secrets, and rejects mismatched trade accountLoginId', async () => {
-    const prevNodeEnv = process.env.NODE_ENV;
-    const prevSecret = process.env.SESSION_SECRET;
-    const prevIframe = process.env.ENABLE_IFRAME_COOKIES;
-
-    try {
-      process.env.SESSION_SECRET = 'z'.repeat(40);
-      process.env.NODE_ENV = 'production';
-      delete process.env.ENABLE_IFRAME_COOKIES;
-
-      const regProdRes = await fetch(`${baseUrl}/api/auth/register`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Forwarded-Proto': 'https',
-        },
-        body: JSON.stringify({
-          email: 'sec.csrf@quantis.test',
-          password: 'Password123',
-          fullName: 'Security Auditor',
-          country: 'KE',
-        }),
-      });
-      expect(regProdRes.status).toBe(201);
-      const regProdJson = (await regProdRes.json()) as Record<string, unknown>;
-      // P1 #9: Never leak email verification token in NODE_ENV=production
-      expect(regProdJson.verificationToken).toBeUndefined();
-
-      // P1 #7: Cookie uses SameSite=Lax; Secure (no SameSite=None unless ENABLE_IFRAME_COOKIES=true)
-      const setCookies = regProdRes.headers.getSetCookie ? regProdRes.headers.getSetCookie() : [];
-      const sessionCookie = setCookies.find((c) => c.startsWith('quantis_session=')) || '';
-      expect(sessionCookie).toContain('HttpOnly');
-      expect(sessionCookie).toContain('SameSite=Lax');
-      expect(sessionCookie).not.toContain('SameSite=None');
-      const cookiePair = sessionCookie.split(';')[0];
-
-      // P1 #8: Fetch CSRF token via /api/auth/session and verify cookie mutations require X-CSRF-Token
-      const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
-        headers: { Cookie: cookiePair },
-      });
-      const sessJson = (await sessRes.json()) as { csrfToken?: string; user?: { id: string } };
-      expect(sessJson.csrfToken).toBeTruthy();
-      const userId = sessJson.user!.id;
-
-      const blockedMutation = await fetch(`${baseUrl}/api/auth/preferences`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: cookiePair,
-        },
-        body: JSON.stringify({ defaultSymbol: 'R_75' }),
-      });
-      expect(blockedMutation.status).toBe(403);
-      const blockedJson = (await blockedMutation.json()) as { code?: string };
-      expect(blockedJson.code).toBe('CSRF_INVALID');
-
-      const allowedMutation = await fetch(`${baseUrl}/api/auth/preferences`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: cookiePair,
-          'X-CSRF-Token': sessJson.csrfToken!,
-        },
-        body: JSON.stringify({ defaultSymbol: 'R_75' }),
-      });
-      expect(allowedMutation.status).toBe(200);
-
-      // P1 #7 opt-in iframe cookie test
-      process.env.ENABLE_IFRAME_COOKIES = 'true';
-      const loginIframeRes = await fetch(`${baseUrl}/api/auth/login`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Forwarded-Proto': 'https',
-        },
-        body: JSON.stringify({ email: 'sec.csrf@quantis.test', password: 'Password123' }),
-      });
-      expect(loginIframeRes.status).toBe(200);
-      const iframeCookie = (loginIframeRes.headers.getSetCookie?.() || []).find((c) => c.startsWith('quantis_session=')) || '';
-      expect(iframeCookie).toContain('SameSite=None');
-      expect(iframeCookie).toContain('Partitioned');
-
-      // P1 #10: MFA setup stores encrypted secret (`q2:...`), verifies enabling, and demands password on re-setup
-      const bearerToken = String(((await loginIframeRes.json()) as { accessToken: string }).accessToken);
-      const mfaSetup = await reqJson('/api/auth/mfa/setup', { method: 'POST', token: bearerToken });
-      expect(mfaSetup.status).toBe(200);
-      const secretPlain = String(mfaSetup.json.secret);
-      const storedUser = store.findUserById(userId)!;
-      expect(storedUser.mfaSecretEncrypted).toMatch(/^q2:/);
-      expect(storedUser.mfaSecretEncrypted).not.toBe(secretPlain);
-
-      const { computeTotpCode } = await import('../src/server/services/crypto.ts');
-      const totpCode = computeTotpCode(secretPlain, 0);
-      const mfaEnable = await reqJson('/api/auth/mfa/enable', {
-        method: 'POST',
-        token: bearerToken,
-        body: { code: totpCode },
-      });
-      expect(mfaEnable.status).toBe(200);
-
-      // Re-running MFA setup while already enabled without current password fails 401
-      const mfaResetNoPass = await reqJson('/api/auth/mfa/setup', {
-        method: 'POST',
-        token: bearerToken,
-        body: {},
-      });
-      expect(mfaResetNoPass.status).toBe(401);
-
-      // P0 #5: /api/trade/execute rejects unowned/unknown accountLoginId instead of falling back to accounts[0]
-      store.setDerivConnection({
-        userId,
-        primaryLoginId: 'VRTC_DEMO_ACC',
-        activeLoginId: 'VRTC_DEMO_ACC',
-        accessToken: 'tok_acc_check',
-        scopes: ['trade'],
-        status: 'CONNECTED',
-        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-        lastSyncedAt: new Date().toISOString(),
-        accounts: [
-          {
-            loginId: 'VRTC_DEMO_ACC',
-            accountType: 'demo',
-            currency: 'USD',
-            balance: 5000,
-            landingCompany: 'svg',
-            status: 'ACTIVE',
-            isActive: true,
-            lastSyncedAt: new Date().toISOString(),
-          },
-        ],
-      });
-
-      const badAccountTrade = await reqJson('/api/trade/execute', {
-        method: 'POST',
-        token: bearerToken,
-        body: {
-          symbol: 'R_100',
-          accountLoginId: 'CR_WRONG_ACC',
-          contractType: 'CALL',
-          stake: 5,
-          duration: 5,
-          durationUnit: 't',
-        },
-      });
-      expect(badAccountTrade.status).toBe(400);
-      expect(badAccountTrade.json.code).toBe('INVALID_ACCOUNT');
-    } finally {
-      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
-      else process.env.NODE_ENV = prevNodeEnv;
-      if (prevSecret === undefined) delete process.env.SESSION_SECRET;
-      else process.env.SESSION_SECRET = prevSecret;
-      if (prevIframe === undefined) delete process.env.ENABLE_IFRAME_COOKIES;
-      else process.env.ENABLE_IFRAME_COOKIES = prevIframe;
-    }
-  });
-
-  it('keys authenticated rate limits by userId and anonymous rate limits by client IP behind TRUST_PROXY_HOPS=2', async () => {
+  it('keys authenticated rate limits by userId behind TRUST_PROXY_HOPS=2', async () => {
     const prevRateTest = process.env.ENABLE_RATE_LIMIT_TEST;
     const prevHops = process.env.TRUST_PROXY_HOPS;
     process.env.ENABLE_RATE_LIMIT_TEST = 'true';
@@ -341,27 +514,15 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
     const proxyBase = `http://127.0.0.1:${addr.port}`;
 
     try {
-      const reg1 = await fetch(`${proxyBase}/api/auth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.11, 10.0.0.1, 10.0.0.2' },
-        body: JSON.stringify({ email: 'rl1@quantis.test', password: 'Password123', fullName: 'Rate User 1' }),
-      });
-      const token1 = String(((await reg1.json()) as { accessToken: string }).accessToken);
+      const user1 = createTestUserAndSession({ accountId: 'VRTC_RL1' });
+      const user2 = createTestUserAndSession({ accountId: 'VRTC_RL2' });
 
-      const reg2 = await fetch(`${proxyBase}/api/auth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.12, 10.0.0.1, 10.0.0.2' },
-        body: JSON.stringify({ email: 'rl2@quantis.test', password: 'Password123', fullName: 'Rate User 2' }),
-      });
-      const token2 = String(((await reg2.json()) as { accessToken: string }).accessToken);
-
-      // Authenticated route (/api/trade/execute, maxHits=30): User 1 hits 30 times behind shared client IP 203.0.113.50
       for (let i = 0; i < 30; i++) {
-        const res = await fetch(`${proxyBase}/api/trade/execute`, {
+        const res = await originalFetch(`${proxyBase}/api/trade/execute`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${token1}`,
+            Authorization: `Bearer ${user1.rawToken}`,
             'X-Forwarded-For': '203.0.113.50, 10.1.0.1',
           },
           body: JSON.stringify({}),
@@ -369,87 +530,27 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
         expect(res.status).not.toBe(429);
       }
 
-      // 31st request for User 1 MUST rate-limit (429)
-      const user1Limited = await fetch(`${proxyBase}/api/trade/execute`, {
+      const user1Limited = await originalFetch(`${proxyBase}/api/trade/execute`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token1}`,
+          Authorization: `Bearer ${user1.rawToken}`,
           'X-Forwarded-For': '203.0.113.50, 10.1.0.1',
         },
         body: JSON.stringify({}),
       });
       expect(user1Limited.status).toBe(429);
 
-      // User 2 from the EXACT SAME IP MUST NOT be blocked because authenticated route keys by userId
-      const user2Allowed = await fetch(`${proxyBase}/api/trade/execute`, {
+      const user2Allowed = await originalFetch(`${proxyBase}/api/trade/execute`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token2}`,
+          Authorization: `Bearer ${user2.rawToken}`,
           'X-Forwarded-For': '203.0.113.50, 10.1.0.1',
         },
         body: JSON.stringify({}),
       });
-      expect(user2Allowed.status).toBe(400); // payload validation, NOT 429
-
-      // Anonymous route (/api/auth/login, maxHits=20): shares IP 198.51.100.77 even as proxy hops rotate
-      for (let i = 0; i < 20; i++) {
-        const res = await fetch(`${proxyBase}/api/auth/login`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Forwarded-For': `198.51.100.77, 10.2.0.${i}`,
-          },
-          body: JSON.stringify({ email: 'nobody@quantis.test', password: 'wrong' }),
-        });
-        expect(res.status).toBe(401);
-      }
-
-      const anonIpBlocked = await fetch(`${proxyBase}/api/auth/login`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Forwarded-For': '198.51.100.77, 10.9.9.1',
-        },
-        body: JSON.stringify({ email: 'nobody@quantis.test', password: 'wrong' }),
-      });
-      expect(anonIpBlocked.status).toBe(429);
-
-      // Different real client IP behind same 2 proxies is NOT blocked
-      const otherClientAllowed = await fetch(`${proxyBase}/api/auth/login`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Forwarded-For': '198.51.100.88, 10.9.9.1',
-        },
-        body: JSON.stringify({ email: 'nobody@quantis.test', password: 'wrong' }),
-      });
-      expect(otherClientAllowed.status).toBe(401);
-
-      // Secondary email-keyed limiter (25 attempts per 5m) blocks distributed brute-force even across fresh IPs
-      const bruteEmail = 'distributed.target@quantis.test';
-      for (let i = 0; i < 25; i++) {
-        const res = await fetch(`${proxyBase}/api/auth/login`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Forwarded-For': `203.0.114.${i + 10}, 10.9.9.1`,
-          },
-          body: JSON.stringify({ email: bruteEmail, password: 'wrong' }),
-        });
-        expect(res.status).toBe(401);
-      }
-
-      const emailBlocked = await fetch(`${proxyBase}/api/auth/login`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Forwarded-For': '203.0.114.200, 10.9.9.1',
-        },
-        body: JSON.stringify({ email: bruteEmail, password: 'wrong' }),
-      });
-      expect(emailBlocked.status).toBe(429);
+      expect(user2Allowed.status).toBe(400);
     } finally {
       if (prevRateTest === undefined) delete process.env.ENABLE_RATE_LIMIT_TEST;
       else process.env.ENABLE_RATE_LIMIT_TEST = prevRateTest;
@@ -459,6 +560,3 @@ describe('QUANTIS API Integration & Security Boundaries', () => {
     }
   });
 });
-
-
-

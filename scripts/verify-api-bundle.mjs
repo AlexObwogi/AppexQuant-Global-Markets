@@ -60,8 +60,8 @@ const optionalTryCatchExternals = new Set([
   'supports-color',
 ]);
 
-// Strip double-quoted / single-quoted log strings like "ACTION NEEDED: require('iconv-lite')..."
-const scanCode = code.replace(/"[^"\n]*require\([^"\n]*\)[^"\n]*"/g, '""');
+// Strip known iconv-lite diagnostic warning strings mentioning require('iconv-lite').*
+const scanCode = code.replace(/require\(['"]iconv-lite['"]\)\.(?:extendNodeEncodings|undoExtendNodeEncodings)\(\)/g, '');
 
 const foundExternals = new Set();
 const unexpectedExternals = new Set();

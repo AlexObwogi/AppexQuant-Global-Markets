@@ -3,13 +3,9 @@
   "buildCommand": "npm run build:vercel",
   "outputDirectory": "dist",
   "functions": {
-    "api/index.ts": {
+    "api/index.cjs": {
       "maxDuration": 30,
-      "includeFiles": "node_modules/.prisma/client/**"
-    },
-    "api/[...path].ts": {
-      "maxDuration": 30,
-      "includeFiles": "node_modules/.prisma/client/**"
+      "includeFiles": "{api/_bundle.cjs,node_modules/.prisma/client/**}"
     }
   },
   "rewrites": [

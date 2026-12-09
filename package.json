@@ -7,8 +7,8 @@
   "scripts": {
     "dev": "tsx server.ts",
     "worker": "tsx src/server/workers/runWorker.ts",
-    "build": "VITE_DERIV_DEPOSIT_URL=https://home.deriv.com node scripts/check-env.mjs && prisma generate --schema=./src/lib/db/schema.prisma && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --tree-shaking=true --minify-syntax --define:process.env.NODE_ENV='\"production\"' --outfile=server-dist/server.cjs",
-    "build:vercel": "VITE_DERIV_DEPOSIT_URL=https://home.deriv.com node scripts/check-env.mjs && prisma generate --schema=./src/lib/db/schema.prisma && vite build",
+    "build": "VITE_DERIV_DEPOSIT_URL=https://home.deriv.com node scripts/check-env.mjs && prisma generate --schema=./src/lib/db/schema.prisma && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --tree-shaking=true --minify-syntax --define:process.env.NODE_ENV='\"production\"' --outfile=server-dist/server.cjs && esbuild api/_handler.ts --bundle --platform=node --format=cjs --packages=external --tree-shaking=true --minify-syntax --define:process.env.NODE_ENV='\"production\"' --outfile=api/_bundle.cjs",
+    "build:vercel": "VITE_DERIV_DEPOSIT_URL=https://home.deriv.com node scripts/check-env.mjs && prisma generate --schema=./src/lib/db/schema.prisma && vite build && esbuild api/_handler.ts --bundle --platform=node --format=cjs --packages=external --tree-shaking=true --minify-syntax --define:process.env.NODE_ENV='\"production\"' --outfile=api/_bundle.cjs",
     "postinstall": "prisma generate --schema=./src/lib/db/schema.prisma",
     "start": "node server-dist/server.cjs",
     "test": "vitest run",

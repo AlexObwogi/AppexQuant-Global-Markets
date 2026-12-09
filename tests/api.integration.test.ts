@@ -1,10 +1,10 @@
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import { createRequire } from 'module';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server.ts';
-import vercelHandler, { normalizeVercelApiRequestUrl } from '../api/[...path].ts';
-import vercelIndexHandler from '../api/index.ts';
+import vercelHandler, { normalizeVercelApiRequestUrl } from '../api/_handler.ts';
 import { store } from '../src/server/store/persistence.ts';
 import { generateId, generateOpaqueToken, sha256Hex } from '../src/server/services/crypto.ts';
 import { STRATEGY_TEMPLATES } from '../src/server/services/backtestEngine.ts';
@@ -564,12 +564,14 @@ describe('QUANTIS API Integration, Compliance Gates & Security Boundaries', () =
     }
   });
 
-  it('routes Vercel /api/* requests natively through api/index.ts and api/[...path].ts without placeholder proxy 502s', async () => {
+  it('routes Vercel /api/* requests natively through api/index.cjs and api/_handler.ts without 500 FUNCTION_INVOCATION_FAILED or 502s', async () => {
     const vercelConfigRaw = fs.readFileSync(path.join(process.cwd(), 'vercel.json'), 'utf8');
     expect(vercelConfigRaw).not.toMatch(/example\.com/i);
     const vercelConfig = JSON.parse(vercelConfigRaw) as {
+      functions?: Record<string, unknown>;
       rewrites?: Array<{ source: string; destination: string }>;
     };
+    expect(vercelConfig.functions?.['api/index.cjs']).toBeDefined();
     expect(vercelConfig.rewrites).toEqual(
       expect.arrayContaining([
         { source: '/api', destination: '/api/index' },
@@ -607,7 +609,7 @@ describe('QUANTIS API Integration, Compliance Gates & Security Boundaries', () =
     const symbolsSpy = vi.spyOn(derivGateway, 'ensureFreshSymbols').mockResolvedValue([]);
 
     const vercelServer = http.createServer((req, res) => {
-      void vercelIndexHandler(
+      void vercelHandler(
         req as Parameters<typeof vercelHandler>[0],
         res
       );
@@ -655,6 +657,16 @@ describe('QUANTIS API Integration, Compliance Gates & Security Boundaries', () =
       expect(oauthJson.configured).toBe(true);
       expect(oauthJson.redirectUri).toBe('https://appex-quant-global-markets.vercel.app/api/auth/deriv/callback');
       expect(oauthJson.authorizationUrl).toContain('https://auth.deriv.com/oauth2/auth');
+
+      const bundleFile = path.join(process.cwd(), 'api', '_bundle.cjs');
+      if (fs.existsSync(bundleFile)) {
+        const req = createRequire(import.meta.url);
+        const cjsHandler = req('../api/index.cjs') as (
+          r: http.IncomingMessage,
+          s: http.ServerResponse
+        ) => Promise<void>;
+        expect(typeof cjsHandler).toBe('function');
+      }
     } finally {
       symbolsSpy.mockRestore();
       if (prevClientId === undefined) delete process.env.DERIV_CLIENT_ID;

@@ -348,7 +348,8 @@ class TradeSettlerWorker {
   private timer: ReturnType<typeof setInterval> | null = null;
 
   public startLoop(intervalMs = 2500): void {
-    if (this.timer || process.env.VITEST || process.env.NODE_ENV === 'test') return;
+    if (process.env.VERCEL) return;
+    if (this.timer) return;
     this.timer = setInterval(() => {
       settleOpenTradesOnce().catch(() => {});
     }, intervalMs);

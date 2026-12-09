@@ -51,6 +51,23 @@ export function normalizeVercelApiRequestUrl(req: VercelIncomingRequest): string
     !hasRewritePathParam;
 
   if (isAlreadyConcreteApiPath || (parsedUrl.pathname === '/api' && !hasRewritePathParam)) {
+    const headerOriginalRaw =
+      req.headers['x-vercel-original-uri'] ??
+      req.headers['x-invoke-path'] ??
+      req.headers['x-forwarded-uri'] ??
+      req.headers['x-rewrite-url'];
+    const headerOriginal = Array.isArray(headerOriginalRaw) ? headerOriginalRaw[0] : headerOriginalRaw;
+    if (typeof headerOriginal === 'string' && headerOriginal.startsWith('/api/')) {
+      try {
+        const hdrUrl = new URL(headerOriginal, 'https://localhost');
+        if (hdrUrl.pathname.startsWith('/api/') && hdrUrl.pathname !== '/api/index') {
+          const mergedSearch = hdrUrl.search || parsedUrl.search;
+          return `${hdrUrl.pathname}${mergedSearch}`;
+        }
+      } catch {
+        // Ignore malformed header
+      }
+    }
     return `${parsedUrl.pathname}${parsedUrl.search}`;
   }
 
@@ -124,17 +141,20 @@ export default async function handler(req: VercelIncomingRequest, res: ServerRes
       });
     });
   } catch (err: unknown) {
+    console.error('auth/api error:', err);
+    const detail = err instanceof Error ? err.message : 'Unknown serverless error';
     logger.error('Vercel serverless API invocation failed', {
       path: req.url,
       method: req.method,
-      error: err instanceof Error ? err.message : 'Unknown serverless error',
+      error: detail,
     });
     if (!res.headersSent) {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json');
       res.end(
         JSON.stringify({
-          error: 'Internal API service error.',
+          error: 'Authentication or API request failed.',
+          detail,
           code: 'SERVERLESS_API_ERROR',
         })
       );

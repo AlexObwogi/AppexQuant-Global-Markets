@@ -19,11 +19,24 @@ export function getAccessToken(): string | null {
 export class ApiError extends Error {
   public status: number;
   public code?: string;
-  constructor(message: string, status: number, code?: string) {
+  public detail?: string;
+  public correlationId?: string;
+  constructor(message: string, status: number, code?: string, detail?: string, correlationId?: string) {
     super(message);
     this.status = status;
     this.code = code;
+    this.detail = detail;
+    this.correlationId = correlationId;
   }
+}
+
+function summarizeNonJsonError(raw: string, status: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return `Request failed (${status})`;
+  // Strip HTML tags if a reverse proxy / serverless gateway returned an HTML error page
+  const withoutTags = trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!withoutTags) return `Server error (${status})`;
+  return withoutTags.length > 260 ? `${withoutTags.slice(0, 260)}...` : withoutTags;
 }
 
 export async function apiFetch<T = unknown>(
@@ -41,11 +54,20 @@ export async function apiFetch<T = unknown>(
     headers.set('X-CSRF-Token', inMemoryCsrfToken);
   }
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch (err: unknown) {
+    throw new ApiError(
+      err instanceof Error ? `Network error: ${err.message}` : 'Network request failed. Please check your connection.',
+      0,
+      'NETWORK_ERROR'
+    );
+  }
 
   const text = await res.text();
   let json: Record<string, unknown> = {};
@@ -53,16 +75,32 @@ export async function apiFetch<T = unknown>(
     try {
       json = JSON.parse(text) as Record<string, unknown>;
     } catch {
-      json = { error: text };
+      json = { error: summarizeNonJsonError(text, res.status) };
     }
   }
 
   if (!res.ok) {
-    throw new ApiError(
-      String(json.error || json.message || `Request failed (${res.status})`),
-      res.status,
-      typeof json.code === 'string' ? json.code : undefined
-    );
+    const baseError = typeof json.error === 'string' && json.error.trim()
+      ? json.error.trim()
+      : typeof json.message === 'string' && json.message.trim()
+        ? json.message.trim()
+        : `Request failed (${res.status})`;
+    const detail = typeof json.detail === 'string' && json.detail.trim() ? json.detail.trim() : undefined;
+    const code = typeof json.code === 'string' && json.code.trim() ? json.code.trim() : undefined;
+    const correlationId =
+      typeof json.correlationId === 'string' && json.correlationId.trim()
+        ? json.correlationId.trim()
+        : undefined;
+
+    let displayMessage = baseError;
+    if (detail && detail !== baseError) {
+      displayMessage = `${baseError}: ${detail}`;
+    }
+    if (correlationId) {
+      displayMessage = `${displayMessage} (Ref: ${correlationId})`;
+    }
+
+    throw new ApiError(displayMessage, res.status, code, detail, correlationId);
   }
 
   return json as T;

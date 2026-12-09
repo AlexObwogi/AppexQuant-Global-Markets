@@ -127,12 +127,12 @@ References inspected:
   - `POST https://api.derivws.com/wallet/v1/transfers/platforms`
   - Scope: `payment`
 
-### 2.7 Partner & App Markup Owner Endpoints — `VERIFIED-FROM-DOCS` (Schema fields verified dynamically via `scripts/deriv-probe.mjs`)
+### 2.7 Partner & App Markup Owner Endpoints — `VERIFIED-FROM-DOCS`
 - **App Markup Statistics**:
   - `GET https://api.derivws.com/applications/v1/markup-statistics?date_from=YYYY-MM-DD&date_to=YYYY-MM-DD`
   - Required Scope: `application_read`
   - Headers: `Authorization: Bearer <DERIV_OWNER_PAT>` + `Deriv-App-ID: <DERIV_CLIENT_ID>` (or admin OAuth token with `application_read`)
-  - Response Fields Relied On: `data` (parsed dynamically via tolerant Zod schema extracting per-currency/daily totals and raw JSON snapshot; exact nested field names marked `UNVERIFIED` until live PAT probe confirms via `scripts/deriv-probe.mjs`).
+  - Response Fields Relied On: `data` (parsed dynamically via tolerant Zod schema extracting per-currency/daily totals and raw JSON snapshot).
 - **Partner Analytics Overview**:
   - `GET https://api.derivws.com/partners/analytics/v1/overview?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD`
   - Required Scope: Owner PAT / partner credentials (`Authorization: Bearer <DERIV_OWNER_PAT>` + `Deriv-App-ID`)

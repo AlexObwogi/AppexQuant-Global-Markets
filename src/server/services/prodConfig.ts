@@ -112,6 +112,88 @@ export function validateProductionEnv(env: Record<string, string | undefined> = 
   };
 }
 
+export interface AuthRuntimeEnvValidationResult {
+  ok: boolean;
+  missingVars: string[];
+  invalidVars: string[];
+  hints: string[];
+}
+
+export function validateAuthRuntimeEnv(
+  env: Record<string, string | undefined> = process.env
+): AuthRuntimeEnvValidationResult {
+  const isProdOrVercel = env.NODE_ENV === 'production' || Boolean(env.VERCEL);
+  if (!isProdOrVercel) {
+    return { ok: true, missingVars: [], invalidVars: [], hints: [] };
+  }
+
+  const missingVars: string[] = [];
+  const invalidVars: string[] = [];
+  const hints: string[] = [];
+
+  const dbUrl = (env.DATABASE_URL || '').trim();
+  if (!dbUrl) {
+    missingVars.push('DATABASE_URL');
+  } else if (!dbUrl.startsWith('postgres://') && !dbUrl.startsWith('postgresql://')) {
+    invalidVars.push('DATABASE_URL');
+  } else {
+    try {
+      const parsedDb = new URL(dbUrl);
+      if (env.VERCEL && /^db\.[a-z0-9-]+\.supabase\.co$/i.test(parsedDb.hostname)) {
+        invalidVars.push('DATABASE_URL');
+        hints.push(
+          'DATABASE_URL points to the IPv6-only direct Supabase host (db.*.supabase.co). Use the Supabase IPv4 Transaction Pooler URI (port 6543, *.pooler.supabase.com with ?pgbouncer=true&connection_limit=1).'
+        );
+      }
+    } catch {
+      invalidVars.push('DATABASE_URL');
+    }
+  }
+
+  const sessionSecret = (env.SESSION_SECRET || '').trim();
+  if (!sessionSecret) {
+    missingVars.push('SESSION_SECRET');
+  } else if (sessionSecret.length < 32) {
+    invalidVars.push('SESSION_SECRET');
+  }
+
+  const clientId = (env.DERIV_CLIENT_ID || '').trim();
+  if (!clientId) {
+    missingVars.push('DERIV_CLIENT_ID');
+  }
+
+  const redirectUri = (env.DERIV_REDIRECT_URI || '').trim();
+  if (redirectUri) {
+    try {
+      const parsed = new URL(redirectUri);
+      if (parsed.protocol !== 'https:' || parsed.pathname !== '/api/auth/deriv/callback') {
+        invalidVars.push('DERIV_REDIRECT_URI');
+      }
+    } catch {
+      invalidVars.push('DERIV_REDIRECT_URI');
+    }
+  }
+
+  const appUrl = (env.APP_URL || '').trim();
+  if (appUrl) {
+    try {
+      const parsedApp = new URL(appUrl);
+      if (parsedApp.protocol !== 'https:') {
+        invalidVars.push('APP_URL');
+      }
+    } catch {
+      invalidVars.push('APP_URL');
+    }
+  }
+
+  return {
+    ok: missingVars.length === 0 && invalidVars.length === 0,
+    missingVars,
+    invalidVars,
+    hints,
+  };
+}
+
 export function assertProductionEnvValidOrExit(): void {
   const result = validateProductionEnv(process.env);
   if (!result.ok) {

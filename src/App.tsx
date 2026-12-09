@@ -116,7 +116,15 @@ function OAuthReturnCleanupEffect() {
         <button
           type="button"
           onClick={() => {
-            refreshMe().catch(() => {});
+            refreshMe()
+              .then((restored) => {
+                if (!restored) {
+                  setOAuthRecoveryError('Session sync could not find an active session. Please log in again.');
+                }
+              })
+              .catch((err: unknown) => {
+                setOAuthRecoveryError(err instanceof Error ? err.message : 'Session sync failed.');
+              });
           }}
           className="rounded border border-[#EF4444]/40 px-2.5 py-1 font-semibold hover:bg-[#EF4444]/10 cursor-pointer"
         >
@@ -126,7 +134,9 @@ function OAuthReturnCleanupEffect() {
           type="button"
           onClick={() => {
             clearOAuthRecoveryError();
-            startDerivOAuth('/app/connections', 'connect').catch(() => {});
+            startDerivOAuth('/app/connections', 'connect').catch((err: unknown) => {
+              setOAuthRecoveryError(err instanceof Error ? err.message : 'Authentication failed.');
+            });
           }}
           className="rounded bg-[#EF4444] text-white px-2.5 py-1 font-semibold cursor-pointer"
         >

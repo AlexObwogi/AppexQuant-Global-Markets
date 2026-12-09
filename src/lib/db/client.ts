@@ -3,13 +3,56 @@ import { logger } from '../../server/services/logger.ts';
 
 type PrismaDbStatus = 'UNKNOWN' | 'HEALTHY' | 'UNREACHABLE';
 
-const CONNECTIVITY_COOLDOWN_MS = 60_000;
+const CONNECTIVITY_COOLDOWN_MS = 15_000;
 
-let globalPrisma: PrismaClient | null = null;
+const globalForPrisma = globalThis as unknown as {
+  __quantisPrisma?: PrismaClient;
+  __quantisPrismaUrl?: string;
+};
+
 let dbStatus: PrismaDbStatus = 'UNKNOWN';
 let nextProbeAt = 0;
 let lastWarnAt = 0;
+let lastDbErrorMessage: string | null = null;
 let inFlightProbe: Promise<boolean> | null = null;
+
+function sanitizeDbErrorMessage(errOrMessage: unknown): string {
+  const raw =
+    typeof errOrMessage === 'string'
+      ? errOrMessage
+      : errOrMessage instanceof Error
+        ? errOrMessage.message
+        : String(errOrMessage || 'Unknown database error');
+  // Redact any embedded credentials in connection URLs
+  const redacted = raw.replace(/postgres(?:ql)?:\/\/([^:@\s]+):([^@\s]+)@/gi, 'postgresql://$1:***@');
+  const lastLine = redacted.split('\n').map((s) => s.trim()).filter(Boolean).pop() || redacted;
+  return lastLine.slice(0, 260);
+}
+
+export function getLastDbErrorMessage(): string | null {
+  return lastDbErrorMessage;
+}
+
+export function getNormalizedDatabaseUrl(): string | null {
+  const raw = process.env.DATABASE_URL?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    const isSupabasePooler =
+      parsed.port === '6543' || parsed.hostname.toLowerCase().includes('pooler.supabase.com');
+    if (isSupabasePooler) {
+      if (!parsed.searchParams.has('pgbouncer')) {
+        parsed.searchParams.set('pgbouncer', 'true');
+      }
+      if (process.env.VERCEL && !parsed.searchParams.has('connection_limit')) {
+        parsed.searchParams.set('connection_limit', '1');
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return raw;
+  }
+}
 
 export function isPrismaConnectivityError(errOrMessage: unknown): boolean {
   const msg =
@@ -33,27 +76,37 @@ export function isPrismaConnectivityError(errOrMessage: unknown): boolean {
 
 function tripConnectivityBreaker(reason: string): void {
   const now = Date.now();
+  const cleanReason = sanitizeDbErrorMessage(reason);
+  lastDbErrorMessage = cleanReason;
   dbStatus = 'UNREACHABLE';
   nextProbeAt = now + CONNECTIVITY_COOLDOWN_MS;
   if (now - lastWarnAt >= CONNECTIVITY_COOLDOWN_MS) {
     lastWarnAt = now;
-    const isProduction = process.env.NODE_ENV === 'production' && !process.env.VITEST;
+    const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+    if (isProduction) {
+      console.error('database error:', cleanReason);
+    }
     logger.warn(
       isProduction
         ? 'PostgreSQL database unreachable in production; DB calls gated until reconnect probe succeeds'
         : 'PostgreSQL database unreachable; using local transactional persistence until next health probe',
       {
         retryInSeconds: Math.round(CONNECTIVITY_COOLDOWN_MS / 1000),
-        reason: reason.split('\n').pop()?.trim() || reason.slice(0, 180),
+        reason: cleanReason,
       }
     );
   }
 }
 
 function ensureRawPrismaInstance(): PrismaClient | null {
-  if (globalPrisma) return globalPrisma;
-  const dbUrl = process.env.DATABASE_URL?.trim();
-  if (!dbUrl) return null;
+  const dbUrl = getNormalizedDatabaseUrl();
+  if (!dbUrl) {
+    lastDbErrorMessage = 'DATABASE_URL is not configured.';
+    return null;
+  }
+  if (globalForPrisma.__quantisPrisma && globalForPrisma.__quantisPrismaUrl === dbUrl) {
+    return globalForPrisma.__quantisPrisma;
+  }
   try {
     const client = new PrismaClient({
       datasources: {
@@ -66,14 +119,18 @@ function ensureRawPrismaInstance(): PrismaClient | null {
         tripConnectivityBreaker(event.message);
         return;
       }
-      logger.error('Prisma engine error', { error: event.message });
+      const cleanErr = sanitizeDbErrorMessage(event.message);
+      lastDbErrorMessage = cleanErr;
+      logger.error('Prisma engine error', { error: cleanErr });
     });
-    globalPrisma = client;
-    return globalPrisma;
+    globalForPrisma.__quantisPrisma = client;
+    globalForPrisma.__quantisPrismaUrl = dbUrl;
+    return client;
   } catch (err) {
-    logger.error('Failed to instantiate Prisma client', {
-      error: err instanceof Error ? err.message : 'Unknown error',
-    });
+    const cleanErr = sanitizeDbErrorMessage(err);
+    lastDbErrorMessage = cleanErr;
+    console.error('database error: Failed to instantiate Prisma client:', cleanErr);
+    logger.error('Failed to instantiate Prisma client', { error: cleanErr });
     return null;
   }
 }
@@ -91,19 +148,21 @@ export async function probePrismaConnectivity(): Promise<boolean> {
       await Promise.race([
         client.$queryRaw`SELECT 1`,
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Can't reach database server (probe timeout)")), 2500)
+          setTimeout(() => reject(new Error("Can't reach database server (probe timeout)")), 3500)
         ),
       ]);
       dbStatus = 'HEALTHY';
+      lastDbErrorMessage = null;
       nextProbeAt = 0;
       return true;
     } catch (err: unknown) {
+      const cleanErr = sanitizeDbErrorMessage(err);
+      lastDbErrorMessage = cleanErr;
       if (isPrismaConnectivityError(err)) {
-        tripConnectivityBreaker(err instanceof Error ? err.message : 'Connectivity probe failed');
+        tripConnectivityBreaker(cleanErr);
       } else {
-        logger.warn('PostgreSQL connectivity probe failed', {
-          error: err instanceof Error ? err.message : 'Unknown DB probe error',
-        });
+        console.error('database error:', cleanErr);
+        logger.warn('PostgreSQL connectivity probe failed', { error: cleanErr });
         dbStatus = 'UNREACHABLE';
         nextProbeAt = Date.now() + CONNECTIVITY_COOLDOWN_MS;
       }
@@ -117,13 +176,15 @@ export async function probePrismaConnectivity(): Promise<boolean> {
 }
 
 export function reportPrismaError(message: string, err: unknown, meta: Record<string, unknown> = {}): void {
+  const cleanErr = sanitizeDbErrorMessage(err);
   if (isPrismaConnectivityError(err)) {
-    tripConnectivityBreaker(err instanceof Error ? err.message : String(err));
+    tripConnectivityBreaker(cleanErr);
     return;
   }
+  lastDbErrorMessage = cleanErr;
   logger.error(message, {
     ...meta,
-    error: err instanceof Error ? err.message : 'Unknown DB error',
+    error: cleanErr,
   });
 }
 
@@ -133,7 +194,6 @@ export function getPrismaClient(): PrismaClient | null {
 
   if (dbStatus === 'UNREACHABLE') {
     if (Date.now() >= nextProbeAt) {
-      // Trigger a single background reconnect probe without flooding callers
       nextProbeAt = Date.now() + CONNECTIVITY_COOLDOWN_MS;
       void probePrismaConnectivity();
     }
@@ -141,11 +201,4 @@ export function getPrismaClient(): PrismaClient | null {
   }
 
   return client;
-}
-
-export function resetPrismaBreakerForTests(): void {
-  dbStatus = 'UNKNOWN';
-  nextProbeAt = 0;
-  lastWarnAt = 0;
-  inFlightProbe = null;
 }

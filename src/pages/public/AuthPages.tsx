@@ -30,7 +30,7 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
 };
 
 export function LoginPage() {
-  const { user, startDerivOAuth } = useAuth();
+  const { user, authError, clearAuthError, startDerivOAuth } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
@@ -46,12 +46,15 @@ export function LoginPage() {
 
   const handleDerivOAuth = (action: 'connect' | 'signup') => {
     setError('');
+    clearAuthError();
     setBusy(true);
     startDerivOAuth(nextPath, action).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : 'Unable to start Deriv OAuth.');
+      setError(err instanceof Error ? err.message : 'Authentication failed. Unable to start Deriv OAuth.');
       setBusy(false);
     });
   };
+
+  const visibleError = error || authError || '';
 
   return (
     <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
@@ -62,9 +65,12 @@ export function LoginPage() {
           Access live digit analytics, markets, wallets, and quantitative risk controls.
         </p>
 
-        {error && (
-          <div className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
-            {error}
+        {visibleError && (
+          <div
+            role="alert"
+            className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444] break-words"
+          >
+            {visibleError}
           </div>
         )}
 
@@ -94,7 +100,7 @@ export function LoginPage() {
 }
 
 export function RegisterPage() {
-  const { user, startDerivOAuth } = useAuth();
+  const { user, authError, clearAuthError, startDerivOAuth } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
@@ -110,12 +116,15 @@ export function RegisterPage() {
 
   const handleDerivOAuth = (action: 'connect' | 'signup') => {
     setError('');
+    clearAuthError();
     setBusy(true);
     startDerivOAuth(nextPath, action).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : 'Unable to start registration.');
+      setError(err instanceof Error ? err.message : 'Authentication failed. Unable to start registration.');
       setBusy(false);
     });
   };
+
+  const visibleError = error || authError || '';
 
   return (
     <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
@@ -126,9 +135,12 @@ export function RegisterPage() {
           Create your trading workspace for real-time digit analytics, options execution, and risk governance.
         </p>
 
-        {error && (
-          <div className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
-            {error}
+        {visibleError && (
+          <div
+            role="alert"
+            className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444] break-words"
+          >
+            {visibleError}
           </div>
         )}
 

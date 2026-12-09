@@ -83,6 +83,9 @@ export async function syncUserToPrisma(user: StoredAuthUser): Promise<void> {
     });
   } catch (err: unknown) {
     reportPrismaError('Failed to persist user profile to Prisma', err, { userId: user.id });
+    if (process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL)) {
+      throw err instanceof Error ? err : new Error('Failed to persist user profile to database.');
+    }
   }
 }
 
@@ -191,6 +194,9 @@ export async function createSessionInPrisma(session: StoredSession): Promise<voi
     });
   } catch (err: unknown) {
     reportPrismaError('Failed to create session in Prisma', err, { userId: session.userId });
+    if (process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL)) {
+      throw err instanceof Error ? err : new Error('Failed to create session in database.');
+    }
   }
 }
 
@@ -366,6 +372,9 @@ export async function saveOAuthTransactionInPrisma(tx: StoredOAuthTransaction): 
     });
   } catch (err: unknown) {
     reportPrismaError('Failed to persist OAuth transaction to Prisma', err, { correlationId: tx.correlationId });
+    if (process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL)) {
+      throw err instanceof Error ? err : new Error('Failed to save OAuth transaction to database.');
+    }
   }
 }
 

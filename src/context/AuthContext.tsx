@@ -32,12 +32,14 @@ interface AuthState {
   eligibility: TradeEligibilityState | null;
   requiresReauthorization: boolean;
   loading: boolean;
+  authError: string | null;
   oauthRecoveryError: string | null;
 }
 
 interface AuthContextValue extends AuthState {
   refreshMe: () => Promise<UserProfile | null>;
   refreshEligibility: () => Promise<void>;
+  clearAuthError: () => void;
   clearOAuthRecoveryError: () => void;
   setOAuthRecoveryError: (message: string | null) => void;
   logout: () => Promise<void>;
@@ -79,10 +81,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     eligibility: null,
     requiresReauthorization: false,
     loading: true,
+    authError: null,
     oauthRecoveryError: null,
   });
   const activeAccountRef = useRef<string | undefined>(undefined);
   activeAccountRef.current = state.deriv.activeLoginId;
+
+  const clearAuthError = useCallback(() => {
+    setState((prev) => ({ ...prev, authError: null }));
+  }, []);
 
   const setOAuthRecoveryError = useCallback((message: string | null) => {
     setState((prev) => ({ ...prev, oauthRecoveryError: message }));
@@ -126,6 +133,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           eligibility: null,
           requiresReauthorization: false,
           loading: false,
+          authError: null,
           oauthRecoveryError: prev.oauthRecoveryError,
         }));
         return null;
@@ -147,6 +155,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         balanceAsOf: derivConn.balanceAsOf || derivConn.lastSyncedAt || prev.balanceAsOf,
         requiresReauthorization: needsReauth,
         loading: false,
+        authError: null,
         oauthRecoveryError: null,
       }));
 
@@ -164,7 +173,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       void refreshEligibility();
       return data.user;
-    } catch {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to check authentication session.';
       setState((prev) => ({
         user: null,
         preferences: null,
@@ -175,6 +185,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         eligibility: null,
         requiresReauthorization: false,
         loading: false,
+        authError: msg,
         oauthRecoveryError: prev.oauthRecoveryError,
       }));
       return null;
@@ -302,6 +313,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         eligibility: null,
         requiresReauthorization: false,
         loading: false,
+        authError: null,
         oauthRecoveryError: null,
       });
     }
@@ -359,23 +371,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const startDerivOAuth = async (destination = '/app/connections', action: 'connect' | 'signup' = 'connect') => {
-    const attribution = action === 'signup' ? getFirstTouchAttribution() : null;
-    const data = await apiFetch<{ configured: boolean; authorizationUrl?: string; error?: string }>(
-      '/api/deriv/oauth/start',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          destination,
-          action,
-          ...(attribution ? { attribution } : {}),
-        }),
+    try {
+      setState((prev) => ({ ...prev, authError: null }));
+      const attribution = action === 'signup' ? getFirstTouchAttribution() : null;
+      const data = await apiFetch<{ configured: boolean; authorizationUrl?: string; error?: string }>(
+        '/api/deriv/oauth/start',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            destination,
+            action,
+            ...(attribution ? { attribution } : {}),
+          }),
+        }
+      );
+      if (!data.configured || !data.authorizationUrl) {
+        throw new Error(data.error || 'Deriv OAuth is not configured on the server.');
       }
-    );
-    if (!data.configured || !data.authorizationUrl) {
-      throw new Error(data.error || 'Deriv OAuth is not configured on the server.');
-    }
 
-    window.location.assign(data.authorizationUrl);
+      window.location.assign(data.authorizationUrl);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Authentication failed. Please try again.';
+      setState((prev) => ({ ...prev, authError: message }));
+      throw err instanceof Error ? err : new Error(message);
+    }
   };
 
   const reauthorizeDeriv = async (destination = '/app/connections') => {
@@ -388,6 +407,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         ...state,
         refreshMe,
         refreshEligibility,
+        clearAuthError,
         clearOAuthRecoveryError,
         setOAuthRecoveryError,
         logout,

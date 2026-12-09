@@ -31,7 +31,8 @@ class BotWorkerEngine {
   private lastBarExecuted = new Map<string, number>();
 
   public startLoop(intervalMs = 8000): void {
-    if (this.timer || process.env.VITEST || process.env.NODE_ENV === 'test') return;
+    if (process.env.VERCEL) return;
+    if (this.timer) return;
     this.timer = setInterval(() => {
       this.tick().catch(() => {});
     }, intervalMs);

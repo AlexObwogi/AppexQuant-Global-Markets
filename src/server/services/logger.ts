@@ -64,12 +64,10 @@ class StructuredLogger {
   }
 
   public info(message: string, meta?: Record<string, unknown>): void {
-    if (process.env.NODE_ENV === 'test' && !process.env.DEBUG_TESTS) return;
     console.log(this.format('info', message, meta));
   }
 
   public warn(message: string, meta?: Record<string, unknown>): void {
-    if (process.env.NODE_ENV === 'test' && !process.env.DEBUG_TESTS) return;
     console.warn(this.format('warn', message, meta));
   }
 

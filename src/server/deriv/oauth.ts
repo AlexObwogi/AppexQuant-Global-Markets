@@ -479,44 +479,42 @@ async function verifyIdTokenClaims(
 
   // Attempt OIDC JWKS verification (cached 1h)
   let signatureVerified = false;
-  if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
-    try {
-      if (!oidcJwksCache || Date.now() - oidcJwksCache.fetchedAt > 3600_000) {
-        const wellKnownUrl = new URL('/.well-known/openid-configuration', authUrl).toString();
-        const cfgResp = await fetch(wellKnownUrl, { signal: AbortSignal.timeout(2000) });
-        if (cfgResp.ok) {
-          const cfgJson = (await cfgResp.json()) as { jwks_uri?: string; issuer?: string };
-          if (cfgJson.jwks_uri) {
-            const jwksResp = await fetch(cfgJson.jwks_uri, { signal: AbortSignal.timeout(2000) });
-            if (jwksResp.ok) {
-              const jwksJson = (await jwksResp.json()) as { keys?: Array<Record<string, unknown>> };
-              if (Array.isArray(jwksJson.keys)) {
-                oidcJwksCache = {
-                  keys: jwksJson.keys,
-                  issuer: cfgJson.issuer,
-                  fetchedAt: Date.now(),
-                };
-              }
+  try {
+    if (!oidcJwksCache || Date.now() - oidcJwksCache.fetchedAt > 3600_000) {
+      const wellKnownUrl = new URL('/.well-known/openid-configuration', authUrl).toString();
+      const cfgResp = await fetch(wellKnownUrl, { signal: AbortSignal.timeout(2000) });
+      if (cfgResp.ok) {
+        const cfgJson = (await cfgResp.json()) as { jwks_uri?: string; issuer?: string };
+        if (cfgJson.jwks_uri) {
+          const jwksResp = await fetch(cfgJson.jwks_uri, { signal: AbortSignal.timeout(2000) });
+          if (jwksResp.ok) {
+            const jwksJson = (await jwksResp.json()) as { keys?: Array<Record<string, unknown>> };
+            if (Array.isArray(jwksJson.keys)) {
+              oidcJwksCache = {
+                keys: jwksJson.keys,
+                issuer: cfgJson.issuer,
+                fetchedAt: Date.now(),
+              };
             }
           }
         }
       }
-
-      if (oidcJwksCache?.keys?.length) {
-        const jwk =
-          oidcJwksCache.keys.find((k) => !header.kid || k.kid === header.kid) ||
-          oidcJwksCache.keys[0];
-        if (jwk) {
-          const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
-          const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
-          const signature = Buffer.from(parts[2], 'base64url');
-          const alg = header.alg === 'ES256' ? 'sha256' : 'RSA-SHA256';
-          signatureVerified = crypto.verify(alg, signingInput, keyObj, signature);
-        }
-      }
-    } catch {
-      signatureVerified = false;
     }
+
+    if (oidcJwksCache?.keys?.length) {
+      const jwk =
+        oidcJwksCache.keys.find((k) => !header.kid || k.kid === header.kid) ||
+        oidcJwksCache.keys[0];
+      if (jwk) {
+        const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+        const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
+        const signature = Buffer.from(parts[2], 'base64url');
+        const alg = header.alg === 'ES256' ? 'sha256' : 'RSA-SHA256';
+        signatureVerified = crypto.verify(alg, signingInput, keyObj, signature);
+      }
+    }
+  } catch {
+    signatureVerified = false;
   }
 
   if (!signatureVerified) {

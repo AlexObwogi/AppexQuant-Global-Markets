@@ -24,7 +24,11 @@ import {
   verifyMigrationsAppliedInPrisma,
 } from './src/lib/db/prismaRepo.ts';
 import { leaderLock } from './src/server/services/leaderLock.ts';
-import { assertProductionEnvValidOrExit, validateProductionEnv } from './src/server/services/prodConfig.ts';
+import {
+  assertProductionEnvValidOrExit,
+  validateAuthRuntimeEnv,
+  validateProductionEnv,
+} from './src/server/services/prodConfig.ts';
 import {
   DerivApiAuthError,
   DerivOAuthFlowError,
@@ -156,9 +160,6 @@ async function isWithinRateLimit(key: string, maxHits: number, windowMs: number)
 
 function rateLimit(maxHits: number, windowMs: number) {
   return async (req: AuthedRequest, res: Response, next: NextFunction) => {
-    if ((process.env.VITEST || process.env.NODE_ENV === 'test') && process.env.ENABLE_RATE_LIMIT_TEST !== 'true') {
-      return next();
-    }
     const key = await getRateLimitKey(req);
     const allowed = await isWithinRateLimit(key, maxHits, windowMs);
     if (!allowed) {
@@ -248,6 +249,7 @@ function buildCookieAttrs(
 ): string {
   const isHttps =
     req.secure ||
+    Boolean(process.env.VERCEL) ||
     (typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].includes('https'));
   const allowIframeCookies = process.env.ENABLE_IFRAME_COOKIES === 'true' && isHttps;
   return [
@@ -471,9 +473,7 @@ export async function createApp(): Promise<express.Express> {
   app.use((req, _res, next) => {
     if (
       process.env.DEBUG_PROXY_HEADERS === 'true' &&
-      !firstProxyDebugLogged &&
-      !process.env.VITEST &&
-      process.env.NODE_ENV !== 'test'
+      !firstProxyDebugLogged
     ) {
       firstProxyDebugLogged = true;
       const xffRaw =
@@ -594,6 +594,7 @@ export async function createApp(): Promise<express.Express> {
   // --- Health & Readiness ---
   app.get('/api/health', async (_req, res) => {
     const db = await checkDatabaseReadiness();
+    const envCheck = validateAuthRuntimeEnv(process.env);
     const feedStatus = derivGateway.getStatus();
     const notifStatus = getNotificationDeliveryStatus();
     const cfg = getDerivOAuthConfig();
@@ -601,21 +602,23 @@ export async function createApp(): Promise<express.Express> {
     const runningBots = store.listBots().filter((b) => b.state === 'RUNNING').length;
 
     let oauthWellKnownReachable: boolean | null = null;
-    if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
-      try {
-        const wkUrl = new URL('/.well-known/openid-configuration', cfg.authUrl).toString();
-        const wkResp = await fetch(wkUrl, { method: 'GET', signal: AbortSignal.timeout(2000) });
-        oauthWellKnownReachable = wkResp.ok;
-      } catch {
-        oauthWellKnownReachable = false;
-      }
+    try {
+      const wkUrl = new URL('/.well-known/openid-configuration', cfg.authUrl).toString();
+      const wkResp = await fetch(wkUrl, { method: 'GET', signal: AbortSignal.timeout(2000) });
+      oauthWellKnownReachable = wkResp.ok;
+    } catch {
+      oauthWellKnownReachable = false;
     }
 
     res.json({
-      status: 'ok',
+      status: db.connected && envCheck.ok ? 'ok' : 'degraded',
       platform: 'QUANTIS',
       timestamp: new Date().toISOString(),
       database: db,
+      env: {
+        missing: envCheck.missingVars,
+        invalid: envCheck.invalidVars,
+      },
       leader: leaderLock.hasConnectionUrl() ? leaderLock.isLeader() : true,
       hydrated: runtimeReadiness.hydrationComplete,
       hydratedUsers: runtimeReadiness.hydratedUsers,
@@ -673,24 +676,98 @@ export async function createApp(): Promise<express.Express> {
     })
     .optional();
 
+  const ensureAuthRuntimeReady = async (
+    res: Response,
+    options?: { isCallback?: boolean }
+  ): Promise<boolean> => {
+    const isStrictProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+    if (!isStrictProd) return true;
+
+    const envCheck = validateAuthRuntimeEnv(process.env);
+    if (!envCheck.ok) {
+      const problemVars = [...envCheck.missingVars, ...envCheck.invalidVars];
+      console.error('auth error: missing or invalid required env vars:', {
+        missingVars: envCheck.missingVars,
+        invalidVars: envCheck.invalidVars,
+      });
+      const msg = `Server configuration error: missing or invalid environment variable(s): ${problemVars.join(', ')}${envCheck.hints.length > 0 ? `. ${envCheck.hints[0]}` : ''}`;
+      if (options?.isCallback) {
+        const cid = generateId('oauth');
+        res.redirect(
+          302,
+          `/auth/error?code=ENV_CONFIG_ERROR&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(msg.slice(0, 220))}`
+        );
+      } else {
+        res.status(500).json({
+          configured: false,
+          authenticated: false,
+          user: null,
+          error: msg,
+          missingVars: envCheck.missingVars,
+          invalidVars: envCheck.invalidVars,
+          code: 'ENV_CONFIG_ERROR',
+        });
+      }
+      return false;
+    }
+
+    const db = await checkDatabaseReadiness();
+    if (!db.connected) {
+      console.error('auth error: database unavailable:', db.detail);
+      if (options?.isCallback) {
+        const cid = generateId('oauth');
+        res.redirect(
+          302,
+          `/auth/error?code=DATABASE_UNAVAILABLE&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(db.detail.slice(0, 220))}`
+        );
+      } else {
+        res.status(503).json({
+          configured: isDerivOAuthConfigured(),
+          authenticated: false,
+          user: null,
+          error: 'Database unavailable',
+          detail: db.detail,
+          code: 'DATABASE_UNAVAILABLE',
+        });
+      }
+      return false;
+    }
+
+    return true;
+  };
+
   app.post('/api/auth/logout', async (req: AuthedRequest, res) => {
-    const claims = await extractSessionAsync(req);
-    if (claims) {
-      await store.revokeSessionAsync(claims.sid);
-      store.addAuditLog({
-        userId: claims.userId,
-        actorId: claims.userId,
-        action: 'USER_LOGOUT',
-        resourceType: 'session',
+    try {
+      if (!(await ensureAuthRuntimeReady(res))) return;
+      const claims = await extractSessionAsync(req);
+      if (claims) {
+        await store.revokeSessionAsync(claims.sid);
+        store.addAuditLog({
+          userId: claims.userId,
+          actorId: claims.userId,
+          action: 'USER_LOGOUT',
+          resourceType: 'session',
+        });
+      }
+      clearSessionCookie(res, req);
+      clearOAuthBindCookie(res, req);
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      console.error('auth error:', err);
+      logger.error('Failed to log out session', {
+        error: err instanceof Error ? err.message : 'Unknown logout error',
+      });
+      res.status(500).json({
+        error: 'Authentication failed',
+        detail: err instanceof Error ? err.message : 'Unable to clear session.',
+        code: 'LOGOUT_FAILED',
       });
     }
-    clearSessionCookie(res, req);
-    clearOAuthBindCookie(res, req);
-    res.json({ ok: true });
   });
 
   app.get('/api/auth/session', async (req: AuthedRequest, res) => {
     try {
+      if (!(await ensureAuthRuntimeReady(res))) return;
       const claims = await extractSessionAsync(req);
       if (!claims) {
         res.json({ authenticated: false, user: null });
@@ -717,52 +794,72 @@ export async function createApp(): Promise<express.Express> {
           deriv.status === 'REQUIRES_REAUTHORIZATION' || deriv.status === 'EXPIRED',
       });
     } catch (err: unknown) {
+      console.error('auth error:', err);
       logger.error('Failed to resolve auth session', {
         error: err instanceof Error ? err.message : 'Unknown session error',
       });
-      res.status(503).json({
+      res.status(500).json({
         authenticated: false,
         user: null,
-        error: 'Session service temporarily unavailable.',
+        error: 'Authentication failed',
+        detail: err instanceof Error ? err.message : 'Session service temporarily unavailable.',
+        code: 'SESSION_CHECK_FAILED',
       });
     }
   });
 
-  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-    const user = store.findUserById(req.auth!.userId);
-    if (!user) {
-      res.status(404).json({ error: 'Account not found.' });
-      return;
+  app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      if (!(await ensureAuthRuntimeReady(res))) return;
+      const user = store.findUserById(req.auth!.userId);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      const sub = store.getSubscription(user.id);
+      const entitlements = getPlanEntitlements(sub.planId);
+      const prefs = store.getPreferences(user.id);
+      const deriv = getSafeDerivConnection(user.id, getRequestOrigin(req));
+      res.json({
+        csrfToken: req.auth!.csrfToken,
+        user: sanitizeUser(user),
+        preferences: prefs,
+        subscription: { ...sub, entitlements },
+        deriv,
+        requiresReauthorization:
+          deriv.status === 'REQUIRES_REAUTHORIZATION' || deriv.status === 'EXPIRED',
+      });
+    } catch (err: unknown) {
+      console.error('auth error:', err);
+      res.status(500).json({
+        error: 'Authentication failed',
+        detail: err instanceof Error ? err.message : 'Unable to fetch workspace session.',
+      });
     }
-    const sub = store.getSubscription(user.id);
-    const entitlements = getPlanEntitlements(sub.planId);
-    const prefs = store.getPreferences(user.id);
-    const deriv = getSafeDerivConnection(user.id, getRequestOrigin(req));
-    res.json({
-      csrfToken: req.auth!.csrfToken,
-      user: sanitizeUser(user),
-      preferences: prefs,
-      subscription: { ...sub, entitlements },
-      deriv,
-      requiresReauthorization:
-        deriv.status === 'REQUIRES_REAUTHORIZATION' || deriv.status === 'EXPIRED',
-    });
   });
 
   app.patch('/api/auth/profile', requireAuth, async (req: AuthedRequest, res) => {
-    const user = store.findUserById(req.auth!.userId);
-    if (!user) return res.status(404).json({ error: 'Account not found.' });
-    const fullName =
-      typeof req.body?.fullName === 'string' && req.body.fullName.trim().length >= 2
-        ? req.body.fullName.trim().slice(0, 120)
-        : user.fullName;
-    const country =
-      typeof req.body?.country === 'string' && req.body.country.trim().length >= 2
-        ? req.body.country.trim().toUpperCase().slice(0, 8)
-        : user.country;
-    const next = { ...user, fullName, country, updatedAt: new Date().toISOString() };
-    await store.upsertUserAsync(next);
-    res.json({ user: sanitizeUser(next) });
+    try {
+      const user = store.findUserById(req.auth!.userId);
+      if (!user) return res.status(404).json({ error: 'Account not found.' });
+      const fullName =
+        typeof req.body?.fullName === 'string' && req.body.fullName.trim().length >= 2
+          ? req.body.fullName.trim().slice(0, 120)
+          : user.fullName;
+      const country =
+        typeof req.body?.country === 'string' && req.body.country.trim().length >= 2
+          ? req.body.country.trim().toUpperCase().slice(0, 8)
+          : user.country;
+      const next = { ...user, fullName, country, updatedAt: new Date().toISOString() };
+      await store.upsertUserAsync(next);
+      res.json({ user: sanitizeUser(next) });
+    } catch (err: unknown) {
+      console.error('auth error:', err);
+      res.status(500).json({
+        error: 'Authentication failed',
+        detail: err instanceof Error ? err.message : 'Unable to update profile.',
+      });
+    }
   });
 
   app.patch('/api/auth/preferences', requireAuth, (req: AuthedRequest, res) => {
@@ -796,93 +893,103 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.delete('/api/auth/account', requireAuth, async (req: AuthedRequest, res) => {
-    if (req.body?.confirmDelete !== true) {
-      res.status(400).json({ error: 'Explicit delete confirmation is required (confirmDelete: true).' });
-      return;
+    try {
+      if (req.body?.confirmDelete !== true) {
+        res.status(400).json({ error: 'Explicit delete confirmation is required (confirmDelete: true).' });
+        return;
+      }
+      const user = store.findUserById(req.auth!.userId);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      await store.revokeSessionAsync(req.auth!.sid);
+      await store.deleteUserDataAsync(user.id);
+      clearSessionCookie(res, req);
+      clearOAuthBindCookie(res, req);
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      console.error('auth error:', err);
+      res.status(500).json({
+        error: 'Authentication failed',
+        detail: err instanceof Error ? err.message : 'Unable to delete account.',
+      });
     }
-    const user = store.findUserById(req.auth!.userId);
-    if (!user) {
-      res.status(404).json({ error: 'Account not found.' });
-      return;
-    }
-    await store.revokeSessionAsync(req.auth!.sid);
-    await store.deleteUserDataAsync(user.id);
-    clearSessionCookie(res, req);
-    clearOAuthBindCookie(res, req);
-    res.json({ ok: true });
   });
 
   // --- Deriv OAuth 2.0 (Single Canonical Callback + PKCE + HttpOnly Browser Bind) ---
   const handleOAuthStart = async (req: AuthedRequest, res: Response) => {
-    const claims = await extractSessionAsync(req);
-    const origin = getRequestOrigin(req);
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const destination =
-      typeof req.query.destination === 'string'
-        ? req.query.destination
-        : typeof body.destination === 'string'
-          ? body.destination
-          : '/app/connections';
-    const rawAction = req.query.action || body.action;
-    const action: 'connect' | 'signup' = rawAction === 'signup' ? 'signup' : 'connect';
-
-    const attrRaw =
-      body.attribution && typeof body.attribution === 'object'
-        ? (body.attribution as Record<string, unknown>)
-        : {};
-
-    const attribution = {
-      affiliate_token:
-        typeof req.query.affiliate_token === 'string'
-          ? req.query.affiliate_token
-          : typeof attrRaw.affiliate_token === 'string'
-            ? attrRaw.affiliate_token
-            : undefined,
-      t:
-        typeof req.query.t === 'string'
-          ? req.query.t
-          : typeof attrRaw.t === 'string'
-            ? attrRaw.t
-            : undefined,
-      sidc:
-        typeof req.query.sidc === 'string'
-          ? req.query.sidc
-          : typeof attrRaw.sidc === 'string'
-            ? attrRaw.sidc
-            : undefined,
-      sidi:
-        typeof req.query.sidi === 'string'
-          ? req.query.sidi
-          : typeof attrRaw.sidi === 'string'
-            ? attrRaw.sidi
-            : undefined,
-      ca:
-        typeof req.query.ca === 'string'
-          ? req.query.ca
-          : typeof attrRaw.ca === 'string'
-            ? attrRaw.ca
-            : undefined,
-      utm_source:
-        typeof req.query.utm_source === 'string'
-          ? req.query.utm_source
-          : typeof attrRaw.utm_source === 'string'
-            ? attrRaw.utm_source
-            : undefined,
-      utm_medium:
-        typeof req.query.utm_medium === 'string'
-          ? req.query.utm_medium
-          : typeof attrRaw.utm_medium === 'string'
-            ? attrRaw.utm_medium
-            : undefined,
-      utm_campaign:
-        typeof req.query.utm_campaign === 'string'
-          ? req.query.utm_campaign
-          : typeof attrRaw.utm_campaign === 'string'
-            ? attrRaw.utm_campaign
-            : undefined,
-    };
-
+    let action: 'connect' | 'signup' = 'connect';
     try {
+      if (!(await ensureAuthRuntimeReady(res))) return;
+      const claims = await extractSessionAsync(req);
+      const origin = getRequestOrigin(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const destination =
+        typeof req.query.destination === 'string'
+          ? req.query.destination
+          : typeof body.destination === 'string'
+            ? body.destination
+            : '/app/connections';
+      const rawAction = req.query.action || body.action;
+      action = rawAction === 'signup' ? 'signup' : 'connect';
+
+      const attrRaw =
+        body.attribution && typeof body.attribution === 'object'
+          ? (body.attribution as Record<string, unknown>)
+          : {};
+
+      const attribution = {
+        affiliate_token:
+          typeof req.query.affiliate_token === 'string'
+            ? req.query.affiliate_token
+            : typeof attrRaw.affiliate_token === 'string'
+              ? attrRaw.affiliate_token
+              : undefined,
+        t:
+          typeof req.query.t === 'string'
+            ? req.query.t
+            : typeof attrRaw.t === 'string'
+              ? attrRaw.t
+              : undefined,
+        sidc:
+          typeof req.query.sidc === 'string'
+            ? req.query.sidc
+            : typeof attrRaw.sidc === 'string'
+              ? attrRaw.sidc
+              : undefined,
+        sidi:
+          typeof req.query.sidi === 'string'
+            ? req.query.sidi
+            : typeof attrRaw.sidi === 'string'
+              ? attrRaw.sidi
+              : undefined,
+        ca:
+          typeof req.query.ca === 'string'
+            ? req.query.ca
+            : typeof attrRaw.ca === 'string'
+              ? attrRaw.ca
+              : undefined,
+        utm_source:
+          typeof req.query.utm_source === 'string'
+            ? req.query.utm_source
+            : typeof attrRaw.utm_source === 'string'
+              ? attrRaw.utm_source
+              : undefined,
+        utm_medium:
+          typeof req.query.utm_medium === 'string'
+            ? req.query.utm_medium
+            : typeof attrRaw.utm_medium === 'string'
+              ? attrRaw.utm_medium
+              : undefined,
+        utm_campaign:
+          typeof req.query.utm_campaign === 'string'
+            ? req.query.utm_campaign
+            : typeof attrRaw.utm_campaign === 'string'
+              ? attrRaw.utm_campaign
+              : undefined,
+      };
+
       const init = await initiateDerivOAuthAsync({
         origin,
         userId: claims?.userId,
@@ -895,6 +1002,7 @@ export async function createApp(): Promise<express.Express> {
         res.status(init.configured ? 400 : 503).json({
           configured: init.configured,
           error: init.error || 'Deriv OAuth client ID is not configured.',
+          code: init.configured ? 'OAUTH_CONFIG_INVALID' : 'OAUTH_NOT_CONFIGURED',
           redirectUri: init.redirectUri,
           correlationId: init.correlationId,
         });
@@ -919,13 +1027,19 @@ export async function createApp(): Promise<express.Express> {
         correlationId: init.correlationId,
       });
     } catch (err: unknown) {
+      console.error('auth error:', err);
       logger.error('Failed to initiate Deriv OAuth flow', {
         action,
         error: err instanceof Error ? err.message : 'Unknown OAuth start error',
       });
-      res.status(503).json({
+      res.status(500).json({
         configured: isDerivOAuthConfigured(),
-        error: 'Unable to start Deriv authorization right now. Verify server OAuth and database configuration.',
+        error: 'Authentication failed',
+        detail:
+          err instanceof Error
+            ? err.message
+            : 'Unable to start Deriv authorization right now. Verify server OAuth and database configuration.',
+        code: 'AUTH_START_FAILED',
       });
     }
   };
@@ -934,43 +1048,44 @@ export async function createApp(): Promise<express.Express> {
   app.post('/api/deriv/oauth/start', rateLimit(30, 60_000), handleOAuthStart);
 
   app.get('/api/auth/deriv/callback', async (req: AuthedRequest, res: Response) => {
-    const code = typeof req.query.code === 'string' ? req.query.code : '';
-    const state = typeof req.query.state === 'string' ? req.query.state : '';
-    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
-    const origin = getRequestOrigin(req);
-    const cookies = parseCookies(req);
-    const browserBindSecret = cookies[OAUTH_BIND_COOKIE];
-    const rawExistingSessionToken = getPresentedRawSessionToken(req) || undefined;
-    const existingSessionId = rawExistingSessionToken ? sha256Hex(rawExistingSessionToken) : undefined;
-
-    if (oauthError) {
-      clearOAuthBindCookie(res, req);
-      const cid = generateId('oauth');
-      store.addOAuthAttempt({
-        correlationId: cid,
-        action: 'connect',
-        stage: 'FAILED',
-        success: false,
-        errorCode: oauthError.slice(0, 64),
-        errorMessage: 'Deriv returned an authorization error on callback.',
-        redirectUri: getDerivOAuthConfig(origin).redirectUri,
-        createdAt: new Date().toISOString(),
-      });
-      res.redirect(
-        302,
-        `/auth/error?code=${encodeURIComponent(oauthError.slice(0, 64))}&cid=${encodeURIComponent(cid)}`
-      );
-      return;
-    }
-
-    if (!code || !state) {
-      clearOAuthBindCookie(res, req);
-      const cid = generateId('oauth');
-      res.redirect(302, `/auth/error?code=MISSING_PARAMS&cid=${encodeURIComponent(cid)}`);
-      return;
-    }
-
     try {
+      if (!(await ensureAuthRuntimeReady(res, { isCallback: true }))) return;
+      const code = typeof req.query.code === 'string' ? req.query.code : '';
+      const state = typeof req.query.state === 'string' ? req.query.state : '';
+      const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+      const origin = getRequestOrigin(req);
+      const cookies = parseCookies(req);
+      const browserBindSecret = cookies[OAUTH_BIND_COOKIE];
+      const rawExistingSessionToken = getPresentedRawSessionToken(req) || undefined;
+      const existingSessionId = rawExistingSessionToken ? sha256Hex(rawExistingSessionToken) : undefined;
+
+      if (oauthError) {
+        clearOAuthBindCookie(res, req);
+        const cid = generateId('oauth');
+        store.addOAuthAttempt({
+          correlationId: cid,
+          action: 'connect',
+          stage: 'FAILED',
+          success: false,
+          errorCode: oauthError.slice(0, 64),
+          errorMessage: 'Deriv returned an authorization error on callback.',
+          redirectUri: getDerivOAuthConfig(origin).redirectUri,
+          createdAt: new Date().toISOString(),
+        });
+        res.redirect(
+          302,
+          `/auth/error?code=${encodeURIComponent(oauthError.slice(0, 64))}&cid=${encodeURIComponent(cid)}`
+        );
+        return;
+      }
+
+      if (!code || !state) {
+        clearOAuthBindCookie(res, req);
+        const cid = generateId('oauth');
+        res.redirect(302, `/auth/error?code=MISSING_PARAMS&cid=${encodeURIComponent(cid)}`);
+        return;
+      }
+
       const existingSession = existingSessionId
         ? await store.validateSessionAsync(existingSessionId)
         : null;
@@ -1013,17 +1128,19 @@ export async function createApp(): Promise<express.Express> {
 
       res.redirect(302, finalDestination);
     } catch (err: unknown) {
+      console.error('auth error:', err);
       clearOAuthBindCookie(res, req);
       const errCode = err instanceof DerivOAuthFlowError ? err.code : 'OAUTH_CALLBACK_FAILED';
       const cid = err instanceof DerivOAuthFlowError ? err.correlationId : generateId('oauth');
+      const errDetail = err instanceof Error ? err.message : 'Unknown OAuth error';
       logger.error('Deriv OAuth callback verification failed', {
         code: errCode,
         correlationId: cid,
-        error: err instanceof Error ? err.message : 'Unknown OAuth error',
+        error: errDetail,
       });
       res.redirect(
         302,
-        `/auth/error?code=${encodeURIComponent(errCode)}&cid=${encodeURIComponent(cid)}`
+        `/auth/error?code=${encodeURIComponent(errCode)}&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(errDetail.slice(0, 220))}`
       );
     }
   });
@@ -3165,7 +3282,7 @@ export async function createApp(): Promise<express.Express> {
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.join(process.cwd(), 'dist');
 
-  if (!isProd && !process.env.VITEST && !process.env.VERCEL) {
+  if (!isProd && !process.env.VERCEL) {
     const vitePkg = 'vite';
     const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
     const vite = await createViteServer({
@@ -3216,7 +3333,7 @@ export async function syncServerlessReadinessOnce(): Promise<void> {
 }
 
 async function hydratePersistentRuntimeState() {
-  const isStrictProd = process.env.NODE_ENV === 'production' && !process.env.VITEST;
+  const isStrictProd = process.env.NODE_ENV === 'production';
   runtimeReadiness.hydrationAttempted = true;
 
   const db = await checkDatabaseReadiness();
@@ -3401,7 +3518,7 @@ const isDirectRun =
 
 export { derivGateway, hydratePersistentRuntimeState, runtimeReadiness, validateProductionEnv };
 
-if (isDirectRun && !process.env.VERCEL && !process.env.VITEST) {
+if (isDirectRun && !process.env.VERCEL) {
   startServer().catch((err) => {
     console.error('[QUANTIS] Failed to start server:', err);
     process.exit(1);

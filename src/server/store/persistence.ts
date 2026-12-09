@@ -26,7 +26,7 @@ import type {
   WatchlistGroup,
 } from '../../shared/types.ts';
 import { decryptSensitive, encryptSensitive, generateId } from '../services/crypto.ts';
-import { probePrismaConnectivity } from '../../lib/db/client.ts';
+import { getLastDbErrorMessage, probePrismaConnectivity } from '../../lib/db/client.ts';
 import {
   claimOAuthTransactionInPrisma,
   type ClaimOAuthTransactionResult,
@@ -197,10 +197,11 @@ export async function checkDatabaseReadiness(): Promise<{
   supabaseConfigured: boolean;
   detail: string;
 }> {
-  const pool = getPostgresPool();
-  const isStrictProd = process.env.NODE_ENV === 'production' && !process.env.VITEST;
+  const isStrictProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
   const supabaseConfigured = Boolean(process.env.SUPABASE_URL && (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY));
-  if (!pool) {
+  const rawDbUrl = process.env.DATABASE_URL?.trim();
+
+  if (!rawDbUrl) {
     return {
       mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',
       connected: false,
@@ -210,39 +211,54 @@ export async function checkDatabaseReadiness(): Promise<{
         : 'DATABASE_URL is not configured; using local transactional persistence store.',
     };
   }
-  try {
-    const client = await pool.connect();
-    try {
-      await client.query('SELECT 1');
-      pgAvailable = true;
-      return {
-        mode: 'POSTGRES',
-        connected: true,
-        supabaseConfigured,
-        detail: 'Connected to PostgreSQL.',
-      };
-    } finally {
-      client.release();
-    }
-  } catch (err: unknown) {
-    const prismaHealthy = await probePrismaConnectivity().catch(() => false);
-    if (prismaHealthy) {
-      pgAvailable = true;
-      return {
-        mode: 'POSTGRES',
-        connected: true,
-        supabaseConfigured,
-        detail: 'Connected to PostgreSQL (Prisma).',
-      };
-    }
-    pgAvailable = false;
+
+  const prismaHealthy = await probePrismaConnectivity().catch(() => false);
+  if (prismaHealthy) {
+    pgAvailable = true;
     return {
-      mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',
-      connected: false,
+      mode: 'POSTGRES',
+      connected: true,
       supabaseConfigured,
-      detail: `PostgreSQL unreachable: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      detail: 'Connected to PostgreSQL (Prisma).',
     };
   }
+
+  const pool = process.env.VERCEL ? null : getPostgresPool();
+  if (pool) {
+    try {
+      const client = await pool.connect();
+      try {
+        await client.query('SELECT 1');
+        pgAvailable = true;
+        return {
+          mode: 'POSTGRES',
+          connected: true,
+          supabaseConfigured,
+          detail: 'Connected to PostgreSQL.',
+        };
+      } finally {
+        client.release();
+      }
+    } catch (err: unknown) {
+      pgAvailable = false;
+      const errMsg = err instanceof Error ? err.message : 'Unknown error';
+      return {
+        mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',
+        connected: false,
+        supabaseConfigured,
+        detail: `PostgreSQL unreachable: ${errMsg}`,
+      };
+    }
+  }
+
+  pgAvailable = false;
+  const reason = getLastDbErrorMessage() || 'Connection failed';
+  return {
+    mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',
+    connected: false,
+    supabaseConfigured,
+    detail: `PostgreSQL unreachable: ${reason}`,
+  };
 }
 
 function emptyStore(): QuantisStoreData {
@@ -284,7 +300,7 @@ class PersistenceStore {
   }
 
   private loadFromDisk(): QuantisStoreData {
-    if (process.env.NODE_ENV === 'production' || process.env.VERCEL || process.env.VITEST) {
+    if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
       return emptyStore();
     }
     try {
@@ -301,7 +317,7 @@ class PersistenceStore {
 
   public flushSync(): void {
     try {
-      if (process.env.NODE_ENV === 'production' || process.env.VERCEL || process.env.VITEST) return;
+      if (process.env.NODE_ENV === 'production' || process.env.VERCEL) return;
       if (!fs.existsSync(DEFAULT_DATA_DIR)) {
         fs.mkdirSync(DEFAULT_DATA_DIR, { recursive: true });
       }
@@ -314,7 +330,7 @@ class PersistenceStore {
   }
 
   private scheduleSave(): void {
-    if (process.env.NODE_ENV === 'production' || process.env.VERCEL || process.env.NODE_ENV === 'test' || process.env.VITEST) {
+    if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
       return;
     }
     if (this.saveTimer) return;
@@ -322,10 +338,6 @@ class PersistenceStore {
       this.saveTimer = null;
       this.flushSync();
     }, 50);
-  }
-
-  public resetForTests(): void {
-    this.data = emptyStore();
   }
 
   // Decimal-safe minor-unit arithmetic helper (6 decimal places precision)

@@ -129,8 +129,8 @@ class DerivMarketGateway {
   }
 
   public async connect(): Promise<void> {
+    if (process.env.VERCEL) return;
     if (this.state === 'CONNECTED' || this.state === 'CONNECTING') return;
-    if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
 
     this.state = this.reconnectAttempt > 0 ? 'RECONNECTING' : 'CONNECTING';
     this.emitStatus();
@@ -228,7 +228,7 @@ class DerivMarketGateway {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer || process.env.VITEST || process.env.NODE_ENV === 'test') return;
+    if (this.reconnectTimer) return;
     const baseMs = Math.min(30_000, 1000 * Math.pow(2, Math.min(this.reconnectAttempt, 5)));
     const jitter = Math.floor(Math.random() * 400);
     this.reconnectAttempt += 1;
@@ -291,9 +291,6 @@ class DerivMarketGateway {
   private async oneShotPublicRpc(payload: Record<string, unknown>, timeoutMs = 10_000): Promise<Record<string, unknown>> {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return this.sendRpc(payload, timeoutMs);
-    }
-    if (process.env.VITEST || process.env.NODE_ENV === 'test') {
-      throw new Error('Deriv market feed is not currently connected.');
     }
 
     const wsUrl = this.resolvePublicWsUrl();

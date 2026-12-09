@@ -117,8 +117,8 @@ async function run() {
     });
     const body = await res.json();
     let validAuthorizeUrl = false;
-    if (body?.authorizeUrl) {
-      const parsed = new URL(String(body.authorizeUrl));
+    if (body?.authorizationUrl) {
+      const parsed = new URL(String(body.authorizationUrl));
       validAuthorizeUrl =
         parsed.protocol === 'https:' &&
         Boolean(parsed.searchParams.get('client_id')) &&
@@ -154,7 +154,7 @@ async function run() {
   const passedCount = results.filter((r) => r.passed).length;
   console.log(`\nSummary: ${passedCount}/${results.length} automated checks passed.`);
   console.log('\nManual Post-Deploy Deriv Live Checklist:');
-  console.log('  [ ] 1. Open /login and click "Continue with Deriv" -> verify full-page redirect to auth.deriv.com and clean return to /app.');
+  console.log('  [ ] 1. Open /login and click "Log in" -> verify full-page redirect to auth.deriv.com and clean return to /app.');
   console.log('  [ ] 2. Confirm REAL account is selected as active when present alongside Demo, and balance + wallet transactions match Deriv.');
   console.log('  [ ] 3. Place one minimum-stake trade on /app/trade -> verify proposal markup preview, trade execution, and automatic settlement.');
   console.log('  [ ] 4. Verify live balance & trade history persist across a hard browser reload and container restart.');

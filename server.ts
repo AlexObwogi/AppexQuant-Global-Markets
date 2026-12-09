@@ -132,15 +132,22 @@ const runtimeReadiness = {
 };
 
 async function getRateLimitKey(req: AuthedRequest): Promise<string> {
-  const claims = req.auth || (await extractSessionAsync(req));
-  if (claims?.userId) {
-    return `user:${claims.userId}:${req.path}`;
+  try {
+    const claims = req.auth || (await extractSessionAsync(req));
+    if (claims?.userId) {
+      return `user:${claims.userId}:${req.path}`;
+    }
+  } catch {
+    // Fall back to IP-based key if session lookup fails during degraded DB state
   }
   return `ip:${req.ip || 'unknown'}:${req.path}`;
 }
 
 async function isWithinRateLimit(key: string, maxHits: number, windowMs: number): Promise<boolean> {
-  const distResult = await checkDistributedRateLimitInPrisma(key, maxHits, windowMs).catch(() => null);
+  const canUseDb = validateAuthRuntimeEnv(process.env).ok;
+  const distResult = canUseDb
+    ? await checkDistributedRateLimitInPrisma(key, maxHits, windowMs).catch(() => null)
+    : null;
   if (distResult !== null) {
     return distResult;
   }
@@ -160,13 +167,17 @@ async function isWithinRateLimit(key: string, maxHits: number, windowMs: number)
 
 function rateLimit(maxHits: number, windowMs: number) {
   return async (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const key = await getRateLimitKey(req);
-    const allowed = await isWithinRateLimit(key, maxHits, windowMs);
-    if (!allowed) {
-      res.status(429).json({ error: 'Too many requests. Please wait a moment and retry.', code: 'RATE_LIMITED' });
-      return;
+    try {
+      const key = await getRateLimitKey(req);
+      const allowed = await isWithinRateLimit(key, maxHits, windowMs);
+      if (!allowed) {
+        res.status(429).json({ error: 'Too many requests. Please wait a moment and retry.', code: 'RATE_LIMITED' });
+        return;
+      }
+      next();
+    } catch (err) {
+      next(err);
     }
-    next();
   };
 }
 
@@ -400,28 +411,36 @@ async function extractSessionAsync(req: AuthedRequest): Promise<AuthSessionConte
 }
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
-  const claims = await extractSessionAsync(req);
-  if (!claims) {
-    res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
-    return;
-  }
-  req.auth = claims;
-  next();
-}
-
-function requireRoles(roles: UserRole[]) {
-  return async (req: AuthedRequest, res: Response, next: NextFunction) => {
+  try {
     const claims = await extractSessionAsync(req);
     if (!claims) {
       res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
       return;
     }
-    if (!roles.includes(claims.role)) {
-      res.status(403).json({ error: 'Insufficient role permissions.', code: 'FORBIDDEN' });
-      return;
-    }
     req.auth = claims;
     next();
+  } catch (err) {
+    next(err);
+  }
+}
+
+function requireRoles(roles: UserRole[]) {
+  return async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const claims = await extractSessionAsync(req);
+      if (!claims) {
+        res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
+        return;
+      }
+      if (!roles.includes(claims.role)) {
+        res.status(403).json({ error: 'Insufficient role permissions.', code: 'FORBIDDEN' });
+        return;
+      }
+      req.auth = claims;
+      next();
+    } catch (err) {
+      next(err);
+    }
   };
 }
 
@@ -537,58 +556,62 @@ export async function createApp(): Promise<express.Express> {
   ]);
 
   app.use('/api', async (req: AuthedRequest, res, next) => {
-    const method = req.method.toUpperCase();
-    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-      return next();
-    }
-    const fullPath = `/api${req.path}`;
-    if (CSRF_EXEMPT_PATHS.has(fullPath)) {
-      return next();
-    }
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      return next();
-    }
-    const cookies = parseCookies(req);
-    const sessionCookie = cookies[SESSION_COOKIE];
-    if (!sessionCookie) {
-      return next();
-    }
+    try {
+      const method = req.method.toUpperCase();
+      if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+        return next();
+      }
+      const fullPath = `/api${req.path}`;
+      if (CSRF_EXEMPT_PATHS.has(fullPath)) {
+        return next();
+      }
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        return next();
+      }
+      const cookies = parseCookies(req);
+      const sessionCookie = cookies[SESSION_COOKIE];
+      if (!sessionCookie) {
+        return next();
+      }
 
-    const claims = await extractSessionAsync(req);
-    if (!claims) {
-      return next();
-    }
+      const claims = await extractSessionAsync(req);
+      if (!claims) {
+        return next();
+      }
 
-    const requestOrigin = getRequestOrigin(req);
-    const allowedOrigins = new Set<string>([requestOrigin, ...getAllowedAppOrigins()]);
-    const originHeader = req.headers.origin;
-    const refererHeader = req.headers.referer;
+      const requestOrigin = getRequestOrigin(req);
+      const allowedOrigins = new Set<string>([requestOrigin, ...getAllowedAppOrigins()]);
+      const originHeader = req.headers.origin;
+      const refererHeader = req.headers.referer;
 
-    if (originHeader && !allowedOrigins.has(originHeader)) {
-      res.status(403).json({ error: 'Cross-site request blocked.', code: 'CSRF_ORIGIN_MISMATCH' });
-      return;
-    }
-    if (!originHeader && refererHeader) {
-      try {
-        const refOrigin = new URL(refererHeader).origin;
-        if (!allowedOrigins.has(refOrigin)) {
-          res.status(403).json({ error: 'Cross-site referer blocked.', code: 'CSRF_REFERER_MISMATCH' });
-          return;
-        }
-      } catch {
-        res.status(403).json({ error: 'Invalid referer header.', code: 'CSRF_REFERER_INVALID' });
+      if (originHeader && !allowedOrigins.has(originHeader)) {
+        res.status(403).json({ error: 'Cross-site request blocked.', code: 'CSRF_ORIGIN_MISMATCH' });
         return;
       }
-    }
+      if (!originHeader && refererHeader) {
+        try {
+          const refOrigin = new URL(refererHeader).origin;
+          if (!allowedOrigins.has(refOrigin)) {
+            res.status(403).json({ error: 'Cross-site referer blocked.', code: 'CSRF_REFERER_MISMATCH' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ error: 'Invalid referer header.', code: 'CSRF_REFERER_INVALID' });
+          return;
+        }
+      }
 
-    const csrfHeader = String(req.headers['x-csrf-token'] || '');
-    if (!csrfHeader || !claims.csrfToken || !timingSafeEqualStrings(csrfHeader, claims.csrfToken)) {
-      res.status(403).json({ error: 'Invalid or missing CSRF token.', code: 'CSRF_INVALID' });
-      return;
-    }
+      const csrfHeader = String(req.headers['x-csrf-token'] || '');
+      if (!csrfHeader || !claims.csrfToken || !timingSafeEqualStrings(csrfHeader, claims.csrfToken)) {
+        res.status(403).json({ error: 'Invalid or missing CSRF token.', code: 'CSRF_INVALID' });
+        return;
+      }
 
-    next();
+      next();
+    } catch (err) {
+      next(err);
+    }
   });
 
   // --- Health & Readiness ---

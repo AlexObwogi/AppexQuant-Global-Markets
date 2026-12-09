@@ -94,7 +94,19 @@ export default async function handler(req: VercelIncomingRequest, res: ServerRes
     // If Vercel already consumed the incoming stream and populated req.body,
     // mark req._body so Express's body-parser skips re-reading the ended stream.
     if (!req._body && req.body !== undefined) {
-      if (typeof req.body === 'string') {
+      if (Buffer.isBuffer(req.body)) {
+        const rawStr = req.body.toString('utf8');
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          try {
+            req.body = rawStr.trim() ? JSON.parse(rawStr) : {};
+          } catch {
+            req.body = rawStr;
+          }
+        } else {
+          req.body = rawStr;
+        }
+      } else if (typeof req.body === 'string') {
         const ct = String(req.headers['content-type'] || '').toLowerCase();
         if (ct.includes('application/json')) {
           try {

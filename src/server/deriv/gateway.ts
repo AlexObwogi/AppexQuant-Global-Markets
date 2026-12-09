@@ -491,7 +491,7 @@ class DerivMarketGateway {
     }
     try {
       const res = await this.sendOrOneShotRpc(
-        { active_symbols: 'brief', product_type: 'basic' },
+        { active_symbols: 'brief' },
         10_000
       );
       const parsed = this.parseActiveSymbolsResponse(res);
@@ -522,7 +522,7 @@ class DerivMarketGateway {
 
   private async bootstrapFeed(): Promise<void> {
     try {
-      const res = await this.sendRpc({ active_symbols: 'brief', product_type: 'basic' }, 12_000);
+      const res = await this.sendRpc({ active_symbols: 'brief' }, 12_000);
       const parsed = this.parseActiveSymbolsResponse(res);
       if (parsed.length > 0) {
         this.activeSymbols = parsed;
@@ -602,6 +602,45 @@ class DerivMarketGateway {
 
   public getTick(symbol: string): LiveTick | undefined {
     return this.latestTicks.get(symbol);
+  }
+
+  public async getOrFetchLatestTick(symbol: string): Promise<LiveTick | undefined> {
+    const clean = symbol.trim();
+    if (!clean) return undefined;
+    const cached = this.latestTicks.get(clean);
+    if (cached && Date.now() - cached.receivedAt < 15_000) {
+      return cached;
+    }
+    try {
+      const resp = await this.sendOrOneShotRpc(
+        { ticks_history: clean, end: 'latest', style: 'ticks', count: 1 },
+        8000
+      );
+      const history = resp.history as { prices?: unknown[]; times?: unknown[] } | undefined;
+      const prices = Array.isArray(history?.prices) ? history.prices : [];
+      const times = Array.isArray(history?.times) ? history.times : [];
+      const lastPrice = prices.length > 0 ? Number(prices[prices.length - 1]) : NaN;
+      if (Number.isFinite(lastPrice)) {
+        const lastEpoch = times.length > 0 ? Number(times[times.length - 1]) : Math.floor(Date.now() / 1000);
+        const now = Date.now();
+        const prevQuote = cached?.quote ?? lastPrice;
+        const liveTick: LiveTick = {
+          symbol: clean,
+          quote: lastPrice,
+          epoch: Number.isFinite(lastEpoch) ? lastEpoch : Math.floor(now / 1000),
+          changePct: prevQuote > 0 ? ((lastPrice - prevQuote) / prevQuote) * 100 : 0,
+          prevQuote,
+          receivedAt: now,
+        };
+        this.latestTicks.set(clean, liveTick);
+        this.symbolLastTickAt.set(clean, now);
+        this.lastTickAt = now;
+        return liveTick;
+      }
+    } catch {
+      // Return cached tick if upstream is unreachable
+    }
+    return cached;
   }
 
   public async getCandles(symbol: string, granularity = 60, count = 300): Promise<{

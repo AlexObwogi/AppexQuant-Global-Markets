@@ -148,7 +148,7 @@ References inspected:
 - **URL**: `wss://api.derivws.com/trading/v1/options/ws/public`
 - **Required Scope**: None (unauthenticated public market stream)
 - **Messages Sent & Response Fields**:
-  - `active_symbols`: `{ active_symbols: "brief", product_type: "basic", req_id }` -> `active_symbols[].{ underlying_symbol, underlying_symbol_name, market, submarket, pip_size, market_display_name, exchange_is_open, is_trading_suspended }`
+  - `active_symbols`: `{ active_symbols: "brief", req_id }` -> `active_symbols[].{ underlying_symbol, underlying_symbol_name, market, submarket, pip_size, market_display_name, exchange_is_open, is_trading_suspended }`
   - `ticks_history` (streaming ticks for digit analytics): `{ ticks_history: "<symbol>", end: "latest", style: "ticks", count: 1000, subscribe: 1, req_id }` -> `history.{ prices, times }`, subsequent `tick.{ symbol, quote, epoch, pip_size }`, `subscription.id`
   - `ticks`: `{ ticks: "<symbol>", subscribe: 1, req_id }` -> `tick.{ symbol, quote, bid, ask, epoch, id }`, `subscription.id`
   - `forget` / `forget_all`: `{ forget: "<subscription_id>" }` / `{ forget_all: "ticks" }`

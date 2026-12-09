@@ -629,7 +629,7 @@ describe('QUANTIS Deriv-Only OAuth, Attribution, Market Gateway & Settlement', (
 
     await (derivGateway as unknown as { bootstrapFeed: () => Promise<void> }).bootstrapFeed();
     const activeCall = sentPayloads.find((p) => p.active_symbols !== undefined);
-    expect(activeCall).toEqual({ active_symbols: 'brief', product_type: 'basic' });
+    expect(activeCall).toEqual({ active_symbols: 'brief' });
     expect(derivGateway.getActiveSymbols().some((s) => s.symbol === 'frxEURUSD' && s.pip === 0.0001)).toBe(true);
 
     const proposal = await derivGateway.getPriceProposal({

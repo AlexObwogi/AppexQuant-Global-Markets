@@ -14,7 +14,7 @@ function getSecretKey(envVar: string): string {
     );
   }
   if (!ephemeralSigningSecret) {
-    const seed = process.env.TOKEN_ENCRYPTION_KEY || process.env.SESSION_SECRET || process.env.JWT_SECRET;
+    const seed = process.env.TOKEN_ENCRYPTION_KEY || process.env.SESSION_SECRET;
     if (seed && seed.trim().length >= 16) {
       ephemeralSigningSecret = crypto.createHash('sha256').update(seed.trim()).digest('hex');
     } else {

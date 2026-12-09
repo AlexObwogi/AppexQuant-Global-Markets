@@ -314,7 +314,7 @@ class PersistenceStore {
   }
 
   private scheduleSave(): void {
-    if (process.env.NODE_ENV === 'production' || process.env.NODE_ENV === 'test' || process.env.VITEST) {
+    if (process.env.NODE_ENV === 'production' || process.env.VERCEL || process.env.NODE_ENV === 'test' || process.env.VITEST) {
       return;
     }
     if (this.saveTimer) return;

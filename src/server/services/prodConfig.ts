@@ -38,17 +38,12 @@ export function validateProductionEnv(env: Record<string, string | undefined> = 
     invalidVars.push('DIRECT_URL');
   }
 
-  const clientId = (
-    env.DERIV_CLIENT_ID ||
-    env.DERIV_APP_ID ||
-    env.VITE_DERIV_APP_ID ||
-    ''
-  ).trim();
+  const clientId = (env.DERIV_CLIENT_ID || '').trim();
   if (!clientId) {
     invalidVars.push('DERIV_CLIENT_ID');
   }
 
-  const redirectUri = (env.DERIV_REDIRECT_URI || env.VITE_REDIRECT_URI || '').trim();
+  const redirectUri = (env.DERIV_REDIRECT_URI || '').trim();
   try {
     const parsed = new URL(redirectUri);
     if (parsed.protocol !== 'https:' || parsed.pathname !== '/api/auth/deriv/callback') {
@@ -58,12 +53,7 @@ export function validateProductionEnv(env: Record<string, string | undefined> = 
     invalidVars.push('DERIV_REDIRECT_URI');
   }
 
-  const appUrl = (
-    env.APP_URL ||
-    env.NEXT_PUBLIC_SITE_URL ||
-    env.FRONTEND_ORIGIN ||
-    ''
-  ).trim();
+  const appUrl = (env.APP_URL || '').trim();
   try {
     const parsedApp = new URL(appUrl);
     if (parsedApp.protocol !== 'https:') {
@@ -86,9 +76,8 @@ export function validateProductionEnv(env: Record<string, string | undefined> = 
     }
   }
 
-  const rawScopes = (env.DERIV_OAUTH_SCOPES || env.DERIV_OAUTH_SCOPE || '').trim();
-  if (rawScopes !== '') {
-    const tokens = rawScopes.split(/[\s,+]+/).map((t) => t.trim().toLowerCase()).filter(Boolean);
+  if (env.DERIV_OAUTH_SCOPES && env.DERIV_OAUTH_SCOPES.trim() !== '') {
+    const tokens = env.DERIV_OAUTH_SCOPES.split(/[\s,+]+/).map((t) => t.trim().toLowerCase()).filter(Boolean);
     const officialSet = new Set<string>(OFFICIAL_DERIV_OAUTH2_SCOPES);
     if (tokens.some((t) => !officialSet.has(t) || t === 'application_read')) {
       invalidVars.push('DERIV_OAUTH_SCOPES');

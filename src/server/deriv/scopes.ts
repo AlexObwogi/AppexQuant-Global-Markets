@@ -37,7 +37,7 @@ export function resolveDerivOAuthScopes(
   const raw =
     rawEnvOverride !== undefined
       ? rawEnvOverride
-      : process.env.DERIV_OAUTH_SCOPES || process.env.DERIV_OAUTH_SCOPE || '';
+      : process.env.DERIV_OAUTH_SCOPES || '';
 
   const tokens = raw
     .split(/[\s,+]+/)

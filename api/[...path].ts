@@ -28,22 +28,46 @@ async function getServerlessApp(): Promise<express.Express> {
 
 export function normalizeVercelApiRequestUrl(req: VercelIncomingRequest): string {
   const rawUrl = req.url || '/';
-  if (rawUrl === '/api' || rawUrl.startsWith('/api/') || rawUrl.startsWith('/api?')) {
-    return rawUrl;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl, 'https://localhost');
+  } catch {
+    parsedUrl = new URL('/', 'https://localhost');
   }
 
   const query = req.query || {};
-  const pathParam = query['...path'] ?? query.path;
+  const pathParam =
+    query.__path ??
+    query['...path'] ??
+    query.path ??
+    parsedUrl.searchParams.get('__path') ??
+    parsedUrl.searchParams.get('...path') ??
+    parsedUrl.searchParams.get('path');
+
+  const hasRewritePathParam = pathParam !== undefined && pathParam !== null;
+  const isAlreadyConcreteApiPath =
+    parsedUrl.pathname.startsWith('/api/') &&
+    parsedUrl.pathname !== '/api/index' &&
+    !hasRewritePathParam;
+
+  if (isAlreadyConcreteApiPath || (parsedUrl.pathname === '/api' && !hasRewritePathParam)) {
+    return `${parsedUrl.pathname}${parsedUrl.search}`;
+  }
+
   const segments = Array.isArray(pathParam)
-    ? pathParam.filter(Boolean)
+    ? pathParam.flatMap((s) => s.split('/')).filter(Boolean)
     : typeof pathParam === 'string' && pathParam
       ? pathParam.split('/').filter(Boolean)
       : [];
 
-  const qIndex = rawUrl.indexOf('?');
-  const search = qIndex >= 0 ? rawUrl.slice(qIndex) : '';
+  const cleanParams = new URLSearchParams(parsedUrl.searchParams);
+  cleanParams.delete('__path');
+  cleanParams.delete('...path');
+  cleanParams.delete('path');
+
+  const queryString = cleanParams.toString();
   const pathname = segments.length > 0 ? `/api/${segments.join('/')}` : '/api';
-  return `${pathname}${search}`;
+  return queryString ? `${pathname}?${queryString}` : pathname;
 }
 
 export default async function handler(req: VercelIncomingRequest, res: ServerResponse): Promise<void> {
@@ -53,6 +77,16 @@ export default async function handler(req: VercelIncomingRequest, res: ServerRes
     // If Vercel already consumed the incoming stream and populated req.body,
     // mark req._body so Express's body-parser skips re-reading the ended stream.
     if (req.readableEnded && !req._body && req.body !== undefined) {
+      if (typeof req.body === 'string') {
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          try {
+            req.body = req.body.trim() ? JSON.parse(req.body) : {};
+          } catch {
+            // Leave raw string so downstream handlers/Express handle malformed JSON cleanly
+          }
+        }
+      }
       req._body = true;
     }
 

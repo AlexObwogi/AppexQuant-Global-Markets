@@ -1261,11 +1261,12 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.get('/api/market/ticks', (req, res) => {
-    const symbol = typeof req.query.symbol === 'string' ? req.query.symbol : undefined;
+  app.get('/api/market/ticks', async (req, res) => {
+    const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim() : undefined;
     if (symbol) {
       derivGateway.ensureSymbolSubscribed(symbol).catch(() => {});
-      res.json({ tick: derivGateway.getTick(symbol) || null, gateway: derivGateway.getStatus() });
+      const tick = (await derivGateway.getOrFetchLatestTick(symbol)) || null;
+      res.json({ tick, gateway: derivGateway.getStatus() });
       return;
     }
     res.json({ ticks: derivGateway.getLatestTicks(), gateway: derivGateway.getStatus() });

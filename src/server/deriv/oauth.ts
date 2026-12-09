@@ -77,22 +77,14 @@ function normalizeOrigin(raw?: string): string | null {
 }
 
 export function getDerivOAuthConfig(requestOrigin?: string): DerivOAuthConfig {
-  const clientId = (
-    process.env.DERIV_CLIENT_ID ||
-    process.env.DERIV_APP_ID ||
-    process.env.VITE_DERIV_APP_ID ||
-    ''
-  ).trim();
-  const authUrl = (process.env.DERIV_AUTH_URL || 'https://auth.deriv.com/oauth2/auth').trim();
-  const tokenUrl = (process.env.DERIV_TOKEN_URL || 'https://auth.deriv.com/oauth2/token').trim();
-  const apiRootUrl = normalizeDerivApiRoot(process.env.DERIV_API_BASE_URL);
+  const clientId = (process.env.DERIV_CLIENT_ID || '').trim();
+  const authUrl = 'https://auth.deriv.com/oauth2/auth';
+  const tokenUrl = 'https://auth.deriv.com/oauth2/token';
+  const apiRootUrl = normalizeDerivApiRoot();
   const apiBaseUrl = `${apiRootUrl}/trading/v1/options`;
 
   // End-user OAuth flows strictly exclude application_read
-  const rawScopeEnv =
-    process.env.DERIV_OAUTH_SCOPES?.trim() ||
-    process.env.DERIV_OAUTH_SCOPE?.trim() ||
-    undefined;
+  const rawScopeEnv = process.env.DERIV_OAUTH_SCOPES?.trim() || undefined;
   const resolvedScopes = resolveDerivOAuthScopes(rawScopeEnv, {
     allowApplicationRead: false,
   });
@@ -113,7 +105,7 @@ export function getDerivOAuthConfig(requestOrigin?: string): DerivOAuthConfig {
   const utmMedium = process.env.DERIV_UTM_MEDIUM?.trim() || undefined;
   const utmCampaign = process.env.DERIV_UTM_CAMPAIGN?.trim() || undefined;
 
-  const configuredRedirect = process.env.DERIV_REDIRECT_URI?.trim() || process.env.VITE_REDIRECT_URI?.trim();
+  const configuredRedirect = process.env.DERIV_REDIRECT_URI?.trim();
   const fallbackOrigin =
     normalizeOrigin(requestOrigin) ||
     normalizeOrigin(process.env.APP_URL) ||

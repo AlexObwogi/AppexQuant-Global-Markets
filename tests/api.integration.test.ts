@@ -4,6 +4,7 @@ import path from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server.ts';
 import vercelHandler, { normalizeVercelApiRequestUrl } from '../api/[...path].ts';
+import vercelIndexHandler from '../api/index.ts';
 import { store } from '../src/server/store/persistence.ts';
 import { generateId, generateOpaqueToken, sha256Hex } from '../src/server/services/crypto.ts';
 import { STRATEGY_TEMPLATES } from '../src/server/services/backtestEngine.ts';
@@ -563,13 +564,18 @@ describe('QUANTIS API Integration, Compliance Gates & Security Boundaries', () =
     }
   });
 
-  it('routes Vercel /api/* requests natively through api/[...path].ts without placeholder proxy 502s', async () => {
+  it('routes Vercel /api/* requests natively through api/index.ts and api/[...path].ts without placeholder proxy 502s', async () => {
     const vercelConfigRaw = fs.readFileSync(path.join(process.cwd(), 'vercel.json'), 'utf8');
     expect(vercelConfigRaw).not.toMatch(/example\.com/i);
     const vercelConfig = JSON.parse(vercelConfigRaw) as {
       rewrites?: Array<{ source: string; destination: string }>;
     };
-    expect(vercelConfig.rewrites?.some((r) => r.source.startsWith('/api'))).toBe(false);
+    expect(vercelConfig.rewrites).toEqual(
+      expect.arrayContaining([
+        { source: '/api', destination: '/api/index' },
+        { source: '/api/(.*)', destination: '/api/index?__path=$1' },
+      ])
+    );
 
     expect(
       normalizeVercelApiRequestUrl({
@@ -578,12 +584,30 @@ describe('QUANTIS API Integration, Compliance Gates & Security Boundaries', () =
       } as unknown as Parameters<typeof normalizeVercelApiRequestUrl>[0])
     ).toBe('/api/deriv/oauth/start?action=connect');
 
+    expect(
+      normalizeVercelApiRequestUrl({
+        url: '/api/index?__path=market/symbols&q=R_100',
+      } as unknown as Parameters<typeof normalizeVercelApiRequestUrl>[0])
+    ).toBe('/api/market/symbols?q=R_100');
+
+    expect(
+      normalizeVercelApiRequestUrl({
+        url: '/api/index?__path=auth/deriv/callback&code=abc&state=xyz',
+      } as unknown as Parameters<typeof normalizeVercelApiRequestUrl>[0])
+    ).toBe('/api/auth/deriv/callback?code=abc&state=xyz');
+
+    expect(
+      normalizeVercelApiRequestUrl({
+        url: '/api/index',
+      } as unknown as Parameters<typeof normalizeVercelApiRequestUrl>[0])
+    ).toBe('/api');
+
     const prevClientId = process.env.DERIV_CLIENT_ID;
     process.env.DERIV_CLIENT_ID = '999001';
     const symbolsSpy = vi.spyOn(derivGateway, 'ensureFreshSymbols').mockResolvedValue([]);
 
     const vercelServer = http.createServer((req, res) => {
-      void vercelHandler(
+      void vercelIndexHandler(
         req as Parameters<typeof vercelHandler>[0],
         res
       );
@@ -593,11 +617,11 @@ describe('QUANTIS API Integration, Compliance Gates & Security Boundaries', () =
     const vercelBase = `http://127.0.0.1:${addr.port}`;
 
     try {
-      const [healthRes, symRes, sessRes, oauthRes] = await Promise.all([
-        originalFetch(`${vercelBase}/api/health`),
-        originalFetch(`${vercelBase}/api/market/symbols`),
-        originalFetch(`${vercelBase}/api/auth/session`),
-        originalFetch(`${vercelBase}/api/deriv/oauth/start`, {
+      const [healthRes, symRes, sessRes, oauthRes, cbRes, notFoundRes] = await Promise.all([
+        originalFetch(`${vercelBase}/api/index?__path=health`),
+        originalFetch(`${vercelBase}/api/index?__path=market/symbols`),
+        originalFetch(`${vercelBase}/api/index?__path=auth/session`),
+        originalFetch(`${vercelBase}/api/index?__path=deriv/oauth/start`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -606,12 +630,19 @@ describe('QUANTIS API Integration, Compliance Gates & Security Boundaries', () =
           },
           body: JSON.stringify({ action: 'connect', destination: '/app' }),
         }),
+        originalFetch(`${vercelBase}/api/index?__path=auth/deriv/callback`, { redirect: 'manual' }),
+        originalFetch(`${vercelBase}/api/index?__path=does/not/exist`),
       ]);
 
       expect(healthRes.status).toBe(200);
       expect(symRes.status).toBe(200);
       expect(sessRes.status).toBe(200);
       expect(oauthRes.status).toBe(200);
+      expect(oauthRes.headers.get('set-cookie')).toContain('quantis_oauth_bind=');
+      expect(cbRes.status).toBe(302);
+      expect(cbRes.headers.get('location')).toContain('/auth/error?code=MISSING_PARAMS');
+      expect(notFoundRes.status).toBe(404);
+      expect(notFoundRes.headers.get('content-type')).toContain('application/json');
 
       const sessJson = (await sessRes.json()) as { authenticated?: boolean };
       expect(sessJson.authenticated).toBe(false);

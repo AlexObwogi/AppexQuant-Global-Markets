@@ -3,7 +3,7 @@
  *
  * 1. PublicDerivSocketManager:
  *    - Unauthenticated public market data only (wss://api.derivws.com/trading/v1/options/ws/public).
- *    - Uses { active_symbols: 'brief', product_type: 'basic' } and tracks is_trading_suspended.
+ *    - Uses { active_symbols: 'brief' } and tracks is_trading_suspended.
  *    - Ref-counted ticks and ticks_history (style: 'ticks', count <= 1000, subscribe: 1) streams.
  *    - Open-market 15s stale watchdog + heartbeat ping.
  *
@@ -263,7 +263,7 @@ export class PublicDerivSocketManager {
         this.emitStatus();
         this.startHeartbeat();
 
-        this.send({ active_symbols: 'brief', product_type: 'basic' })
+        this.send({ active_symbols: 'brief' })
           .then((res) => {
             if (Array.isArray(res?.active_symbols)) {
               this.activeSymbols = res.active_symbols

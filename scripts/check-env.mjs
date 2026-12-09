@@ -1,11 +1,15 @@
 /**
  * QUANTIS - Environment Build Guard
  * - Validates VITE_DERIV_*_URL contain no query params, hashes, or sensitive tokens.
- * - In Vercel production builds (VERCEL_ENV=production or VERCEL=1 & NODE_ENV=production):
- *   fails clearly (variable NAMES only, never values) if required production env vars are missing,
- *   or if DATABASE_URL / DIRECT_URL point to IPv6-only db.*.supabase.co hosts.
- * - Warns if DATABASE_URL lacks port 6543 / pgbouncer=true, or if DERIV_REDIRECT_URI and APP_URL
- *   hosts differ or reference legacy domains.
+ * - When VERCEL_ENV === 'production': fails clearly (variable NAMES and reasons only, never values)
+ *   if required production env vars are missing/invalid:
+ *     - DATABASE_URL: pooler host, port 6543, pgbouncer=true, connection_limit=1 (rejects db.*.supabase.co)
+ *     - DIRECT_URL: pooler host, port 5432 (rejects db.*.supabase.co)
+ *     - SESSION_SECRET: >= 32 chars
+ *     - DERIV_CLIENT_ID: non-empty
+ *     - APP_URL: valid https URL
+ *     - DERIV_REDIRECT_URI: valid https URL ending with /api/auth/deriv/callback with origin === APP_URL origin
+ * - In Vercel Preview (VERCEL_ENV === 'preview') or local dev, logs warnings without failing the build.
  */
 
 const cashierVarsToCheck = [
@@ -17,6 +21,15 @@ const cashierVarsToCheck = [
 
 let hasError = false;
 
+function reportIssue(isError, message) {
+  if (isError) {
+    console.error(`[QUANTIS BuildGuard] ${message}`);
+    hasError = true;
+  } else {
+    console.warn(`[QUANTIS BuildGuard] Warning: ${message}`);
+  }
+}
+
 for (const varName of cashierVarsToCheck) {
   const val = process.env[varName];
   if (val && typeof val === 'string') {
@@ -27,24 +40,21 @@ for (const varName of cashierVarsToCheck) {
         trimmed.includes('#') ||
         /token|otp|verif|session/i.test(trimmed)
       ) {
-        console.error(`[QUANTIS BuildGuard] ${varName} contains disallowed query parameters or sensitive segments.`);
-        hasError = true;
+        reportIssue(true, `${varName} contains disallowed query parameters or sensitive segments.`);
       }
     }
   }
 }
 
-const isVercelProdBuild =
-  process.env.VERCEL_ENV === 'production' ||
-  (process.env.VERCEL === '1' && process.env.NODE_ENV === 'production');
+const isVercelProdBuild = process.env.VERCEL_ENV === 'production';
 
 const requiredProdVars = [
   'DATABASE_URL',
   'DIRECT_URL',
   'SESSION_SECRET',
   'DERIV_CLIENT_ID',
-  'DERIV_REDIRECT_URI',
   'APP_URL',
+  'DERIV_REDIRECT_URI',
 ];
 
 const missingProdVars = [];
@@ -55,82 +65,117 @@ for (const name of requiredProdVars) {
   }
 }
 
-if (isVercelProdBuild && missingProdVars.length > 0) {
-  console.error(
-    `[QUANTIS BuildGuard] Missing required Vercel production environment variable(s): ${missingProdVars.join(', ')}`
-  );
-  hasError = true;
+if (missingProdVars.length > 0) {
+  if (isVercelProdBuild) {
+    reportIssue(
+      true,
+      `Missing required Vercel production environment variable(s): ${missingProdVars.join(', ')}`
+    );
+  } else if (process.env.VERCEL_ENV === 'preview') {
+    reportIssue(
+      false,
+      `Preview build missing production environment variable(s): ${missingProdVars.join(', ')}`
+    );
+  }
 }
 
 const sessionSecret = (process.env.SESSION_SECRET || '').trim();
-if (isVercelProdBuild && sessionSecret && sessionSecret.length < 32) {
-  console.error('[QUANTIS BuildGuard] SESSION_SECRET must be at least 32 characters in production.');
-  hasError = true;
+if (sessionSecret && sessionSecret.length < 32) {
+  reportIssue(isVercelProdBuild, 'SESSION_SECRET must be at least 32 characters.');
 }
 
-for (const dbVar of ['DATABASE_URL', 'DIRECT_URL']) {
-  const raw = (process.env[dbVar] || '').trim();
-  if (!raw) continue;
+function validateDbVar(varName) {
+  const raw = (process.env[varName] || '').trim();
+  if (!raw) return;
+
+  let parsed;
   try {
-    const parsed = new URL(raw);
-    if (/^db\.[a-z0-9-]+\.supabase\.co$/i.test(parsed.hostname)) {
-      const poolerHint =
-        dbVar === 'DATABASE_URL'
-          ? 'Use Supabase Transaction Pooler (port 6543, pooler.supabase.com with ?pgbouncer=true&connection_limit=1).'
-          : 'Use Supabase Session Pooler (port 5432, pooler.supabase.com).';
-      if (isVercelProdBuild || process.env.VERCEL === '1') {
-        console.error(
-          `[QUANTIS BuildGuard] ${dbVar} uses direct Supabase host (${parsed.hostname}), which is IPv6-only and unreachable from Vercel. ${poolerHint}`
-        );
-        hasError = true;
-      } else {
-        console.warn(
-          `[QUANTIS BuildGuard] Warning: ${dbVar} points to IPv6-only ${parsed.hostname}. ${poolerHint}`
-        );
-      }
-    }
-    if (dbVar === 'DATABASE_URL') {
-      const has6543 = parsed.port === '6543';
-      const hasPgbouncer = parsed.searchParams.get('pgbouncer') === 'true';
-      if (!has6543 || !hasPgbouncer) {
-        console.warn(
-          '[QUANTIS BuildGuard] Warning: DATABASE_URL should use Supabase Transaction Pooler port 6543 with ?pgbouncer=true&connection_limit=1 for serverless deployments.'
-        );
-      }
-    }
+    parsed = new URL(raw);
   } catch {
-    if (isVercelProdBuild) {
-      console.error(`[QUANTIS BuildGuard] ${dbVar} is not a valid PostgreSQL connection URL.`);
-      hasError = true;
+    reportIssue(isVercelProdBuild, `${varName} is not a valid PostgreSQL connection URL.`);
+    return;
+  }
+
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    reportIssue(isVercelProdBuild, `${varName} must use postgres:// or postgresql:// scheme.`);
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (/^db\.[a-z0-9-]+\.supabase\.co$/i.test(host)) {
+    const expectedPort = varName === 'DATABASE_URL' ? '6543' : '5432';
+    reportIssue(
+      isVercelProdBuild,
+      `${varName} uses direct Supabase host (${host}), which is IPv6-only and unreachable from Vercel. Use the Supabase IPv4 pooler host (*.pooler.supabase.com) on port ${expectedPort}.`
+    );
+    return;
+  }
+
+  const isSupabasePooler = host.includes('pooler.supabase.com');
+  if (host.includes('supabase.') && !isSupabasePooler) {
+    reportIssue(
+      isVercelProdBuild,
+      `${varName} must target the Supabase IPv4 pooler host (*.pooler.supabase.com).`
+    );
+  }
+
+  if (varName === 'DATABASE_URL') {
+    if (parsed.port !== '6543') {
+      reportIssue(isVercelProdBuild, 'DATABASE_URL must use Transaction Pooler port 6543.');
+    }
+    if (parsed.searchParams.get('pgbouncer') !== 'true') {
+      reportIssue(isVercelProdBuild, 'DATABASE_URL must include query parameter pgbouncer=true.');
+    }
+    if (parsed.searchParams.get('connection_limit') !== '1') {
+      reportIssue(isVercelProdBuild, 'DATABASE_URL must include query parameter connection_limit=1.');
+    }
+  } else if (varName === 'DIRECT_URL') {
+    if (parsed.port && parsed.port !== '5432') {
+      reportIssue(isVercelProdBuild, 'DIRECT_URL must use Session Pooler port 5432.');
     }
   }
 }
 
-const rawRedirectUri = (process.env.DERIV_REDIRECT_URI || '').trim();
+validateDbVar('DATABASE_URL');
+validateDbVar('DIRECT_URL');
+
 const rawAppUrl = (process.env.APP_URL || '').trim();
+const rawRedirectUri = (process.env.DERIV_REDIRECT_URI || '').trim();
 
-if (rawRedirectUri.toLowerCase().includes('appex-quant')) {
-  console.warn('[QUANTIS BuildGuard] Warning: DERIV_REDIRECT_URI contains legacy "appex-quant" domain. Update it to <QUANTIS_PRODUCTION_DOMAIN>/api/auth/deriv/callback.');
-}
-if (rawAppUrl.toLowerCase().includes('appex-quant')) {
-  console.warn('[QUANTIS BuildGuard] Warning: APP_URL contains legacy "appex-quant" domain. Update it to https://<QUANTIS_PRODUCTION_DOMAIN>.');
-}
-
-if (rawRedirectUri && rawAppUrl) {
+let parsedAppUrl = null;
+if (rawAppUrl) {
   try {
-    const redirectHost = new URL(rawRedirectUri).host;
-    const appHost = new URL(rawAppUrl).host;
-    if (redirectHost !== appHost) {
-      console.warn(
-        `[QUANTIS BuildGuard] Warning: DERIV_REDIRECT_URI host (${redirectHost}) differs from APP_URL host (${appHost}). Ensure both match your production QUANTIS domain.`
+    parsedAppUrl = new URL(rawAppUrl);
+    if (parsedAppUrl.protocol !== 'https:') {
+      reportIssue(isVercelProdBuild, 'APP_URL must use https:// in production.');
+    }
+  } catch {
+    reportIssue(isVercelProdBuild, 'APP_URL is not a valid URL.');
+  }
+}
+
+let parsedRedirectUri = null;
+if (rawRedirectUri) {
+  try {
+    parsedRedirectUri = new URL(rawRedirectUri);
+    if (parsedRedirectUri.protocol !== 'https:') {
+      reportIssue(isVercelProdBuild, 'DERIV_REDIRECT_URI must use https:// in production.');
+    }
+    if (parsedRedirectUri.pathname !== '/api/auth/deriv/callback') {
+      reportIssue(
+        isVercelProdBuild,
+        'DERIV_REDIRECT_URI pathname must end with /api/auth/deriv/callback.'
       );
     }
   } catch {
-    if (isVercelProdBuild) {
-      console.error('[QUANTIS BuildGuard] DERIV_REDIRECT_URI or APP_URL is not a valid URL.');
-      hasError = true;
-    }
+    reportIssue(isVercelProdBuild, 'DERIV_REDIRECT_URI is not a valid URL.');
   }
+}
+
+if (parsedAppUrl && parsedRedirectUri && parsedAppUrl.origin !== parsedRedirectUri.origin) {
+  reportIssue(
+    isVercelProdBuild,
+    'APP_URL origin does not match DERIV_REDIRECT_URI origin.'
+  );
 }
 
 if (hasError) {

@@ -87,20 +87,22 @@ export function MarketsPage() {
             Feed status: <span className="font-mono font-semibold">{gateway.state}</span> · {symbols.length} tracked instruments
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search className="w-4 h-4 text-[#6B7280] absolute left-3 top-2.5" />
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto">
+          <div className="relative w-full sm:w-56">
+            <Search className="w-4 h-4 text-[#6B7280] absolute left-3 top-3" />
             <FieldInput
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filter symbol..."
-              className="pl-9 w-52"
+              aria-label="Filter symbol"
+              className="pl-9 w-full min-h-[44px]"
             />
           </div>
           <select
             value={marketFilter}
             onChange={(e) => setMarketFilter(e.target.value)}
-            className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-white dark:bg-[#12161C] px-3 py-2 text-sm"
+            aria-label="Filter by asset class"
+            className="w-full sm:w-auto min-h-[44px] rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-white dark:bg-[#12161C] px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00B894]"
           >
             <option value="ALL">All Asset Classes</option>
             {markets.map((m) => (
@@ -235,7 +237,7 @@ export function PricingPage() {
             </div>
             <Link
               to="/register"
-              className="mt-6 block text-center rounded-lg bg-[#00B894] hover:bg-[#00A383] px-4 py-2.5 text-sm font-semibold text-white dark:text-[#0B0E11]"
+              className="mt-6 inline-flex w-full min-h-[44px] items-center justify-center text-center rounded-lg bg-[#00B894] hover:bg-[#00A383] px-4 py-2.5 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00B894] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#12161C]"
             >
               Start with {p.name}
             </Link>
@@ -319,7 +321,7 @@ export function ContactPage() {
                 className="w-full rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-white dark:bg-[#0B0E11] px-3 py-2 text-sm focus:outline-none focus:border-[#00B894]"
               />
             </div>
-            <PrimaryButton type="submit">Send Inquiry</PrimaryButton>
+            <PrimaryButton type="submit" className="min-h-[44px]">Send Inquiry</PrimaryButton>
           </form>
         )}
       </Surface>

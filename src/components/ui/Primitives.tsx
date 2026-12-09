@@ -28,7 +28,7 @@ export function PrimaryButton({
   return (
     <button
       {...props}
-      className={`inline-flex items-center justify-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] disabled:opacity-50 disabled:cursor-not-allowed px-4 py-2 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors cursor-pointer ${className}`}
+      className={`inline-flex items-center justify-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] disabled:opacity-50 disabled:cursor-not-allowed px-4 py-2 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00B894] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0B0E11] ${className}`}
     >
       {children}
     </button>
@@ -43,7 +43,7 @@ export function SecondaryButton({
   return (
     <button
       {...props}
-      className={`inline-flex items-center justify-center gap-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#171C24] hover:bg-[#EBEEF3] dark:hover:bg-[#1E242E] disabled:opacity-50 px-4 py-2 text-sm font-medium text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer ${className}`}
+      className={`inline-flex items-center justify-center gap-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#171C24] hover:bg-[#EBEEF3] dark:hover:bg-[#1E242E] disabled:opacity-50 px-4 py-2 text-sm font-medium text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00B894] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0B0E11] ${className}`}
     >
       {children}
     </button>
@@ -58,7 +58,7 @@ export function DangerButton({
   return (
     <button
       {...props}
-      className={`inline-flex items-center justify-center gap-2 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] disabled:opacity-50 px-4 py-2 text-sm font-semibold text-white transition-colors cursor-pointer ${className}`}
+      className={`inline-flex items-center justify-center gap-2 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] disabled:opacity-50 px-4 py-2 text-sm font-semibold text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0B0E11] ${className}`}
     >
       {children}
     </button>
@@ -136,7 +136,13 @@ export function StatusText({
   );
 }
 
-export function ThemeSelector({ syncBackend = false }: { syncBackend?: boolean }) {
+export function ThemeSelector({
+  syncBackend = false,
+  className = '',
+}: {
+  syncBackend?: boolean;
+  className?: string;
+}) {
   const { resolvedTheme, setMode } = useTheme();
   const isDark = resolvedTheme === 'dark';
 
@@ -158,7 +164,7 @@ export function ThemeSelector({ syncBackend = false }: { syncBackend?: boolean }
       title={isDark ? 'Night theme active — click for Light theme' : 'Light theme active — click for Night theme'}
       aria-label={isDark ? 'Switch to light theme' : 'Switch to night theme'}
       aria-pressed={isDark}
-      className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#171C24] hover:border-[#00B894] px-2.5 py-1.5 text-xs font-medium text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer whitespace-nowrap"
+      className={`inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#171C24] hover:border-[#00B894] px-2.5 py-1.5 text-xs font-medium text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00B894] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0B0E11] ${className}`}
     >
       {isDark ? (
         <>

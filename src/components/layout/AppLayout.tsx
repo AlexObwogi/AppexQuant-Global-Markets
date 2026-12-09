@@ -41,6 +41,7 @@ import { BrandMark } from '../BrandMark.tsx';
 import { ThemeSelector } from '../ui/Primitives.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
+import { CLIENT_BUILD_ID } from '../../lib/buildInfo.ts';
 import { FloatingQuantisAssistant, type AssistantWidgetMode } from '../ai/FloatingQuantisAssistant.tsx';
 
 interface NavGroup {
@@ -209,7 +210,7 @@ export function AppLayout() {
           </button>
         </div>
         {renderSidebarLinks()}
-        <div className="p-2.5 border-t border-[#E5E7EB] dark:border-[#222834]">
+        <div className="p-2.5 border-t border-[#E5E7EB] dark:border-[#222834] space-y-1.5">
           <button
             type="button"
             onClick={() => logout().then(() => navigate('/login'))}
@@ -218,6 +219,11 @@ export function AppLayout() {
             <LogOut className="w-4 h-4 shrink-0" />
             {!collapsed && <span>Sign out</span>}
           </button>
+          {!collapsed && (
+            <div className="px-2.5 text-[10px] font-mono text-[#6B7280] dark:text-[#9CA3AF] opacity-75 truncate">
+              Build {CLIENT_BUILD_ID}
+            </div>
+          )}
         </div>
       </aside>
 

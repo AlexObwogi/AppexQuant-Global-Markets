@@ -1,32 +1,109 @@
 /**
  * QUANTIS - Service Worker (v3)
- * Uses network-first for HTML navigations so new deployments load immediately,
- * while strictly bypassing all API, auth, OAuth, and callback routes.
+ * - Never caches /api/*, /auth/*, /callback*, /build-info.json, or HTML navigations.
+ * - Compares /build-info.json buildId against cached metadata and purges stale caches on mismatch.
  */
 
 const CACHE_NAME = 'quantis-shell-v3';
+const META_CACHE = 'quantis-meta-v3';
+const META_KEY = '/__quantis_build_info__';
 const STATIC_ASSETS = ['/manifest.webmanifest'];
+
+async function purgeAllCaches() {
+  const keys = await caches.keys();
+  await Promise.all(keys.map((key) => caches.delete(key)));
+}
+
+async function fetchLatestBuildInfo() {
+  try {
+    const resp = await fetch('/build-info.json', { cache: 'no-store' });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data && typeof data.buildId === 'string' ? data.buildId : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readStoredBuildId() {
+  try {
+    const cache = await caches.open(META_CACHE);
+    const match = await cache.match(META_KEY);
+    if (!match) return null;
+    const data = await match.json();
+    return data && typeof data.buildId === 'string' ? data.buildId : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeStoredBuildId(buildId) {
+  try {
+    const cache = await caches.open(META_CACHE);
+    await cache.put(
+      META_KEY,
+      new Response(JSON.stringify({ buildId }), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+  } catch {
+    // Ignore cache write errors
+  }
+}
+
+async function checkBuildVersionAndSync() {
+  const latestBuildId = await fetchLatestBuildInfo();
+  if (!latestBuildId) return;
+  const storedBuildId = await readStoredBuildId();
+  if (storedBuildId && storedBuildId !== latestBuildId) {
+    await purgeAllCaches();
+    await writeStoredBuildId(latestBuildId);
+    await self.skipWaiting();
+    await self.clients.claim();
+    return;
+  }
+  if (!storedBuildId) {
+    await writeStoredBuildId(latestBuildId);
+  }
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {})
+    (async () => {
+      const latestBuildId = await fetchLatestBuildInfo();
+      const cache = await caches.open(CACHE_NAME);
+      await cache.addAll(STATIC_ASSETS).catch(() => {});
+      if (latestBuildId) {
+        await writeStoredBuildId(latestBuildId);
+      }
+    })()
   );
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
-    )
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((key) => key !== CACHE_NAME && key !== META_CACHE)
+          .map((key) => caches.delete(key))
+      );
+      await checkBuildVersionAndSync();
+      await self.clients.claim();
+    })()
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Strictly bypass Service Worker caching for dynamic, authenticated, and OAuth endpoints
+  // Strictly bypass Service Worker caching for API, auth, OAuth, callbacks, build-info, and HTML navigations
+  const isHtmlNavigation =
+    event.request.mode === 'navigate' ||
+    Boolean(event.request.headers.get('accept')?.includes('text/html'));
+
   if (
     event.request.method !== 'GET' ||
     url.origin !== self.location.origin ||
@@ -34,6 +111,7 @@ self.addEventListener('fetch', (event) => {
     url.pathname.startsWith('/auth') ||
     url.pathname.startsWith('/callback') ||
     url.pathname.includes('/callback') ||
+    url.pathname === '/build-info.json' ||
     url.searchParams.has('oauth') ||
     url.search.includes('oauth=') ||
     url.searchParams.has('code') ||
@@ -42,40 +120,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  const isHtmlNavigation =
-    event.request.mode === 'navigate' ||
-    Boolean(event.request.headers.get('accept')?.includes('text/html'));
-
-  // Network-first for HTML documents so users always receive fresh asset hashes after deploys
   if (isHtmlNavigation) {
+    event.waitUntil(checkBuildVersionAndSync());
+    return;
+  }
+
+  // Hashed static assets under /assets/* only
+  if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
-      fetch(event.request)
-        .then((res) => {
+      caches.match(event.request).then((cachedResponse) => {
+        if (cachedResponse) {
+          return cachedResponse;
+        }
+        return fetch(event.request).then((res) => {
           if (res && res.status === 200) {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
           }
           return res;
-        })
-        .catch(() => caches.match(event.request).then((cached) => cached || caches.match('/index.html')))
+        });
+      })
     );
-    return;
   }
-
-  // Immutable hashed assets (/assets/*) and static files: cache-first with background refresh
-  event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      if (cachedResponse) {
-        return cachedResponse;
-      }
-
-      return fetch(event.request).then((res) => {
-        if (res && res.status === 200 && url.pathname.startsWith('/assets/')) {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
-        }
-        return res;
-      });
-    })
-  );
 });

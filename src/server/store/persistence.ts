@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import pkg from 'pg';
 const { Pool } = pkg;
@@ -158,7 +159,9 @@ export interface QuantisStoreData {
   aiUsageDaily: Record<string, number>; // `${userId}:${YYYY-MM-DD}` -> count
 }
 
-const DEFAULT_DATA_DIR = path.join(process.cwd(), '.quantis-data');
+const DEFAULT_DATA_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'quantis-data')
+  : path.join(process.cwd(), '.quantis-data');
 const DATA_FILE = path.join(DEFAULT_DATA_DIR, 'store.json');
 
 let pgPool: pkg.Pool | null = null;

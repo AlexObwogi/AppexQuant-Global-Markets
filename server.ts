@@ -1,4 +1,7 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+if (!process.env.VERCEL) {
+  dotenv.config();
+}
 import express, { type NextFunction, type Request, type Response } from 'express';
 import http from 'http';
 import path from 'path';
@@ -119,6 +122,10 @@ interface AuthedRequest extends Request {
 const SESSION_COOKIE = 'quantis_session';
 const OAUTH_BIND_COOKIE = 'quantis_oauth_bind';
 const RATE_BUCKETS = new Map<string, { count: number; resetAt: number }>();
+
+export function getBuildId(): string {
+  return process.env.QUANTIS_BUILD_ID || process.env.VERCEL_GIT_COMMIT_SHA || 'dev-local';
+}
 
 const runtimeReadiness = {
   hydrationAttempted: false,
@@ -614,8 +621,30 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  // --- Health & Readiness ---
+  // --- Build Proof & Health / Readiness ---
+  app.get('/api/ping', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      buildId: getBuildId(),
+      node: process.version,
+      vercel: Boolean(process.env.VERCEL),
+      region: process.env.VERCEL_REGION || null,
+    });
+  });
+
+  app.get('/build-info.json', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      buildId: getBuildId(),
+      builtAt: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/health', async (_req, res) => {
+    if (process.env.VERCEL && !runtimeReadiness.hydrationAttempted) {
+      await syncServerlessReadinessOnce();
+    }
     const db = await checkDatabaseReadiness();
     const envCheck = validateAuthRuntimeEnv(process.env);
     const feedStatus = derivGateway.getStatus();
@@ -636,6 +665,7 @@ export async function createApp(): Promise<express.Express> {
     res.json({
       status: db.connected && envCheck.ok ? 'ok' : 'degraded',
       platform: 'QUANTIS',
+      buildId: getBuildId(),
       timestamp: new Date().toISOString(),
       database: db,
       env: {
@@ -668,19 +698,32 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.get('/api/ready', async (_req, res) => {
-    const db = await checkDatabaseReadiness();
-    const leader = leaderLock.hasConnectionUrl() ? leaderLock.isLeader() : true;
-    const ready = Boolean(db.connected && runtimeReadiness.hydrationComplete && leader);
-    res.status(ready ? 200 : 503).json({
-      ready,
-      status: ready ? 'ready' : 'not_ready',
-      databaseConnected: db.connected,
-      hydrated: runtimeReadiness.hydrationComplete,
-      migrationsVerified: runtimeReadiness.migrationsVerified,
-      leader,
-      hydratedUsers: runtimeReadiness.hydratedUsers,
-      detail: db.detail,
-    });
+    try {
+      if (process.env.VERCEL && !runtimeReadiness.hydrationAttempted) {
+        await syncServerlessReadinessOnce();
+      }
+      const db = await checkDatabaseReadiness();
+      const leader = leaderLock.hasConnectionUrl() ? leaderLock.isLeader() : true;
+      const ready = Boolean(db.connected && runtimeReadiness.hydrationComplete && leader);
+      res.status(ready ? 200 : 503).json({
+        ready,
+        status: ready ? 'ready' : 'not_ready',
+        buildId: getBuildId(),
+        databaseConnected: db.connected,
+        hydrated: runtimeReadiness.hydrationComplete,
+        migrationsVerified: runtimeReadiness.migrationsVerified,
+        leader,
+        hydratedUsers: runtimeReadiness.hydratedUsers,
+        detail: db.detail,
+      });
+    } catch (err: unknown) {
+      res.status(503).json({
+        ready: false,
+        status: 'not_ready',
+        buildId: getBuildId(),
+        detail: err instanceof Error ? err.message : 'Readiness probe failed.',
+      });
+    }
   });
 
   // --- Deriv-Only Authentication & Session Routes ---

@@ -4,11 +4,14 @@
   "version": "1.0.0",
   "description": "QUANTIS — Precision. Intelligence. Control. Quantitative trading, automation, and financial management platform.",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "worker": "tsx src/server/workers/runWorker.ts",
-    "build": "VITE_DERIV_DEPOSIT_URL=https://home.deriv.com node scripts/check-env.mjs && prisma generate --schema=./src/lib/db/schema.prisma && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --tree-shaking=true --minify-syntax --define:process.env.NODE_ENV='\"production\"' --outfile=server-dist/server.cjs && esbuild api/_handler.ts --bundle --platform=node --format=cjs --external:@prisma/client --external:.prisma/client --external:prisma --external:vite --tree-shaking=true --minify-syntax --minify-whitespace --define:process.env.NODE_ENV='\"production\"' --outfile=api/_bundle.cjs && node scripts/verify-api-bundle.mjs",
-    "build:vercel": "VITE_DERIV_DEPOSIT_URL=https://home.deriv.com node scripts/check-env.mjs && prisma generate --schema=./src/lib/db/schema.prisma && vite build && esbuild api/_handler.ts --bundle --platform=node --format=cjs --external:@prisma/client --external:.prisma/client --external:prisma --external:vite --tree-shaking=true --minify-syntax --minify-whitespace --define:process.env.NODE_ENV='\"production\"' --outfile=api/_bundle.cjs && node scripts/verify-api-bundle.mjs",
+    "build": "node scripts/build-vercel.mjs --with-server",
+    "build:vercel": "node scripts/build-vercel.mjs",
     "postinstall": "prisma generate --schema=./src/lib/db/schema.prisma",
     "start": "node server-dist/server.cjs",
     "lint": "tsc --noEmit",

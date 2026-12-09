@@ -43,6 +43,9 @@ class PostgresLeaderLock {
   }
 
   public async start(callbacks: LeaderLockCallbacks = {}, pollIntervalMs = 10_000): Promise<boolean> {
+    if (process.env.VERCEL) {
+      return false;
+    }
     this.callbacks = callbacks;
     if (this.running) {
       return this.leader;

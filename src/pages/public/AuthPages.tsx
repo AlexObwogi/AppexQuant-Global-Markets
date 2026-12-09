@@ -74,21 +74,24 @@ export function LoginPage() {
           </div>
         )}
 
-        <div className="mt-6 space-y-2.5">
+        <div className="mt-6 space-y-4">
           <PrimaryButton
             type="button"
             disabled={busy}
             onClick={() => handleDerivOAuth('connect')}
-            className="w-full py-2.5"
+            className="w-full min-h-[44px] py-2.5"
           >
             {busy ? 'Redirecting...' : 'Log in'}
           </PrimaryButton>
-          <Link
-            to={nextPath !== '/app' ? `/register?next=${encodeURIComponent(nextPath)}` : '/register'}
-            className="block w-full text-center rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors"
-          >
-            Sign up
-          </Link>
+          <p className="text-center text-sm text-[#6B7280] dark:text-[#9CA3AF]">
+            New here?{' '}
+            <Link
+              to={nextPath !== '/app' ? `/register?next=${encodeURIComponent(nextPath)}` : '/register'}
+              className="font-semibold text-[#00B894] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00B894] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#12161C] rounded px-1 py-1 inline-flex items-center min-h-[44px]"
+            >
+              Sign up
+            </Link>
+          </p>
         </div>
 
         <p className="mt-5 text-center text-[11px] text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">
@@ -144,21 +147,24 @@ export function RegisterPage() {
           </div>
         )}
 
-        <div className="mt-6 space-y-2.5">
+        <div className="mt-6 space-y-4">
           <PrimaryButton
             type="button"
             disabled={busy}
             onClick={() => handleDerivOAuth('signup')}
-            className="w-full py-2.5"
+            className="w-full min-h-[44px] py-2.5"
           >
             {busy ? 'Redirecting...' : 'Sign up'}
           </PrimaryButton>
-          <Link
-            to={nextPath !== '/app' ? `/login?next=${encodeURIComponent(nextPath)}` : '/login'}
-            className="block w-full text-center rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] hover:border-[#00B894] px-4 py-2.5 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors"
-          >
-            Log in
-          </Link>
+          <p className="text-center text-sm text-[#6B7280] dark:text-[#9CA3AF]">
+            Already have an account?{' '}
+            <Link
+              to={nextPath !== '/app' ? `/login?next=${encodeURIComponent(nextPath)}` : '/login'}
+              className="font-semibold text-[#00B894] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00B894] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#12161C] rounded px-1 py-1 inline-flex items-center min-h-[44px]"
+            >
+              Log in
+            </Link>
+          </p>
         </div>
 
         <p className="mt-5 text-center text-[11px] text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">

@@ -15,10 +15,8 @@ import { useMarket } from '../../context/MarketContext.tsx';
 import { Surface } from '../../components/ui/Primitives.tsx';
 
 export function HomePage() {
-  const { user, startDerivOAuth } = useAuth();
+  const { user } = useAuth();
   const { symbols, ticks, gateway, subscribeMany } = useMarket();
-  const [authError, setAuthError] = React.useState('');
-  const [authBusy, setAuthBusy] = React.useState<'connect' | 'signup' | null>(null);
   const featured = symbols.slice(0, 6);
   const featuredKey = featured.map((s) => s.symbol).join(',');
 
@@ -28,21 +26,15 @@ export function HomePage() {
     }
   }, [featuredKey, subscribeMany]);
 
-  const handleHeroAuth = (action: 'connect' | 'signup') => {
-    setAuthError('');
-    setAuthBusy(action);
-    startDerivOAuth('/app', action).catch((err: unknown) => {
-      setAuthError(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
-      setAuthBusy(null);
-    });
-  };
+  const focusRing =
+    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00B894] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0B0E11]';
 
   return (
     <div>
       {/* Hero Section */}
       <section className="border-b border-[#E5E7EB] dark:border-[#222834] bg-[#FFFFFF] dark:bg-[#0B0E11]">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 py-16 sm:py-24 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
-          <div className="lg:col-span-7">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 py-14 sm:py-24 grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
+          <div className="lg:col-span-7 min-w-0">
             <p className="text-xs font-semibold uppercase tracking-widest text-[#00B894]">
               Quantitative Trading & Intelligence
             </p>
@@ -52,66 +44,57 @@ export function HomePage() {
             <p className="mt-5 text-base sm:text-lg text-[#6B7280] dark:text-[#9CA3AF] max-w-2xl leading-relaxed">
               QUANTIS brings live Deriv market streaming, deterministic strategy backtesting, automated bot execution, independent risk enforcement, and multi-account wallet management into a single institutional workspace.
             </p>
-            <div className="mt-8 flex flex-wrap items-center gap-3">
+            <div className="mt-8 flex flex-col sm:flex-row sm:items-center gap-3">
               {user ? (
                 <Link
                   to="/app"
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-5 py-3 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors"
+                  className={`inline-flex w-full sm:w-auto min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-5 py-3 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors whitespace-nowrap ${focusRing}`}
                 >
                   Open Workspace
                   <ArrowRight className="w-4 h-4" />
                 </Link>
               ) : (
-                <>
-                  <button
-                    type="button"
-                    disabled={authBusy !== null}
-                    onClick={() => handleHeroAuth('connect')}
-                    className="inline-flex items-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] disabled:opacity-60 px-5 py-3 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors cursor-pointer"
-                  >
-                    {authBusy === 'connect' ? 'Redirecting...' : 'Log in'}
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={authBusy !== null}
-                    onClick={() => handleHeroAuth('signup')}
-                    className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#12161C] hover:border-[#00B894] disabled:opacity-60 px-5 py-3 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors cursor-pointer"
-                  >
-                    {authBusy === 'signup' ? 'Redirecting...' : 'Sign up'}
-                  </button>
-                </>
+                <Link
+                  to="/register"
+                  className={`inline-flex w-full sm:w-auto min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#00B894] hover:bg-[#00A383] px-5 py-3 text-sm font-semibold text-white dark:text-[#0B0E11] transition-colors whitespace-nowrap ${focusRing}`}
+                >
+                  Get started
+                  <ArrowRight className="w-4 h-4" />
+                </Link>
               )}
               <Link
                 to="/markets"
-                className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#12161C] hover:border-[#00B894] px-5 py-3 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors"
+                className={`inline-flex w-full sm:w-auto min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#12161C] hover:border-[#00B894] px-5 py-3 text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] transition-colors whitespace-nowrap ${focusRing}`}
               >
                 Explore Live Markets
               </Link>
             </div>
-            {authError && (
-              <div
-                role="alert"
-                className="mt-4 max-w-xl rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444] break-words"
-              >
-                {authError}
-              </div>
-            )}
             {!user && (
-              <p className="mt-3 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-                Trading accounts and settlement are provided by Deriv. Derivatives trading involves substantial risk of loss.
-              </p>
+              <>
+                <p className="mt-4 text-sm text-[#6B7280] dark:text-[#9CA3AF]">
+                  Already have an account?{' '}
+                  <Link
+                    to="/login"
+                    className={`font-semibold text-[#00B894] hover:underline rounded px-1 py-1 ${focusRing}`}
+                  >
+                    Log in
+                  </Link>
+                </p>
+                <p className="mt-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                  Trading accounts and settlement are provided by Deriv. Derivatives trading involves substantial risk of loss.
+                </p>
+              </>
             )}
           </div>
 
-          <div className="lg:col-span-5">
-            <Surface className="p-5">
-              <div className="flex items-center justify-between pb-3 border-b border-[#E5E7EB] dark:border-[#222834]">
-                <div className="flex items-center gap-2 text-sm font-semibold">
-                  <Activity className="w-4 h-4 text-[#00B894]" />
-                  <span>Deriv Market Stream</span>
+          <div className="lg:col-span-5 min-w-0">
+            <Surface className="p-4 sm:p-5">
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E5E7EB] dark:border-[#222834]">
+                <div className="flex items-center gap-2 text-sm font-semibold min-w-0">
+                  <Activity className="w-4 h-4 text-[#00B894] shrink-0" />
+                  <span className="truncate">Deriv Market Stream</span>
                 </div>
-                <span className="text-xs font-mono text-[#6B7280] dark:text-[#9CA3AF]">
+                <span className="text-xs font-mono text-[#6B7280] dark:text-[#9CA3AF] shrink-0">
                   {gateway.state}
                 </span>
               </div>
@@ -121,12 +104,12 @@ export function HomePage() {
                   const tick = ticks[item.symbol];
                   const up = (tick?.changePct ?? 0) >= 0;
                   return (
-                    <div key={item.symbol} className="py-3 flex items-center justify-between gap-4">
+                    <div key={item.symbol} className="py-3 flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="text-sm font-semibold text-[#111827] dark:text-[#F5F7FA] truncate">
                           {item.displayName}
                         </div>
-                        <div className="text-xs font-mono text-[#6B7280] dark:text-[#9CA3AF]">
+                        <div className="text-xs font-mono text-[#6B7280] dark:text-[#9CA3AF] truncate">
                           {item.symbol} · {item.marketDisplayName}
                         </div>
                       </div>
@@ -146,9 +129,9 @@ export function HomePage() {
                 })}
               </div>
 
-              <div className="pt-3 border-t border-[#E5E7EB] dark:border-[#222834] flex items-center justify-between text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+              <div className="pt-3 border-t border-[#E5E7EB] dark:border-[#222834] flex flex-wrap items-center justify-between gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                 <span>Real-time WebSocket feed</span>
-                <Link to="/markets" className="text-[#00B894] font-semibold hover:underline">
+                <Link to="/markets" className={`text-[#00B894] font-semibold hover:underline rounded px-1 py-0.5 ${focusRing}`}>
                   View all instruments
                 </Link>
               </div>

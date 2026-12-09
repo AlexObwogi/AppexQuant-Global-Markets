@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import type express from 'express';
-import { createApp, syncServerlessReadinessOnce } from '../server.ts';
+import { createApp, getBuildId } from '../server.ts';
 import { logger } from '../src/server/services/logger.ts';
 
 type VercelIncomingRequest = IncomingMessage & {
@@ -15,10 +15,7 @@ let appPromise: Promise<express.Express> | null = null;
 
 async function getServerlessApp(): Promise<express.Express> {
   if (!appPromise) {
-    appPromise = (async () => {
-      await syncServerlessReadinessOnce();
-      return createApp();
-    })().catch((err) => {
+    appPromise = createApp().catch((err) => {
       appPromise = null;
       throw err;
     });
@@ -90,6 +87,23 @@ export function normalizeVercelApiRequestUrl(req: VercelIncomingRequest): string
 export default async function handler(req: VercelIncomingRequest, res: ServerResponse): Promise<void> {
   try {
     req.url = normalizeVercelApiRequestUrl(req);
+    const reqPathname = (req.url || '').split('?')[0];
+
+    if (req.method === 'GET' && reqPathname === '/api/ping') {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(
+        JSON.stringify({
+          ok: true,
+          buildId: getBuildId(),
+          node: process.version,
+          vercel: Boolean(process.env.VERCEL),
+          region: process.env.VERCEL_REGION || null,
+        })
+      );
+      return;
+    }
 
     // If Vercel already consumed the incoming stream and populated req.body,
     // mark req._body so Express's body-parser skips re-reading the ended stream.

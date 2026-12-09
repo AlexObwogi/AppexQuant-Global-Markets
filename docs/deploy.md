@@ -1,15 +1,15 @@
 # QUANTIS Production Deployment Guide
 
-QUANTIS deploys to **Vercel** as a unified Vite SPA + Serverless API (`dist/` + `api/index.js` loading the self-contained `api/_bundle.cjs` bundle), backed by **Supabase PostgreSQL** via Prisma.
+QUANTIS deploys to **Vercel** (`https://appex-quant-global-markets.vercel.app`) as a unified Vite SPA + Serverless API (`dist/` + `api/index.js` loading the self-contained `api/_bundle.cjs` bundle), backed by **Supabase PostgreSQL** via Prisma.
 
-> **Background Workers & Upstream WebSockets:** Serverless functions on Vercel are stateless request/response handlers (`botEngine`, `tradeSettler`, and `derivGateway.connect()` are automatically disabled when `VERCEL` is set). If you run continuous server-side automated trading loops, also deploy the persistent worker entrypoint (`npm run build && npm run worker` or `npm start`) on a long-lived Node host (Railway, Fly.io, Render, or Cloud Run `min-instances=1`) connected to the same PostgreSQL database with `DIRECT_URL` for the single-leader advisory lock.
+> **Background Workers & Upstream WebSockets:** Serverless functions on Vercel are stateless request/response handlers (`botEngine`, `tradeSettler`, `leaderLock`, and `derivGateway.connect()` are automatically disabled when `VERCEL` is set). If you run continuous server-side automated trading loops, also deploy the persistent worker entrypoint (`npm run build && npm run worker` or `npm start`) on a long-lived Node host (Railway, Fly.io, Render, or Cloud Run `min-instances=1`) connected to the same PostgreSQL database with `DIRECT_URL` for the single-leader advisory lock.
 
 ---
 
 ## 1. Vercel Serverless & Region Alignment (`vercel.json`)
 
 - `vercel.json` builds with `npm run build:vercel`, outputs static assets to `dist/`, packages `api/index.js` with `includeFiles: "{api/_bundle.cjs,node_modules/.prisma/**,node_modules/@prisma/client/**}"`, and rewrites `/api/(.*)` -> `/api?__path=$1` (with SPA fallback to `/index.html`).
-- **Recommended Region Pinning:** To minimize database round-trip latency and cold-start overhead, optionally add `"regions": ["<your-region>"]` (for example `"iad1"` for US East or `"fra1"` for EU Frankfurt) to `vercel.json` matching your Supabase project's region.
+- **Recommended Region Pinning:** To minimize database round-trip latency and cold-start overhead, optionally add `"regions": ["<your-region>"]` (for example `"iad1"` or `"fra1"`) to `vercel.json` matching your Supabase project's region.
 
 ---
 
@@ -34,8 +34,8 @@ Configure these in **Vercel -> Project Settings -> Environment Variables** (Prod
 | `DIRECT_URL` | Supabase Session Pooler URL (`postgresql://postgres.<ref>:<pass>@aws-0-<region>.pooler.supabase.com:5432/postgres`) |
 | `SESSION_SECRET` | Cryptographically random secret, minimum **32 characters** |
 | `DERIV_CLIENT_ID` | Registered Deriv OAuth App ID |
-| `DERIV_REDIRECT_URI` | Exact HTTPS canonical callback URL (`https://<QUANTIS_PRODUCTION_DOMAIN>/api/auth/deriv/callback`) |
-| `APP_URL` | Canonical HTTPS production web origin (`https://<QUANTIS_PRODUCTION_DOMAIN>`) |
+| `DERIV_REDIRECT_URI` | `https://appex-quant-global-markets.vercel.app/api/auth/deriv/callback` |
+| `APP_URL` | `https://appex-quant-global-markets.vercel.app` |
 
 Optional / Conditional:
 - `DERIV_CLIENT_SECRET` (only if your Deriv app uses `client_secret_post`; PKCE public clients omit it)
@@ -49,10 +49,11 @@ Optional / Conditional:
 
 ## 4. Health & Readiness Verification
 
-- `GET /api/health` returns `{ status, database: { mode, connected, detail }, env: { missing, invalid }, migrationsVerified, ... }` with HTTP `200`.
+- `GET /api/ping` returns `{ ok: true, buildId, node, vercel, region }` with HTTP `200` and zero DB/env dependencies.
+- `GET /api/health` returns `{ status, buildId, database: { mode, connected, detail }, env: { missing, invalid }, migrationsVerified, ... }` with HTTP `200`.
 - `GET /api/ready` returns `200` when the database is connected and workspace readiness checks succeed (`503` otherwise).
 
 Run automated post-deploy smoke checks:
 ```bash
-PROD_URL=https://<QUANTIS_PRODUCTION_DOMAIN> node scripts/smoke-prod.mjs
+PROD_URL=https://appex-quant-global-markets.vercel.app node scripts/smoke-prod.mjs
 ```

@@ -33,6 +33,106 @@ export function getLastDbErrorMessage(): string | null {
   return lastDbErrorMessage;
 }
 
+export function classifyDatabaseError(errOrMessage: unknown): {
+  summary: string;
+  code: string;
+  hint: string;
+} {
+  const summary = sanitizeDbErrorMessage(errOrMessage);
+  const lower = summary.toLowerCase();
+
+  if (
+    lower.includes('database_url is not configured') ||
+    lower.includes('not configured')
+  ) {
+    return {
+      summary,
+      code: 'DB_URL_MISSING',
+      hint: 'Set DATABASE_URL (Supabase IPv4 Transaction Pooler port 6543 with ?pgbouncer=true&connection_limit=1) in Vercel Environment Variables.',
+    };
+  }
+
+  if (
+    /db\.[a-z0-9-]+\.supabase\.co/i.test(summary) &&
+    (lower.includes('enotfound') ||
+      lower.includes('can\'t reach') ||
+      lower.includes('enetunreach') ||
+      lower.includes('getaddrinfo') ||
+      lower.includes('please make sure your database server is running'))
+  ) {
+    return {
+      summary,
+      code: 'DB_DIRECT_HOST_UNREACHABLE',
+      hint: 'DATABASE_URL uses the IPv6-only direct Supabase host (db.*.supabase.co). Switch DATABASE_URL to the Supabase IPv4 Transaction Pooler (*.pooler.supabase.com:6543?pgbouncer=true&connection_limit=1) and DIRECT_URL to Session Pooler port 5432.',
+    };
+  }
+
+  if (lower.includes('enotfound') || lower.includes('eai_again') || lower.includes('getaddrinfo')) {
+    return {
+      summary,
+      code: 'DB_HOST_NOT_FOUND',
+      hint: 'Database hostname could not be resolved. Verify DATABASE_URL uses the exact Supabase IPv4 Transaction Pooler host (*.pooler.supabase.com:6543).',
+    };
+  }
+
+  if (
+    lower.includes('password authentication failed') ||
+    lower.includes('tenant or user not found') ||
+    lower.includes('28p01') ||
+    lower.includes('sasl')
+  ) {
+    return {
+      summary,
+      code: 'DB_AUTH_FAILED',
+      hint: 'PostgreSQL authentication failed. For Supabase pooler URLs, use username postgres.<project-ref> (not bare postgres) and URL-encode any special characters in the password.',
+    };
+  }
+
+  if (
+    (lower.includes('relation') && lower.includes('does not exist')) ||
+    lower.includes('p2021') ||
+    (lower.includes('table') && lower.includes('does not exist'))
+  ) {
+    return {
+      summary,
+      code: 'DB_MIGRATIONS_MISSING',
+      hint: 'Required database tables are missing. Run: npx prisma migrate deploy --schema=./src/lib/db/schema.prisma',
+    };
+  }
+
+  if (lower.includes('ssl') || lower.includes('certificate')) {
+    return {
+      summary,
+      code: 'DB_SSL_ERROR',
+      hint: 'PostgreSQL SSL negotiation failed. Verify your Supabase pooler connection string and ?sslmode=require parameter.',
+    };
+  }
+
+  if (
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnrefused') ||
+    lower.includes('enetunreach') ||
+    lower.includes('p1001') ||
+    lower.includes('p1002') ||
+    lower.includes('can\'t reach database server') ||
+    lower.includes('please make sure your database server is running')
+  ) {
+    return {
+      summary,
+      code: 'DB_CONNECTION_TIMEOUT',
+      hint: 'Unable to reach PostgreSQL. Confirm DATABASE_URL points to Supabase Transaction Pooler (*.pooler.supabase.com:6543?pgbouncer=true&connection_limit=1) and that the Supabase project is active (not paused).',
+    };
+  }
+
+  return {
+    summary,
+    code: 'DATABASE_UNAVAILABLE',
+    hint: 'Verify DATABASE_URL (Supabase IPv4 Transaction Pooler port 6543 with ?pgbouncer=true&connection_limit=1) and confirm Prisma migrations are applied.',
+  };
+}
+
 export function getNormalizedDatabaseUrl(): string | null {
   const raw = process.env.DATABASE_URL?.trim();
   if (!raw) return null;

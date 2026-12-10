@@ -17,7 +17,7 @@ import {
 } from './src/server/services/crypto.ts';
 import { getPlanEntitlements, PLAN_ENTITLEMENTS } from './src/server/services/entitlements.ts';
 import { checkDatabaseReadiness, store, type StoredAuthUser } from './src/server/store/persistence.ts';
-import { getPrismaClient } from './src/lib/db/client.ts';
+import { classifyDatabaseError, getPrismaClient } from './src/lib/db/client.ts';
 import {
   checkDistributedRateLimitInPrisma,
   cleanupExpiredPersistenceRowsInPrisma,
@@ -178,7 +178,11 @@ function rateLimit(maxHits: number, windowMs: number) {
       const key = await getRateLimitKey(req);
       const allowed = await isWithinRateLimit(key, maxHits, windowMs);
       if (!allowed) {
-        res.status(429).json({ error: 'Too many requests. Please wait a moment and retry.', code: 'RATE_LIMITED' });
+        res.status(429).json({
+          error: 'Too many requests. Please wait a moment and retry.',
+          code: 'RATE_LIMITED',
+          hint: 'Wait 60 seconds before retrying authentication.',
+        });
         return;
       }
       next();
@@ -192,7 +196,6 @@ function getAllowedAppOrigins(): string[] {
   const candidates = [
     process.env.APP_URL,
     process.env.NEXT_PUBLIC_SITE_URL,
-    process.env.FRONTEND_ORIGIN,
     ...(process.env.ALLOWED_CORS_ORIGINS || '').split(','),
   ]
     .map((v) => v?.trim())
@@ -421,13 +424,28 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   try {
     const claims = await extractSessionAsync(req);
     if (!claims) {
-      res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
+      res.status(401).json({
+        error: 'Authentication required.',
+        code: 'UNAUTHORIZED',
+        hint: 'Sign in with Deriv to create an active session before accessing this endpoint.',
+      });
       return;
     }
     req.auth = claims;
     next();
-  } catch (err) {
-    next(err);
+  } catch (err: unknown) {
+    const classified = classifyDatabaseError(err);
+    const isDb =
+      classified.code !== 'DATABASE_UNAVAILABLE' ||
+      /prisma|postgres|database|p100|p202/i.test(err instanceof Error ? err.message : '');
+    res.status(isDb ? 503 : 500).json({
+      error: 'Authentication verification failed.',
+      detail: classified.summary,
+      code: isDb ? classified.code : 'AUTH_CHECK_FAILED',
+      hint: isDb
+        ? classified.hint
+        : 'Retry signing in with Deriv or inspect /api/health diagnostics.',
+    });
   }
 }
 
@@ -593,25 +611,41 @@ export async function createApp(): Promise<express.Express> {
       const refererHeader = req.headers.referer;
 
       if (originHeader && !allowedOrigins.has(originHeader)) {
-        res.status(403).json({ error: 'Cross-site request blocked.', code: 'CSRF_ORIGIN_MISMATCH' });
+        res.status(403).json({
+          error: 'Cross-site request blocked.',
+          code: 'CSRF_ORIGIN_MISMATCH',
+          hint: 'Ensure requests originate from APP_URL (https://appex-quant-global-markets.vercel.app) and APP_URL matches the live domain.',
+        });
         return;
       }
       if (!originHeader && refererHeader) {
         try {
           const refOrigin = new URL(refererHeader).origin;
           if (!allowedOrigins.has(refOrigin)) {
-            res.status(403).json({ error: 'Cross-site referer blocked.', code: 'CSRF_REFERER_MISMATCH' });
+            res.status(403).json({
+              error: 'Cross-site referer blocked.',
+              code: 'CSRF_REFERER_MISMATCH',
+              hint: 'Ensure requests originate from APP_URL and APP_URL matches the live domain.',
+            });
             return;
           }
         } catch {
-          res.status(403).json({ error: 'Invalid referer header.', code: 'CSRF_REFERER_INVALID' });
+          res.status(403).json({
+            error: 'Invalid referer header.',
+            code: 'CSRF_REFERER_INVALID',
+            hint: 'Retry from a standard browser session on the primary site URL.',
+          });
           return;
         }
       }
 
       const csrfHeader = String(req.headers['x-csrf-token'] || '');
       if (!csrfHeader || !claims.csrfToken || !timingSafeEqualStrings(csrfHeader, claims.csrfToken)) {
-        res.status(403).json({ error: 'Invalid or missing CSRF token.', code: 'CSRF_INVALID' });
+        res.status(403).json({
+          error: 'Invalid or missing CSRF token.',
+          code: 'CSRF_INVALID',
+          hint: 'Refresh the page to sync your CSRF token or log in again.',
+        });
         return;
       }
 
@@ -642,7 +676,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.get('/api/health', async (_req, res) => {
-    if (process.env.VERCEL && !runtimeReadiness.hydrationAttempted) {
+    if (process.env.VERCEL && !runtimeReadiness.hydrationComplete) {
       await syncServerlessReadinessOnce();
     }
     const db = await checkDatabaseReadiness();
@@ -652,6 +686,39 @@ export async function createApp(): Promise<express.Express> {
     const cfg = getDerivOAuthConfig();
     const openTrades = store.listTrades().filter((t) => t.status === 'OPEN' || t.status === 'UNCERTAIN').length;
     const runningBots = store.listBots().filter((b) => b.state === 'RUNNING').length;
+
+    let migrationsApplied = Boolean(db.connected && runtimeReadiness.migrationsVerified);
+    if (db.connected && !migrationsApplied) {
+      const mig = await verifyMigrationsAppliedInPrisma().catch(() => ({ applied: false, appliedCount: 0 }));
+      migrationsApplied = Boolean(mig.applied);
+      runtimeReadiness.migrationsVerified = migrationsApplied;
+    }
+
+    const redirectUriMatchesAppUrl = (() => {
+      try {
+        const rawApp = (process.env.APP_URL || '').trim();
+        const rawRedir = (process.env.DERIV_REDIRECT_URI || '').trim();
+        if (!rawApp || !rawRedir) return false;
+        const appParsed = new URL(rawApp);
+        const redirParsed = new URL(rawRedir);
+        return (
+          appParsed.protocol === 'https:' &&
+          redirParsed.protocol === 'https:' &&
+          redirParsed.pathname.replace(/\/+$/, '') === '/api/auth/deriv/callback' &&
+          appParsed.origin === redirParsed.origin
+        );
+      } catch {
+        return false;
+      }
+    })();
+
+    const diagnostics = {
+      sessionSecretOk: Boolean((process.env.SESSION_SECRET || '').trim().length >= 32),
+      derivClientIdSet: Boolean((process.env.DERIV_CLIENT_ID || '').trim()),
+      redirectUriMatchesAppUrl,
+      databaseReachable: Boolean(db.connected),
+      migrationsApplied,
+    };
 
     let oauthWellKnownReachable: boolean | null = null;
     try {
@@ -667,6 +734,7 @@ export async function createApp(): Promise<express.Express> {
       platform: 'QUANTIS',
       buildId: getBuildId(),
       timestamp: new Date().toISOString(),
+      diagnostics,
       database: db,
       env: {
         missing: envCheck.missingVars,
@@ -677,7 +745,7 @@ export async function createApp(): Promise<express.Express> {
       hydratedUsers: runtimeReadiness.hydratedUsers,
       openTrades,
       runningBots,
-      migrationsVerified: runtimeReadiness.migrationsVerified,
+      migrationsVerified: migrationsApplied,
       flags: {
         enableRealTrading: isRealTradingEnabled(),
         automationForReferredUsers: isAutomationForReferredUsersAllowed(),
@@ -742,6 +810,24 @@ export async function createApp(): Promise<express.Express> {
     })
     .optional();
 
+  const buildEnvConfigHint = (envCheck: { missingVars: string[]; invalidVars: string[]; hints: string[] }): string => {
+    if (envCheck.hints.length > 0) return envCheck.hints[0];
+    const parts: string[] = [];
+    if (envCheck.missingVars.length > 0) {
+      parts.push(`Set ${envCheck.missingVars.join(', ')} in Vercel Project Settings -> Environment Variables (Production).`);
+    }
+    if (envCheck.invalidVars.includes('DATABASE_URL')) {
+      parts.push('DATABASE_URL must use postgresql:// with Supabase IPv4 Transaction Pooler (*.pooler.supabase.com:6543?pgbouncer=true&connection_limit=1).');
+    }
+    if (envCheck.invalidVars.includes('SESSION_SECRET')) {
+      parts.push('SESSION_SECRET must be at least 32 characters.');
+    }
+    if (envCheck.invalidVars.includes('DERIV_REDIRECT_URI') || envCheck.invalidVars.includes('APP_URL')) {
+      parts.push('APP_URL must be https://appex-quant-global-markets.vercel.app and DERIV_REDIRECT_URI must be https://appex-quant-global-markets.vercel.app/api/auth/deriv/callback.');
+    }
+    return parts.join(' ') || 'Verify production environment variables in Vercel Project Settings and redeploy.';
+  };
+
   const ensureAuthRuntimeReady = async (
     res: Response,
     options?: { isCallback?: boolean }
@@ -752,16 +838,17 @@ export async function createApp(): Promise<express.Express> {
     const envCheck = validateAuthRuntimeEnv(process.env);
     if (!envCheck.ok) {
       const problemVars = [...envCheck.missingVars, ...envCheck.invalidVars];
+      const hint = buildEnvConfigHint(envCheck);
       console.error('auth error: missing or invalid required env vars:', {
         missingVars: envCheck.missingVars,
         invalidVars: envCheck.invalidVars,
       });
-      const msg = `Server configuration error: missing or invalid environment variable(s): ${problemVars.join(', ')}${envCheck.hints.length > 0 ? `. ${envCheck.hints[0]}` : ''}`;
+      const msg = `Server configuration error: missing or invalid environment variable(s): ${problemVars.join(', ')}`;
       if (options?.isCallback) {
         const cid = generateId('oauth');
         res.redirect(
           302,
-          `/auth/error?code=ENV_CONFIG_ERROR&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(msg.slice(0, 220))}`
+          `/auth/error?code=ENV_CONFIG_ERROR&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(msg.slice(0, 220))}&hint=${encodeURIComponent(hint.slice(0, 320))}`
         );
       } else {
         res.status(500).json({
@@ -769,6 +856,7 @@ export async function createApp(): Promise<express.Express> {
           authenticated: false,
           user: null,
           error: msg,
+          hint,
           missingVars: envCheck.missingVars,
           invalidVars: envCheck.invalidVars,
           code: 'ENV_CONFIG_ERROR',
@@ -779,12 +867,16 @@ export async function createApp(): Promise<express.Express> {
 
     const db = await checkDatabaseReadiness();
     if (!db.connected) {
-      console.error('auth error: database unavailable:', db.detail);
+      const hint =
+        db.hint ||
+        'Verify DATABASE_URL uses the Supabase IPv4 Transaction Pooler (*.pooler.supabase.com:6543?pgbouncer=true&connection_limit=1) and run Prisma migrations.';
+      const code = db.errorCode || 'DATABASE_UNAVAILABLE';
+      console.error('auth error: database unavailable:', { code, detail: db.detail });
       if (options?.isCallback) {
         const cid = generateId('oauth');
         res.redirect(
           302,
-          `/auth/error?code=DATABASE_UNAVAILABLE&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(db.detail.slice(0, 220))}`
+          `/auth/error?code=${encodeURIComponent(code)}&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(db.detail.slice(0, 220))}&hint=${encodeURIComponent(hint.slice(0, 320))}`
         );
       } else {
         res.status(503).json({
@@ -793,7 +885,8 @@ export async function createApp(): Promise<express.Express> {
           user: null,
           error: 'Database unavailable',
           detail: db.detail,
-          code: 'DATABASE_UNAVAILABLE',
+          code,
+          hint,
         });
       }
       return false;
@@ -820,13 +913,15 @@ export async function createApp(): Promise<express.Express> {
       res.json({ ok: true });
     } catch (err: unknown) {
       console.error('auth error:', err);
+      const classified = classifyDatabaseError(err);
       logger.error('Failed to log out session', {
-        error: err instanceof Error ? err.message : 'Unknown logout error',
+        error: classified.summary,
       });
       res.status(500).json({
         error: 'Authentication failed',
         detail: err instanceof Error ? err.message : 'Unable to clear session.',
         code: 'LOGOUT_FAILED',
+        hint: 'Retry logout or clear browser cookies if session storage is temporarily unreachable.',
       });
     }
   });
@@ -861,15 +956,22 @@ export async function createApp(): Promise<express.Express> {
       });
     } catch (err: unknown) {
       console.error('auth error:', err);
+      const classified = classifyDatabaseError(err);
+      const isDbIssue = /prisma|postgres|database|p100|p202|relation/i.test(
+        err instanceof Error ? err.message : ''
+      );
       logger.error('Failed to resolve auth session', {
-        error: err instanceof Error ? err.message : 'Unknown session error',
+        error: classified.summary,
       });
-      res.status(500).json({
+      res.status(isDbIssue ? 503 : 500).json({
         authenticated: false,
         user: null,
         error: 'Authentication failed',
         detail: err instanceof Error ? err.message : 'Session service temporarily unavailable.',
-        code: 'SESSION_CHECK_FAILED',
+        code: isDbIssue ? classified.code : 'SESSION_CHECK_FAILED',
+        hint: isDbIssue
+          ? classified.hint
+          : 'Check /api/health to verify SESSION_SECRET, DATABASE_URL, and Prisma migrations.',
       });
     }
   });
@@ -879,7 +981,11 @@ export async function createApp(): Promise<express.Express> {
       if (!(await ensureAuthRuntimeReady(res))) return;
       const user = store.findUserById(req.auth!.userId);
       if (!user) {
-        res.status(404).json({ error: 'Account not found.' });
+        res.status(404).json({
+          error: 'Account not found.',
+          code: 'ACCOUNT_NOT_FOUND',
+          hint: 'Your workspace user record was not found. Sign in with Deriv again.',
+        });
         return;
       }
       const sub = store.getSubscription(user.id);
@@ -897,9 +1003,12 @@ export async function createApp(): Promise<express.Express> {
       });
     } catch (err: unknown) {
       console.error('auth error:', err);
+      const classified = classifyDatabaseError(err);
       res.status(500).json({
         error: 'Authentication failed',
         detail: err instanceof Error ? err.message : 'Unable to fetch workspace session.',
+        code: 'SESSION_ME_FAILED',
+        hint: classified.hint,
       });
     }
   });
@@ -1069,6 +1178,9 @@ export async function createApp(): Promise<express.Express> {
           configured: init.configured,
           error: init.error || 'Deriv OAuth client ID is not configured.',
           code: init.configured ? 'OAUTH_CONFIG_INVALID' : 'OAUTH_NOT_CONFIGURED',
+          hint: init.configured
+            ? 'Ensure DERIV_REDIRECT_URI is https://appex-quant-global-markets.vercel.app/api/auth/deriv/callback and matches your Deriv App Registration.'
+            : 'Set DERIV_CLIENT_ID in Vercel Environment Variables and redeploy.',
           redirectUri: init.redirectUri,
           correlationId: init.correlationId,
         });
@@ -1094,18 +1206,24 @@ export async function createApp(): Promise<express.Express> {
       });
     } catch (err: unknown) {
       console.error('auth error:', err);
+      const classified = classifyDatabaseError(err);
+      const rawMsg = err instanceof Error ? err.message : 'Unknown OAuth start error';
+      const isDbErr = /prisma|postgres|database|p100|p202|relation/i.test(rawMsg);
       logger.error('Failed to initiate Deriv OAuth flow', {
         action,
-        error: err instanceof Error ? err.message : 'Unknown OAuth start error',
+        error: classified.summary,
       });
-      res.status(500).json({
+      res.status(isDbErr ? 503 : 500).json({
         configured: isDerivOAuthConfigured(),
         error: 'Authentication failed',
         detail:
           err instanceof Error
             ? err.message
             : 'Unable to start Deriv authorization right now. Verify server OAuth and database configuration.',
-        code: 'AUTH_START_FAILED',
+        code: isDbErr ? classified.code : 'AUTH_START_FAILED',
+        hint: isDbErr
+          ? classified.hint
+          : 'Check /api/health to verify DERIV_CLIENT_ID, DERIV_REDIRECT_URI, SESSION_SECRET, and PostgreSQL connectivity.',
       });
     }
   };
@@ -1119,6 +1237,8 @@ export async function createApp(): Promise<express.Express> {
       const code = typeof req.query.code === 'string' ? req.query.code : '';
       const state = typeof req.query.state === 'string' ? req.query.state : '';
       const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+      const receivedParamNames = Object.keys(req.query);
+      const hasLegacyTokenParam = receivedParamNames.some((k) => /^token\d*$/i.test(k));
       const origin = getRequestOrigin(req);
       const cookies = parseCookies(req);
       const browserBindSecret = cookies[OAUTH_BIND_COOKIE];
@@ -1128,6 +1248,13 @@ export async function createApp(): Promise<express.Express> {
       if (oauthError) {
         clearOAuthBindCookie(res, req);
         const cid = generateId('oauth');
+        const oauthErrorDesc =
+          typeof req.query.error_description === 'string' ? req.query.error_description.slice(0, 180) : '';
+        logger.warn('Deriv OAuth callback received provider error', {
+          errorCode: oauthError.slice(0, 64),
+          queryParamNames: receivedParamNames,
+          correlationId: cid,
+        });
         store.addOAuthAttempt({
           correlationId: cid,
           action: 'connect',
@@ -1138,9 +1265,11 @@ export async function createApp(): Promise<express.Express> {
           redirectUri: getDerivOAuthConfig(origin).redirectUri,
           createdAt: new Date().toISOString(),
         });
+        const hint =
+          'Confirm your Deriv App Registration Redirect URL matches DERIV_REDIRECT_URI and PKCE OAuth 2.0 scopes are enabled.';
         res.redirect(
           302,
-          `/auth/error?code=${encodeURIComponent(oauthError.slice(0, 64))}&cid=${encodeURIComponent(cid)}`
+          `/auth/error?code=${encodeURIComponent(oauthError.slice(0, 64))}&cid=${encodeURIComponent(cid)}${oauthErrorDesc ? `&message=${encodeURIComponent(oauthErrorDesc)}` : ''}&hint=${encodeURIComponent(hint)}`
         );
         return;
       }
@@ -1148,7 +1277,37 @@ export async function createApp(): Promise<express.Express> {
       if (!code || !state) {
         clearOAuthBindCookie(res, req);
         const cid = generateId('oauth');
-        res.redirect(302, `/auth/error?code=MISSING_PARAMS&cid=${encodeURIComponent(cid)}`);
+        const configuredRedirect = getDerivOAuthConfig(origin).redirectUri;
+        // Log query parameter NAMES only (never values) to aid redirect URI / app registration debugging
+        logger.warn('Deriv OAuth callback missing required authorization code/state parameters', {
+          correlationId: cid,
+          queryParamNames: receivedParamNames,
+          hasCode: Boolean(code),
+          hasState: Boolean(state),
+          hasLegacyTokenParam,
+        });
+        const mismatchMsg = hasLegacyTokenParam && !code
+          ? 'Deriv returned legacy token parameters instead of a PKCE authorization code.'
+          : 'Deriv redirected back without an authorization code or state parameter. The configured redirect URI or Deriv app registration likely mismatches.';
+        const hint = `Verify your Deriv App Registration Redirect URL and Vercel DERIV_REDIRECT_URI both exactly match ${configuredRedirect} and PKCE OAuth 2.0 is enabled.`;
+
+        const acceptsJson =
+          Boolean(req.headers.accept?.includes('application/json')) &&
+          !req.headers.accept?.includes('text/html');
+        if (acceptsJson) {
+          res.status(400).json({
+            error: mismatchMsg,
+            code: 'MISSING_OAUTH_PARAMS',
+            hint,
+            correlationId: cid,
+            receivedParamNames,
+          });
+          return;
+        }
+        res.redirect(
+          302,
+          `/auth/error?code=MISSING_PARAMS&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(mismatchMsg)}&hint=${encodeURIComponent(hint)}`
+        );
         return;
       }
 
@@ -1199,6 +1358,11 @@ export async function createApp(): Promise<express.Express> {
       const errCode = err instanceof DerivOAuthFlowError ? err.code : 'OAUTH_CALLBACK_FAILED';
       const cid = err instanceof DerivOAuthFlowError ? err.correlationId : generateId('oauth');
       const errDetail = err instanceof Error ? err.message : 'Unknown OAuth error';
+      const classified = classifyDatabaseError(err);
+      const isDbErr = /prisma|postgres|database|p100|p202|relation/i.test(errDetail);
+      const hint = isDbErr
+        ? classified.hint
+        : 'Start a fresh login from the QUANTIS Sign in page in the same browser tab and verify DERIV_REDIRECT_URI matches your Deriv app.';
       logger.error('Deriv OAuth callback verification failed', {
         code: errCode,
         correlationId: cid,
@@ -1206,7 +1370,7 @@ export async function createApp(): Promise<express.Express> {
       });
       res.redirect(
         302,
-        `/auth/error?code=${encodeURIComponent(errCode)}&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(errDetail.slice(0, 220))}`
+        `/auth/error?code=${encodeURIComponent(errCode)}&cid=${encodeURIComponent(cid)}&message=${encodeURIComponent(errDetail.slice(0, 220))}&hint=${encodeURIComponent(hint.slice(0, 320))}`
       );
     }
   });
@@ -3335,13 +3499,22 @@ export async function createApp(): Promise<express.Express> {
 
   // Express JSON error boundary (prevents unhandled middleware/route errors from dropping connections)
   app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const classified = classifyDatabaseError(err);
+    const errMsg = err instanceof Error ? err.message : 'Unknown error';
     logger.error('Unhandled Express API error', {
       method: req.method,
       path: req.path,
-      error: err instanceof Error ? err.message : 'Unknown error',
+      error: errMsg,
     });
     if (res.headersSent) return;
-    res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_SERVER_ERROR' });
+    res.status(500).json({
+      error: 'Internal server error.',
+      detail: errMsg,
+      code: 'INTERNAL_SERVER_ERROR',
+      hint: req.path.startsWith('/api/auth') || req.path.startsWith('/api/deriv')
+        ? classified.hint
+        : 'Inspect /api/health diagnostics or retry the request.',
+    });
   });
 
   // Frontend Vite Dev Middleware OR Production Static Dist Serving
@@ -3393,6 +3566,10 @@ export async function syncServerlessReadinessOnce(): Promise<void> {
     } catch (err: unknown) {
       runtimeReadiness.hydrationComplete = false;
       runtimeReadiness.lastError = err instanceof Error ? err.message : 'Readiness probe failed.';
+    } finally {
+      if (!runtimeReadiness.hydrationComplete) {
+        serverlessReadinessPromise = null;
+      }
     }
   })();
   return serverlessReadinessPromise;

@@ -21,12 +21,21 @@ export class ApiError extends Error {
   public code?: string;
   public detail?: string;
   public correlationId?: string;
-  constructor(message: string, status: number, code?: string, detail?: string, correlationId?: string) {
+  public hint?: string;
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    detail?: string,
+    correlationId?: string,
+    hint?: string
+  ) {
     super(message);
     this.status = status;
     this.code = code;
     this.detail = detail;
     this.correlationId = correlationId;
+    this.hint = hint;
   }
 }
 
@@ -91,6 +100,7 @@ export async function apiFetch<T = unknown>(
       typeof json.correlationId === 'string' && json.correlationId.trim()
         ? json.correlationId.trim()
         : undefined;
+    const hint = typeof json.hint === 'string' && json.hint.trim() ? json.hint.trim() : undefined;
 
     let displayMessage = baseError;
     if (detail && detail !== baseError) {
@@ -100,7 +110,7 @@ export async function apiFetch<T = unknown>(
       displayMessage = `${displayMessage} (Ref: ${correlationId})`;
     }
 
-    throw new ApiError(displayMessage, res.status, code, detail, correlationId);
+    throw new ApiError(displayMessage, res.status, code, detail, correlationId, hint);
   }
 
   return json as T;

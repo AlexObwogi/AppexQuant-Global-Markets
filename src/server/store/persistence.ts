@@ -27,7 +27,7 @@ import type {
   WatchlistGroup,
 } from '../../shared/types.ts';
 import { decryptSensitive, encryptSensitive, generateId } from '../services/crypto.ts';
-import { getLastDbErrorMessage, probePrismaConnectivity } from '../../lib/db/client.ts';
+import { classifyDatabaseError, getLastDbErrorMessage, probePrismaConnectivity } from '../../lib/db/client.ts';
 import {
   claimOAuthTransactionInPrisma,
   type ClaimOAuthTransactionResult,
@@ -199,6 +199,8 @@ export async function checkDatabaseReadiness(): Promise<{
   connected: boolean;
   supabaseConfigured: boolean;
   detail: string;
+  errorCode?: string;
+  hint?: string;
 }> {
   const isStrictProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
   const supabaseConfigured = Boolean(process.env.SUPABASE_URL && (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY));
@@ -212,6 +214,8 @@ export async function checkDatabaseReadiness(): Promise<{
       detail: isStrictProd
         ? 'DATABASE_URL is not configured; PostgreSQL is required in production.'
         : 'DATABASE_URL is not configured; using local transactional persistence store.',
+      errorCode: 'DB_URL_MISSING',
+      hint: 'Set DATABASE_URL to your Supabase IPv4 Transaction Pooler URI (*.pooler.supabase.com:6543?pgbouncer=true&connection_limit=1) in Vercel Environment Variables.',
     };
   }
 
@@ -244,23 +248,27 @@ export async function checkDatabaseReadiness(): Promise<{
       }
     } catch (err: unknown) {
       pgAvailable = false;
-      const errMsg = err instanceof Error ? err.message : 'Unknown error';
+      const classified = classifyDatabaseError(err);
       return {
         mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',
         connected: false,
         supabaseConfigured,
-        detail: `PostgreSQL unreachable: ${errMsg}`,
+        detail: `PostgreSQL unreachable: ${classified.summary}`,
+        errorCode: classified.code,
+        hint: classified.hint,
       };
     }
   }
 
   pgAvailable = false;
-  const reason = getLastDbErrorMessage() || 'Connection failed';
+  const classified = classifyDatabaseError(getLastDbErrorMessage() || rawDbUrl);
   return {
     mode: isStrictProd ? 'POSTGRES_UNAVAILABLE' : 'LOCAL_PERSISTENCE',
     connected: false,
     supabaseConfigured,
-    detail: `PostgreSQL unreachable: ${reason}`,
+    detail: `PostgreSQL unreachable: ${classified.summary}`,
+    errorCode: classified.code,
+    hint: classified.hint,
   };
 }
 

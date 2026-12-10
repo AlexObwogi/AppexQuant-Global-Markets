@@ -16,7 +16,7 @@ async function purgeAllCaches() {
 
 async function fetchLatestBuildInfo() {
   try {
-    const resp = await fetch('/build-info.json', { cache: 'no-store' });
+    const resp = await fetch(`/build-info.json?t=${Date.now()}`, { cache: 'no-store' });
     if (!resp.ok) return null;
     const data = await resp.json();
     return data && typeof data.buildId === 'string' ? data.buildId : null;
@@ -51,6 +51,17 @@ async function writeStoredBuildId(buildId) {
   }
 }
 
+async function notifyClientsBuildUpdated(buildId) {
+  try {
+    const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of clients) {
+      client.postMessage({ type: 'QUANTIS_BUILD_UPDATED', buildId });
+    }
+  } catch {
+    // Ignore postMessage failures
+  }
+}
+
 async function checkBuildVersionAndSync() {
   const latestBuildId = await fetchLatestBuildInfo();
   if (!latestBuildId) return;
@@ -60,6 +71,7 @@ async function checkBuildVersionAndSync() {
     await writeStoredBuildId(latestBuildId);
     await self.skipWaiting();
     await self.clients.claim();
+    await notifyClientsBuildUpdated(latestBuildId);
     return;
   }
   if (!storedBuildId) {
@@ -99,7 +111,7 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Strictly bypass Service Worker caching for API, auth, OAuth, callbacks, build-info, and HTML navigations
+  // Strictly bypass Service Worker caching for API, auth, OAuth, callbacks, sw.js, build-info, and HTML navigations
   const isHtmlNavigation =
     event.request.mode === 'navigate' ||
     Boolean(event.request.headers.get('accept')?.includes('text/html'));
@@ -111,6 +123,7 @@ self.addEventListener('fetch', (event) => {
     url.pathname.startsWith('/auth') ||
     url.pathname.startsWith('/callback') ||
     url.pathname.includes('/callback') ||
+    url.pathname === '/sw.js' ||
     url.pathname === '/build-info.json' ||
     url.searchParams.has('oauth') ||
     url.search.includes('oauth=') ||

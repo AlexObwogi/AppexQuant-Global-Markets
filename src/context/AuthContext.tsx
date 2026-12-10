@@ -22,6 +22,13 @@ export interface TradeEligibilityState {
   isTaggedByDeriv: boolean | null;
 }
 
+export interface AuthErrorMeta {
+  message: string;
+  hint?: string;
+  code?: string;
+  status?: number;
+}
+
 interface AuthState {
   user: UserProfile | null;
   preferences: UserPreferences | null;
@@ -33,6 +40,7 @@ interface AuthState {
   requiresReauthorization: boolean;
   loading: boolean;
   authError: string | null;
+  authErrorMeta: AuthErrorMeta | null;
   oauthRecoveryError: string | null;
 }
 
@@ -82,13 +90,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     requiresReauthorization: false,
     loading: true,
     authError: null,
+    authErrorMeta: null,
     oauthRecoveryError: null,
   });
   const activeAccountRef = useRef<string | undefined>(undefined);
   activeAccountRef.current = state.deriv.activeLoginId;
 
   const clearAuthError = useCallback(() => {
-    setState((prev) => ({ ...prev, authError: null }));
+    setState((prev) => ({ ...prev, authError: null, authErrorMeta: null }));
   }, []);
 
   const setOAuthRecoveryError = useCallback((message: string | null) => {
@@ -134,6 +143,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           requiresReauthorization: false,
           loading: false,
           authError: null,
+          authErrorMeta: null,
           oauthRecoveryError: prev.oauthRecoveryError,
         }));
         return null;
@@ -156,6 +166,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         requiresReauthorization: needsReauth,
         loading: false,
         authError: null,
+        authErrorMeta: null,
         oauthRecoveryError: null,
       }));
 
@@ -175,6 +186,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return data.user;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to check authentication session.';
+      const meta: AuthErrorMeta =
+        err instanceof ApiError
+          ? { message: msg, hint: err.hint, code: err.code, status: err.status }
+          : { message: msg };
       setState((prev) => ({
         user: null,
         preferences: null,
@@ -186,6 +201,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         requiresReauthorization: false,
         loading: false,
         authError: msg,
+        authErrorMeta: meta,
         oauthRecoveryError: prev.oauthRecoveryError,
       }));
       return null;
@@ -314,6 +330,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         requiresReauthorization: false,
         loading: false,
         authError: null,
+        authErrorMeta: null,
         oauthRecoveryError: null,
       });
     }
@@ -372,7 +389,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const startDerivOAuth = async (destination = '/app/connections', action: 'connect' | 'signup' = 'connect') => {
     try {
-      setState((prev) => ({ ...prev, authError: null }));
+      setState((prev) => ({ ...prev, authError: null, authErrorMeta: null }));
       const attribution = action === 'signup' ? getFirstTouchAttribution() : null;
       const data = await apiFetch<{ configured: boolean; authorizationUrl?: string; error?: string }>(
         '/api/deriv/oauth/start',
@@ -392,7 +409,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       window.location.assign(data.authorizationUrl);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Authentication failed. Please try again.';
-      setState((prev) => ({ ...prev, authError: message }));
+      const meta: AuthErrorMeta =
+        err instanceof ApiError
+          ? { message, hint: err.hint, code: err.code, status: err.status }
+          : { message };
+      setState((prev) => ({ ...prev, authError: message, authErrorMeta: meta }));
       throw err instanceof Error ? err : new Error(message);
     }
   };

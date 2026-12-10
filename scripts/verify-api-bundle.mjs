@@ -67,7 +67,7 @@ const foundExternals = new Set();
 const unexpectedExternals = new Set();
 const optionalExternals = new Set();
 
-for (const match of scanCode.matchAll(/\brequire\((["'])([^"']+)\1\)/g)) {
+for (const match of scanCode.matchAll(/(?:\b__require|\brequire)\((["'])([^"']+)\1\)/g)) {
   const target = match[2];
   if (target.startsWith('./') || target.startsWith('../')) continue;
   if (builtins.has(target)) continue;

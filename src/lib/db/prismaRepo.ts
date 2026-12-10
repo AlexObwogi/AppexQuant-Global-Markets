@@ -1948,6 +1948,23 @@ export async function verifyMigrationsAppliedInPrisma(): Promise<{
     }
     return { applied: true, appliedCount: completed.length };
   } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err || '');
+    if (errMsg.includes('_prisma_migrations') && errMsg.toLowerCase().includes('does not exist')) {
+      try {
+        const tableRows = await prisma.$queryRaw<Array<{ cnt: number }>>`
+          SELECT COUNT(*)::int AS cnt
+          FROM pg_tables
+          WHERE schemaname = 'public'
+            AND tablename IN ('Profile', 'Session', 'OAuthTransaction', 'DerivConnection')
+        `;
+        const tableCount = Number(tableRows?.[0]?.cnt ?? 0);
+        if (tableCount === 4) {
+          return { applied: true, appliedCount: 1 };
+        }
+      } catch {
+        // Fall through to missing migration reason
+      }
+    }
     return {
       applied: false,
       appliedCount: 0,

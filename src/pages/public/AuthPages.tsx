@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ArrowRight, RefreshCw } from 'lucide-react';
-import { useAuth } from '../../context/AuthContext.tsx';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { AlertTriangle, ArrowRight, Check, Copy, RefreshCw, X } from 'lucide-react';
+import { useAuth, type AuthErrorMeta } from '../../context/AuthContext.tsx';
+import { ApiError } from '../../lib/api.ts';
 import { sanitizeNextPath } from '../../lib/attribution.ts';
+import { CLIENT_BUILD_ID } from '../../lib/buildInfo.ts';
 import { BrandMark } from '../../components/BrandMark.tsx';
 import { PrimaryButton, Surface } from '../../components/ui/Primitives.tsx';
 
@@ -17,6 +19,8 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
     'The authorization window expired before completing sign-in. Please retry.',
   MISSING_PARAMS:
     'Deriv redirected back without an authorization code or state parameter.',
+  MISSING_OAUTH_PARAMS:
+    'Deriv redirected back without an authorization code or state parameter.',
   USERINFO_MISMATCH:
     'The authorized Deriv user identity did not match your existing QUANTIS workspace owner.',
   ACCOUNT_SUSPENDED:
@@ -29,13 +33,101 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
     'Deriv authorization could not be completed. Please retry signing in with Deriv.',
 };
 
+function toErrorMeta(err: unknown, fallbackMessage: string): AuthErrorMeta {
+  if (err instanceof ApiError) {
+    return {
+      message: err.message,
+      hint: err.hint,
+      code: err.code,
+      status: err.status,
+    };
+  }
+  if (err instanceof Error) {
+    return { message: err.message };
+  }
+  return { message: fallbackMessage };
+}
+
+function AuthErrorAlert({
+  error,
+  onDismiss,
+}: {
+  error: AuthErrorMeta;
+  onDismiss?: () => void;
+}) {
+  const location = useLocation();
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyDiagnostics = async () => {
+    const payload = JSON.stringify(
+      {
+        buildId: CLIENT_BUILD_ID,
+        route: location.pathname,
+        status: error.status ?? null,
+        code: error.code ?? null,
+        timestamp: new Date().toISOString(),
+      },
+      null,
+      2
+    );
+    try {
+      await navigator.clipboard.writeText(payload);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard unavailable in restricted context
+    }
+  };
+
+  return (
+    <div
+      role="alert"
+      className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444] break-words space-y-2"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="space-y-1 flex-1 min-w-0">
+          <div className="font-medium leading-relaxed">{error.message}</div>
+          {error.hint && (
+            <div className="text-[11px] text-[#B91C1C] dark:text-[#FCA5A5] leading-relaxed">
+              Hint: {error.hint}
+            </div>
+          )}
+        </div>
+        {onDismiss && (
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Dismiss error alert"
+            className="shrink-0 rounded p-1 text-[#EF4444]/80 hover:text-[#EF4444] hover:bg-[#EF4444]/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#EF4444]/20">
+        <span className="text-[10px] font-mono text-[#EF4444]/85">
+          {[error.code, error.status ? `HTTP ${error.status}` : null].filter(Boolean).join(' · ') || 'AUTH_ERROR'}
+        </span>
+        <button
+          type="button"
+          onClick={handleCopyDiagnostics}
+          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-[#EF4444] hover:bg-[#EF4444]/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+        >
+          {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+          {copied ? 'Copied' : 'Copy diagnostics'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function LoginPage() {
-  const { user, authError, clearAuthError, startDerivOAuth } = useAuth();
+  const { user, authError, authErrorMeta, clearAuthError, startDerivOAuth } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
 
-  const [error, setError] = useState('');
+  const [localError, setLocalError] = useState<AuthErrorMeta | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -45,16 +137,22 @@ export function LoginPage() {
   }, [user, navigate, nextPath]);
 
   const handleDerivOAuth = (action: 'connect' | 'signup') => {
-    setError('');
+    setLocalError(null);
     clearAuthError();
     setBusy(true);
     startDerivOAuth(nextPath, action).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : 'Authentication failed. Unable to start Deriv OAuth.');
+      setLocalError(toErrorMeta(err, 'Authentication failed. Unable to start Deriv OAuth.'));
       setBusy(false);
     });
   };
 
-  const visibleError = error || authError || '';
+  const visibleError: AuthErrorMeta | null =
+    localError || authErrorMeta || (authError ? { message: authError } : null);
+
+  const dismissError = () => {
+    setLocalError(null);
+    clearAuthError();
+  };
 
   return (
     <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
@@ -65,14 +163,7 @@ export function LoginPage() {
           Access live digit analytics, markets, wallets, and quantitative risk controls.
         </p>
 
-        {visibleError && (
-          <div
-            role="alert"
-            className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444] break-words"
-          >
-            {visibleError}
-          </div>
-        )}
+        {visibleError && <AuthErrorAlert error={visibleError} onDismiss={dismissError} />}
 
         <div className="mt-6 space-y-4">
           <PrimaryButton
@@ -103,12 +194,12 @@ export function LoginPage() {
 }
 
 export function RegisterPage() {
-  const { user, authError, clearAuthError, startDerivOAuth } = useAuth();
+  const { user, authError, authErrorMeta, clearAuthError, startDerivOAuth } = useAuth();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const nextPath = sanitizeNextPath(params.get('next') || params.get('redirect'), '/app');
 
-  const [error, setError] = useState('');
+  const [localError, setLocalError] = useState<AuthErrorMeta | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -118,16 +209,22 @@ export function RegisterPage() {
   }, [user, navigate, nextPath]);
 
   const handleDerivOAuth = (action: 'connect' | 'signup') => {
-    setError('');
+    setLocalError(null);
     clearAuthError();
     setBusy(true);
     startDerivOAuth(nextPath, action).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : 'Authentication failed. Unable to start registration.');
+      setLocalError(toErrorMeta(err, 'Authentication failed. Unable to start registration.'));
       setBusy(false);
     });
   };
 
-  const visibleError = error || authError || '';
+  const visibleError: AuthErrorMeta | null =
+    localError || authErrorMeta || (authError ? { message: authError } : null);
+
+  const dismissError = () => {
+    setLocalError(null);
+    clearAuthError();
+  };
 
   return (
     <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
@@ -138,14 +235,7 @@ export function RegisterPage() {
           Create your trading workspace for real-time digit analytics, options execution, and risk governance.
         </p>
 
-        {visibleError && (
-          <div
-            role="alert"
-            className="mt-4 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444] break-words"
-          >
-            {visibleError}
-          </div>
-        )}
+        {visibleError && <AuthErrorAlert error={visibleError} onDismiss={dismissError} />}
 
         <div className="mt-6 space-y-4">
           <PrimaryButton
@@ -177,13 +267,16 @@ export function RegisterPage() {
 
 export function AuthErrorPage() {
   const [params] = useSearchParams();
+  const location = useLocation();
   const { user, startDerivOAuth } = useAuth();
   const [retrying, setRetrying] = useState(false);
-  const [retryErr, setRetryErr] = useState('');
+  const [retryErr, setRetryErr] = useState<AuthErrorMeta | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const code = params.get('code') || 'OAUTH_CALLBACK_FAILED';
   const cid = params.get('cid');
   const explicitMsg = params.get('message');
+  const explicitHint = params.get('hint');
   const message =
     explicitMsg ||
     OAUTH_ERROR_MESSAGES[code] ||
@@ -191,12 +284,33 @@ export function AuthErrorPage() {
   const nextPath = sanitizeNextPath(params.get('next'), user ? '/app/connections' : '/app');
 
   const handleRetry = () => {
-    setRetryErr('');
+    setRetryErr(null);
     setRetrying(true);
     startDerivOAuth(nextPath, 'connect').catch((err: unknown) => {
-      setRetryErr(err instanceof Error ? err.message : 'Unable to start sign-in.');
+      setRetryErr(toErrorMeta(err, 'Unable to start sign-in.'));
       setRetrying(false);
     });
+  };
+
+  const handleCopyDiagnostics = async () => {
+    const payload = JSON.stringify(
+      {
+        buildId: CLIENT_BUILD_ID,
+        route: location.pathname,
+        status: retryErr?.status ?? null,
+        code: retryErr?.code ?? code,
+        timestamp: new Date().toISOString(),
+      },
+      null,
+      2
+    );
+    try {
+      await navigator.clipboard.writeText(payload);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard unavailable
+    }
   };
 
   return (
@@ -209,15 +323,26 @@ export function AuthErrorPage() {
           </h1>
         </div>
         <p className="text-sm text-[#6B7280] dark:text-[#9CA3AF] leading-relaxed">{message}</p>
-        <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] px-3 py-2 text-xs font-mono text-[#6B7280] space-y-1">
-          <div>Error Code: {code}</div>
-          {cid && <div>Diagnostic Reference: {cid}</div>}
-        </div>
-        {retryErr && (
-          <div className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 p-3 text-xs text-[#EF4444]">
-            {retryErr}
-          </div>
+        {explicitHint && (
+          <p className="text-xs text-[#6B7280] dark:text-[#9CA3AF] rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] px-3 py-2 leading-relaxed">
+            Hint: {explicitHint}
+          </p>
         )}
+        <div className="rounded-lg border border-[#E5E7EB] dark:border-[#222834] bg-[#F7F8FA] dark:bg-[#0B0E11] px-3 py-2 text-xs font-mono text-[#6B7280] flex items-center justify-between gap-2">
+          <div className="space-y-1">
+            <div>Error Code: {code}</div>
+            {cid && <div>Diagnostic Reference: {cid}</div>}
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyDiagnostics}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-sans font-medium text-[#111827] dark:text-[#F5F7FA] hover:bg-black/5 dark:hover:bg-white/5"
+          >
+            {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+            {copied ? 'Copied' : 'Copy diagnostics'}
+          </button>
+        </div>
+        {retryErr && <AuthErrorAlert error={retryErr} onDismiss={() => setRetryErr(null)} />}
         <div className="flex flex-wrap gap-3 pt-2">
           <PrimaryButton type="button" onClick={handleRetry} disabled={retrying}>
             <RefreshCw className={`w-4 h-4 ${retrying ? 'animate-spin' : ''}`} />

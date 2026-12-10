@@ -182,6 +182,7 @@ export default async function handler(req: VercelIncomingRequest, res: ServerRes
           error: 'Authentication or API request failed.',
           detail,
           code: 'SERVERLESS_API_ERROR',
+          hint: 'Check /api/health for environment and database diagnostics, or inspect Vercel Function Logs.',
         })
       );
     } else if (!res.writableEnded) {
